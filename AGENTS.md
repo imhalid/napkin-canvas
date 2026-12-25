@@ -100,6 +100,7 @@ The README is for people who do not know the project: keep it short and put refe
 | `tools/chrome_ref.py` | One page in Chrome: its picture and its boxes |
 | `tools/parity.py` | Pages in this build, another build and Chrome, side by side |
 | `tools/pdf_pages.py`, `tools/pdfcmp.swift` | PDFs against our own pictures in MuPDF and poppler, and two PDFs against each other as macOS draws them |
+| `tools/web_board.py` | The board in the browser: draws, erases and types with a mouse and with fingers in Chrome, also while the server cannot be reached. Run it after a change to `pkg/server/web` (it needs Node 22 and a release build) |
 | `tools/window_parity.py` | Drives the window through a session, and that of another build beside it |
 | `tools/quiet_window.py` | Whether test windows can stay behind the others on this Mac |
 | `tools/idle.py`, `scripts/probe_zoom.py` | What the program costs while nothing happens, and slow frames while zooming |
@@ -168,6 +169,7 @@ socket are not a real mouse: say so when you report what you tested.
   them. Only tests belong there.
 - **`priv fn Type.method` is private to its file, `priv fn free_function` to its package.** Leave `priv` off a method that a sibling file calls.
 - **A canvas of `ras` is freed with `shot.end_canvas`.** Dropped any other way, its pixels stay with the process on macOS.
+- **The page for the browser is served from `pkg/server/web_assets.blood`.** After a change in `pkg/server/web`, run `python3 pkg/server/web/embed.py`.
 - **The logo is drawn twice.** `draw_logo` in `pkg/render/hud.blood` and
   `packaging/macos/icon.svg` are the same drawing. Change both.
 - **The examples are fixtures.** `napkin patch` and the app edit files in place, so running

@@ -140,6 +140,7 @@ Open your server URL (`https://canvas.example.com` or `https://<machine>.<tailne
   - **iPad & iPhone:** Single-finger pan, two-finger pinch-to-zoom, tap to select cards and elements.
 - **Projects:** Switch boards or create new projects from the **project switcher** in the top bar.
 - **Artboard Edit mode:** Double-click (or double-tap) an artboard to inspect elements, nudge/resize, edit text inline, and apply lossless byte-range patches directly on the server workspace.
+- **Drawing:** Pen, marker, shapes, text and an eraser in the bottom bar, with a mouse, a finger or a stylus. A drawing made while the server cannot be reached stays on the screen and is saved later.
 - **Live collaboration:** All connected browsers and agents stay in sync over Server-Sent Events (`/api/events`).
 - **PDF export:** Click **PDF** in the toolbar to download a multi-page vector PDF with selectable text.
 

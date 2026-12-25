@@ -98,6 +98,7 @@
           <g id="pin-leader-group"></g>
         </svg>
         <div id="layer-cards" class="layer layer-cards"></div>
+        <div id="layer-draft" class="layer layer-draft"></div>
         <div id="layer-edit" class="layer layer-edit"></div>
         <div id="layer-cursors" class="layer layer-cursors"></div>
       </div>
@@ -203,32 +204,91 @@
       </button>
     </div>
 
+    <!-- Options of the active drawing tool, or the colour of the selected drawings -->
+    <div id="tool-options" class="hud-pill tool-options is-hidden" role="group" aria-label="Drawing options">
+      <div id="figure-options" class="figure-options is-hidden" role="group" aria-label="Figure">
+        <button class="option-btn" type="button" data-figure="rect" title="Rectangle" aria-label="Rectangle">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="-6.5" y="-5" width="13" height="10" rx="1.2"/></svg>
+        </button>
+        <button class="option-btn" type="button" data-figure="ellipse" title="Ellipse" aria-label="Ellipse">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse rx="6.5" ry="5.5"/></svg>
+        </button>
+        <button class="option-btn" type="button" data-figure="triangle" title="Triangle" aria-label="Triangle">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M0-6L6.5 5.5h-13z"/></svg>
+        </button>
+        <button class="option-btn" type="button" data-figure="diamond" title="Diamond" aria-label="Diamond">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M0-6.5L6.5 0 0 6.5-6.5 0z"/></svg>
+        </button>
+        <button class="option-btn" type="button" data-figure="star" title="Star" aria-label="Star">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M0-6.5l1.7 4.2 4.5.3-3.5 2.9 1.2 4.4L0 2.9l-3.9 2.4 1.2-4.4L-6.2-2l4.5-.3z"/></svg>
+        </button>
+        <button class="option-btn" type="button" data-figure="line" title="Line" aria-label="Line">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M-6 6L6-6"/></svg>
+        </button>
+        <button class="option-btn" type="button" data-figure="arrow" title="Arrow" aria-label="Arrow">
+          <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M-6 6L6-6M0-5.5l6-.5-.5 6"/></svg>
+        </button>
+      </div>
+      <div class="ink-options" role="group" aria-label="Color">
+        <button class="option-btn" type="button" data-ink="ink" title="Default" aria-label="Default"><span class="ink-swatch ink-ink"></span></button>
+        <button class="option-btn" type="button" data-ink="red" title="Red" aria-label="Red"><span class="ink-swatch ink-red"></span></button>
+        <button class="option-btn" type="button" data-ink="blue" title="Blue" aria-label="Blue"><span class="ink-swatch ink-blue"></span></button>
+        <button class="option-btn" type="button" data-ink="green" title="Green" aria-label="Green"><span class="ink-swatch ink-green"></span></button>
+        <button class="option-btn" type="button" data-ink="yellow" title="Yellow" aria-label="Yellow"><span class="ink-swatch ink-yellow"></span></button>
+      </div>
+    </div>
+
     <!-- Bottom-Center Tool Dock -->
     <nav id="hud-bottom-center" class="hud-pill hud-bottom-center" aria-label="Canvas tools">
-      <button id="tool-select" class="tool-btn is-active" type="button" data-tool="select" title="Select & move (V)">
+      <button id="tool-select" class="tool-btn is-active" type="button" data-tool="select" title="Select &amp; move (V)" aria-label="Select" aria-pressed="true">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
           <path d="M3.5 2.5l9 5.2-4.1 1.2-1.4 4.1-3.5-10.5z"/>
         </svg>
-        <span class="tool-label">Select</span>
         <kbd class="kbd">V</kbd>
       </button>
-
-      <button id="tool-hand" class="tool-btn" type="button" data-tool="hand" title="Pan canvas (H or Space)">
+      <button id="tool-hand" class="tool-btn" type="button" data-tool="hand" title="Pan canvas (H or Space)" aria-label="Hand" aria-pressed="false">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M6.5 8V3.5a1 1 0 0 1 2 0V7M8.5 7V3a1 1 0 0 1 2 0v4.2M10.5 7.2V4.5a1 1 0 0 1 2 0V9.5a4 4 0 0 1-4 4H7.2a3.5 3.5 0 0 1-2.8-1.4L2.8 9.8a1 1 0 0 1 1.5-1.3L6.5 10"/>
         </svg>
-        <span class="tool-label">Hand</span>
         <kbd class="kbd">H</kbd>
       </button>
-
-      <button id="tool-note" class="tool-btn" type="button" data-tool="note" title="Click canvas to add note (N)">
+      <button id="tool-note" class="tool-btn" type="button" data-tool="note" title="Note: click where it should go (N)" aria-label="Note" aria-pressed="false">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 2.5h10a.5.5 0 0 1 .5.5v7.5L10.5 13.5H3a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5z"/>
           <path d="M10.5 13.5V10.5h3"/>
           <path d="M5.2 6h5.6M5.2 8.5h3.8"/>
         </svg>
-        <span class="tool-label">Note</span>
         <kbd class="kbd">N</kbd>
+      </button>
+      <button id="tool-text" class="tool-btn" type="button" data-tool="text" title="Text: click where it should go (T)" aria-label="Text" aria-pressed="false">
+        <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M-6-4v-2.5H6V-4M0-6.5v13M-2.5 6.5h5"/>
+        </svg>
+        <kbd class="kbd">T</kbd>
+      </button>
+      <button id="tool-pen" class="tool-btn" type="button" data-tool="pen" title="Pen (P)" aria-label="Pen" aria-pressed="false">
+        <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M-4 4L5-5" stroke-width="2.2"/><path d="M-7 7l1-3.5L-3.5 6z" fill="currentColor" stroke="none"/>
+        </svg>
+        <kbd class="kbd">P</kbd>
+      </button>
+      <button id="tool-marker" class="tool-btn" type="button" data-tool="marker" title="Marker (M)" aria-label="Marker" aria-pressed="false">
+        <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M-4.5 3.5l9-7.5" stroke-width="5.5" opacity="0.55"/><path d="M-7 7h4"/>
+        </svg>
+        <kbd class="kbd">M</kbd>
+      </button>
+      <button id="tool-eraser" class="tool-btn" type="button" data-tool="eraser" title="Eraser: rub over drawings, text and notes (E)" aria-label="Eraser" aria-pressed="false">
+        <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M-7 1L.5-6.5l6 6L-1 7zM-3.5-2.5l6 6M2 7h5"/>
+        </svg>
+        <kbd class="kbd">E</kbd>
+      </button>
+      <button id="tool-shape" class="tool-btn" type="button" data-tool="shape" title="Shape: drag to draw, Shift keeps it even (S)" aria-label="Shape" aria-pressed="false">
+        <svg viewBox="-8 -8 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="-2" cy="-2" r="5"/><path d="M-.5-.5h7.5v7.5H-.5z"/>
+        </svg>
+        <kbd class="kbd">S</kbd>
       </button>
     </nav>
 
