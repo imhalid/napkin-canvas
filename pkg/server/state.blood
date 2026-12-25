@@ -23,6 +23,8 @@ pub struct ServerConfig {
     pub allowed_origins: Vec<str> = []
     /// External URL told to clients and trusted for reverse-proxy `Host` and `Origin` matching.
     pub public_url: Option<str> = .None
+    /// How long a call over `/mcp` may be silent before its client gets a sign of life.
+    pub mcp_keepalive_ms: u64 = 10_000
 }
 
 /// Serves `workspace`, with its data in `<workspace>/.canvas-data` (which the watcher ignores).

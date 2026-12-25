@@ -3,6 +3,7 @@
 This page is for the person who connects an agent, and for scripts. What an agent itself has to know is in [For agents](../README.md#for-agents) and, longer, in [SKILL.md](../skills/napkin-canvas/SKILL.md).
 
 - [Settings](#settings)
+- [claude.ai and other clients over HTTP](#claudeai-and-other-clients-over-http)
 - [All tools](#all-tools)
 - [Several agents on one board](#several-agents-on-one-board)
 - [HTTP API](#http-api)
@@ -79,6 +80,21 @@ Good to know:
 - `NAPKIN_PROJECT` sets the board that is used when a call names none.
 - `mention_wait` and `events_wait` send a sign of life while they wait, so clients that stop a tool after 60 seconds of silence stay connected.
 - For a server on another machine, see [deploy/README.md](../deploy/README.md#4-connecting-remote-coding-agents-mcp--cli).
+
+## claude.ai and other clients over HTTP
+
+A client that cannot start a program on your computer connects to the server itself, at `/mcp`. It speaks MCP's Streamable HTTP in the versions from 2025-03-26 to 2025-11-25. claude.ai reaches it only at a public `https` address with a token: [deploy/README.md](../deploy/README.md) says how to run such a server.
+
+On claude.ai, add a custom connector with the address `https://canvas.example.com/mcp` and the request header `Authorization` with the value `Bearer YOUR_TOKEN`. In Claude Code:
+
+```bash
+claude mcp add --transport http napkin https://canvas.example.com/mcp --header "Authorization: Bearer YOUR_TOKEN"
+```
+
+- The tools are the same as with `napkin mcp`. The board's files are on the server, so the agent reads and writes them with `file_read`, `file_write`, `artboard_create` and `artboard_patch`.
+- The server remembers nothing between two calls. `/mcp?project=NAME` sets the board that is used when a call names none, and `/mcp?agent=NAME` the name on the board. Without one the name comes from the client.
+- A call that takes longer than 10 seconds answers as an event stream with a sign of life every 10 seconds, so a proxy such as Cloudflare does not end it.
+- `GET` and `DELETE` answer 405: the server starts no messages of its own and has no session to end.
 
 ## All tools
 

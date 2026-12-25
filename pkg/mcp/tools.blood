@@ -65,6 +65,13 @@ pub fn tool_definitions() -> Vec<std.json.Value> {
     out
 }
 
+/// [[tool_definitions]] for a client whose session remembers nothing.
+priv fn remote_tool_definitions() -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for pair in TOOL_OPS { out.push(definition_for(pair.0, true)) }
+    out
+}
+
 /// The `inputSchema` of one tool.
 pub fn input_schema(tool_name: str) -> Option<std.json.Value> {
     if tool_to_op(tool_name) is .None { return .None }
@@ -368,12 +375,24 @@ priv fn Spec.idempotent(move s: Spec) -> Spec {
     s
 }
 
-priv fn definition(name: str) -> std.json.Value {
+priv fn definition(name: str) -> std.json.Value { definition_for(name, false) }
+
+priv fn definition_for(name: str, remote: bool) -> std.json.Value {
     let found = describe(name)
+    let fallback = if remote { "the board this address was opened with" } else { "the project you last passed in this session, else NAPKIN_PROJECT, else default" }
+    let kept = if remote { "nothing is remembered between calls" } else { "it is remembered for this session once given" }
     let props: Vec<(str, std.json.Value)> = []
     for prop in found.props { props.push((prop.0.clone(), prop.1.clone())) }
-    props.push(("project", j(r#"{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Board project. Defaults to the project you last passed in this session, else NAPKIN_PROJECT, else default. Keep it the same for every step."}"#)))
-    props.push(("agent", j(r#"{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,23}$","description":"Your display name on the board, e.g. Fable, Codex or Cursor-2: your live cursor, badges and claims carry it and the person tags you with @Name. Pick one no other agent on this board uses and pass it on every call (it is remembered for this session once given)."}"#)))
+    props.push(("project", vobj([
+        ("type", vstr("string")),
+        ("pattern", vstr(r#"^[A-Za-z0-9_-]{1,64}$"#)),
+        ("description", vstr("Board project. Defaults to $fallback. Keep it the same for every step.")),
+    ])))
+    props.push(("agent", vobj([
+        ("type", vstr("string")),
+        ("pattern", vstr(r#"^[A-Za-z0-9][A-Za-z0-9_.-]{0,23}$"#)),
+        ("description", vstr("Your display name on the board, e.g. Fable, Codex or Cursor-2: your live cursor, badges and claims carry it and the person tags you with @Name. Pick one no other agent on this board uses and pass it on every call ($kept).")),
+    ])))
     let required: Vec<std.json.Value> = []
     for need in found.required { required.push(vstr(need)) }
     let schema = vobj([

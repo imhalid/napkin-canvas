@@ -1,0 +1,87 @@
+/// MCP over HTTP, as claude.ai speaks it.
+namespace server
+
+test "mcp over http" {
+    provide { sk.Lib, Machine } { assert with_config(ServerConfig { public_url: .Some("https://canvas.example.ts.net") }, .Mcp) == "" }
+}
+
+test "a long wait over mcp shows signs of life" {
+    provide { sk.Lib, Machine } { assert with_config(ServerConfig { mcp_keepalive_ms: 100 }, .McpWait) == "" }
+}
+
+priv const BOTH: str = "Accept: application/json, text/event-stream\r\n"
+
+fn Harness.tool(h: Harness, path: str, fields: str, name: str, args: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    h.send("POST", path, "$BOTH$fields", "{'jsonrpc':'2.0','id':7,'method':'tools/call','params':{'name':'$name','arguments':$args,'_meta':{'progressToken':'p1'}}}")?
+}
+
+fn play_mcp(h: Harness) needs { PlayServices } fails { Trouble } {
+    let hello = h.send("POST", "/mcp", BOTH, "{'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'claude-ai','version':'1'}}}")?
+    assert hello.status == 200
+    assert hello.field("content-type").starts_with("application/json")
+    assert hello.at("result.protocolVersion") == "2025-06-18"
+    let how = hello.at("result.instructions")
+    assert how.contains("https://canvas.example.ts.net") && how.contains("default deck") && how.contains("OVER HTTP") && !how.contains("sticky once")
+    let session = hello.field("mcp-session-id")
+    assert session.starts_with("Claude.") && session.len() == "Claude.".len() + 32
+
+    let told = h.send("POST", "/mcp", BOTH, "{'jsonrpc':'2.0','method':'notifications/initialized'}")?
+    assert told.status == 202 && told.body.len() == 0
+
+    let tools = h.send("POST", "/mcp", BOTH, "{'jsonrpc':'2.0','id':2,'method':'tools/list'}")?
+    assert tools.count("result.tools") == 36
+    assert tools.at("result.tools.0.inputSchema.properties.project.description").contains("the board this address was opened with")
+    assert tools.at("result.tools.0.inputSchema.properties.agent.description").contains("nothing is remembered between calls")
+
+    // The board of the address, and the name given at `initialize`.
+    let made = h.tool("/mcp", "Mcp-Session-Id: $session\r\n", "artboard_create", "{'title':'From the web','body':'<h1>Hi</h1>'}")?
+    assert made.status == 200 && made.at("id") == "7" && made.at("result.isError") == "false"
+    assert h.board()?.find("cards", "title", "From the web").is_some()
+    assert h.ok("agents.list", "", "{}")?.find("agents", "name", "Claude").is_some()
+    let _ = h.tool("/mcp?agent=Fable", "Mcp-Session-Id: $session\r\n", "board_get", "{}")?
+    assert h.ok("agents.list", "", "{}")?.find("agents", "name", "Fable").is_some()
+
+    let shot = h.tool("/mcp", "", "artboard_shot", "{'cardId':'1A','scale':0.25}")?
+    assert shot.at("result.content.1.type") == "image" && shot.at("result.content.1.mimeType") == "image/png"
+    assert shot.at("result.content.1.data").starts_with("iVBOR")
+
+    // Another board, for this call and not for the next.
+    let _ = h.ok("projects.create", "", "{'name':'other'}")?
+    assert h.tool("/mcp", "", "board_get", "{'project':'other'}")?.at("result.content.0.text").contains("\"project\":\"other\"")
+    assert h.tool("/mcp", "", "board_get", "{}")?.at("result.content.0.text").contains("\"project\":\"deck\"")
+    assert h.tool("/mcp?project=other", "", "board_get", "{}")?.at("result.content.0.text").contains("\"project\":\"other\"")
+
+    // What a tool cannot do is told to the model, what is no MCP to the client.
+    let missing = h.tool("/mcp", "", "artboard_shot", "{'cardId':'9Z'}")?
+    assert missing.status == 200 && missing.at("result.isError") == "true" && missing.at("result.content.0.text").contains("9Z")
+    assert h.tool("/mcp", "", "no_such_tool", "{}")?.at("error.code") == "-32602"
+    let broken = h.send("POST", "/mcp", BOTH, "{'jsonrpc':")?
+    assert broken.status == 400 && broken.at("error.code") == "-32700"
+    // A client of a later protocol falls back to `initialize` on a 400 without an error of its own time.
+    let later = h.send("POST", "/mcp", "${BOTH}MCP-Protocol-Version: 2026-07-28\r\n", "{'jsonrpc':'2.0','id':1,'method':'server/discover'}")?
+    assert later.status == 400 && later.at("error.code") == "-32600"
+    let known = h.send("POST", "/mcp", "${BOTH}MCP-Protocol-Version: 2025-11-25\r\n", "[{'jsonrpc':'2.0','id':1,'method':'ping'},{'jsonrpc':'2.0','id':2,'method':'ping'}]")?
+    assert known.status == 200 && known.at("1.id") == "2"
+    for method in ["GET", "DELETE"] {
+        let refused = h.send(method, "/mcp", "Accept: text/event-stream\r\n", "")?
+        assert refused.status == 405 && refused.field("allow") == "POST"
+    }
+}
+
+fn play_mcp_wait(h: Harness) needs { PlayServices } fails { Trouble } {
+    let waited = h.tool("/mcp?agent=Fable", "", "mention_wait", "{'seconds':2}")?
+    assert waited.status == 200 && waited.field("content-type") == "text/event-stream"
+    let events: Vec<str> = []
+    for part in waited.text().split("\n\n") { if !part.is_empty() { events.push(part.clone()) } }
+    assert events.len() >= 2
+    assert events[0].contains("\"method\":\"notifications/progress\"") && events[0].contains("\"progressToken\":\"p1\"")
+    let last = events[events.len() - 1].clone()
+    assert last.starts_with("event: message\ndata: ") && last.contains("\"id\":7") && last.contains("timedOut")
+
+    // Without a token to report progress on, the line stays open with comments.
+    let quiet = h.send("POST", "/mcp?agent=Fable", BOTH, "{'jsonrpc':'2.0','id':8,'method':'tools/call','params':{'name':'mention_wait','arguments':{'seconds':2}}}")?
+    assert quiet.text().starts_with(": waiting\n\n") && !quiet.text().contains("notifications/progress")
+    // A client that reads no event stream gets one answer.
+    let plain = h.send("POST", "/mcp?agent=Fable", "Accept: application/json\r\n", "{'jsonrpc':'2.0','id':9,'method':'tools/call','params':{'name':'mention_wait','arguments':{'seconds':1}}}")?
+    assert plain.field("content-type").starts_with("application/json") && plain.at("id") == "9"
+}

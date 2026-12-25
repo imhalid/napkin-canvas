@@ -329,3 +329,25 @@ test "cancelled_calls_get_no_response" {
         }
     }
 }
+
+test "over_http_remembers_nothing" {
+    let mcp = McpServer.over_http("https://canvas.example", .Some("Claude")).with_default_project("deck")
+    let asked: Vec<str> = []
+    let batch = j(r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_get","arguments":{"project":"other","agent":"Fable"}}},{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_get"}}]"#)
+    let replies = mcp.handle_with(batch) { call =>
+        asked.push("${call.op} ${call.project} ${call.agent ?? "nobody"}")
+        call_result(.Err("not now"))
+    } ?? .Null
+    assert asked == ["board.get other Fable", "board.get deck Claude"]
+    assert replies.len() == 2 && at(replies, "1.result.isError").as_bool() == .Some(true)
+    assert str_at(replies, "0.result.content.0.text") == "not now"
+    assert speaks("2025-03-26") && !speaks("2026-07-28")
+
+    // Only its own clients are told so.
+    let list = j(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+    let here = encode(mcp.handle_with(list) { _ => .Null } ?? .Null)
+    let stdio = server()
+    let there = encode(stdio.handle_with(list) { _ => .Null } ?? .Null)
+    assert here.contains("nothing is remembered between calls") && !here.contains("remembered for this session")
+    assert there.contains("remembered for this session") && !there.contains("nothing is remembered")
+}

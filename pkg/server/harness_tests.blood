@@ -48,6 +48,8 @@ enum Play {
     Token
     Origins
     Client
+    Mcp
+    McpWait
 }
 
 fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
@@ -78,6 +80,8 @@ fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails {
         .Token => play_token(h)?
         .Origins => play_origins(h)?
         .Client => play_client(h, s)?
+        .Mcp => play_mcp(h)?
+        .McpWait => play_mcp_wait(h)?
     }
 }
 
