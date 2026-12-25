@@ -1,6 +1,6 @@
 name: Image
 
-# Builds the server image and publishes it to ghcr.io, for a server too small to compile it.
+# Builds the server image as a file to load with `docker load`, for a server too small to compile it.
 on:
   push:
     branches: [deploy/image]
@@ -8,31 +8,29 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
+      - run: docker build -t "napkin-canvas:$GITHUB_SHA" .
       - name: It starts, is healthy, asks for the token and draws
         run: |
-          docker run -d --name napkin -p 4318:4318 -e NAPKIN_TOKEN=ci-token-ci-token-ci-token-ci-token "$IMAGE:latest"
+          docker run -d --name napkin -p 4318:4318 -e NAPKIN_TOKEN=ci-token-ci-token-ci-token-ci-token "napkin-canvas:$GITHUB_SHA"
           for i in $(seq 30); do curl -fsS http://127.0.0.1:4318/health && break; sleep 1; done
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' http://127.0.0.1:4318/api/board.get)" = 401
           call() { curl -fsS -X POST -H 'Authorization: Bearer ci-token-ci-token-ci-token-ci-token' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:4318/api/$1"; }
           call artboard.create '{"title":"Hello","body":"<h1>Hello from Docker</h1>"}'
-          call artboard.shot '{"cardId":"1A","scale":0.5}' | head -c 300
+          call artboard.shot '{"cardId":"1A","scale":0.5}' > /tmp/shot.json
+          grep -q '"revision"' /tmp/shot.json
           docker stats --no-stream --format '{{.MemUsage}}' napkin
           docker stop napkin
-      - name: Publish
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$GITHUB_SHA"
-          docker push "$IMAGE:latest"
+      - run: docker save "napkin-canvas:$GITHUB_SHA" | zstd -T0 -10 -o "$RUNNER_TEMP/napkin-canvas.tar.zst" && ls -lh "$RUNNER_TEMP/napkin-canvas.tar.zst" && sha256sum "$RUNNER_TEMP/napkin-canvas.tar.zst"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: image
+          path: ${{ runner.temp }}/napkin-canvas.tar.zst
+          compression-level: 0
+          retention-days: 14
