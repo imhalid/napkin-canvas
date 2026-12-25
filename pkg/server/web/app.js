@@ -63,6 +63,30 @@
   const MAX_ZOOM = 4.0;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
+  // Drawing on the board. The numbers are the Mac app's (pkg/app/input.blood, pkg/app/hit.blood).
+  const DRAW_TOOLS = new Set(["pen", "marker", "eraser", "shape", "text"]);
+  const OPEN_FIGURES = new Set(["line", "arrow"]);
+  const TOOL_KEYS = [
+    ["v", "select"],
+    ["h", "hand"],
+    ["n", "note"],
+    ["t", "text"],
+    ["p", "pen"],
+    ["m", "marker"],
+    ["e", "eraser"],
+    ["s", "shape"],
+  ];
+  const INK_MIN_STEP = 2; // screen px between recorded points
+  const INK_MAX_POINTS = 10000; // a longer stroke goes on as a new card
+  const SHAPE_DRAG_MIN = 5; // screen px
+  const ERASER_REACH = 8; // screen px around the pointer
+  const ERASER_REACH_TOUCH = 14;
+  const DRAWING_SLACK = 4;
+  const TEXT_SCREEN_SIZE = 18; // how tall new text is on screen, whatever the zoom
+  const TEXT_LINE = 1.38;
+  const UNDO_LIMIT = 100;
+  const NEW_CARD = "new-"; // ids of cards that have none from the server yet
+
   // =========================================================================
   // Application State
   // =========================================================================
@@ -85,7 +109,10 @@
     claims: [],
     selection: { cardIds: [], activeArtboardId: null, element: null },
     selectedIds: new Set(),
-    tool: "select", // "select" | "hand" | "note"
+    tool: "select", // "select" | "hand" | "note" | one of DRAW_TOOLS
+    inkColor: "ink", // pen, shape and text
+    markerColor: "yellow",
+    figure: "rect",
     spaceDown: false,
     camera: { x: 64, y: 64, z: 0.45 },
     cameraAnim: null,
@@ -110,13 +137,18 @@
     activePointers: new Map(),
     gesture: null,
     lastTap: { time: 0, x: 0, y: 0, cardId: null },
-    deleteUndoStack: [],
+    undoStack: [],
+    redoStack: [],
     deletingIds: new Set(),
+    erasingIds: new Set(), // rubbed out on screen, not yet on the server
+    adding: new Map(), // id -> { id, add, card, until }: drawings on their way to the server
+    addCount: 0,
+    boardQueue: Promise.resolve(), // additions, deletions and undo reach the server in order
     cardDom: new Map(),
     cursorDom: new Map(),
     // Save health. `unsaved` holds card positions that are on screen but not on disk.
     sseStatus: "reconnecting",
-    unsaved: new Map(), // cardId -> { id, patch, at }
+    unsaved: new Map(), // cardId -> { id, patch, at }, or { id, add, at } for a card not yet created
     saveError: null, // why the last save failed: { message, path, hint }
     loadError: null, // why the board could not be loaded
     retryingSaves: false,
@@ -143,6 +175,7 @@
     edgesGroup: document.getElementById("edges-group"),
     pinLeaderGroup: document.getElementById("pin-leader-group"),
     layerCards: document.getElementById("layer-cards"),
+    layerDraft: document.getElementById("layer-draft"),
     layerEdit: document.getElementById("layer-edit"),
     layerCursors: document.getElementById("layer-cursors"),
 
@@ -176,6 +209,10 @@
     saveBannerDiscard: document.getElementById("save-banner-discard"),
 
     toolButtons: Array.from(document.querySelectorAll(".tool-btn")),
+    toolOptions: document.getElementById("tool-options"),
+    figureOptions: document.getElementById("figure-options"),
+    figureButtons: Array.from(document.querySelectorAll("[data-figure]")),
+    inkButtons: Array.from(document.querySelectorAll("[data-ink]")),
     btnZoomOut: document.getElementById("btn-zoom-out"),
     btnZoomReset: document.getElementById("btn-zoom-reset"),
     btnZoomIn: document.getElementById("btn-zoom-in"),
@@ -477,8 +514,8 @@
     }
     dom.iconSun.classList.toggle("is-hidden", state.theme !== "dark");
     dom.iconMoon.classList.toggle("is-hidden", state.theme === "dark");
-    // Re-render ink/shape cards whose default Ink swatch flips with theme
-    if (state.cards.some((c) => c.kind === "shape" || c.kind === "ink")) {
+    // Re-render drawings whose default Ink swatch flips with theme
+    if (state.cards.some(isDrawing)) {
       renderBoard();
     }
   }
@@ -669,28 +706,43 @@
     return STORAGE_UNSAVED + project;
   }
 
-  function persistUnsaved() {
+  function persistUnsaved(extra = []) {
     try {
       const key = unsavedKey(state.project);
-      if (state.unsaved.size === 0) {
+      const entries = Array.from(state.unsaved.values()).concat(extra);
+      if (entries.length === 0) {
         localStorage.removeItem(key);
       } else {
-        localStorage.setItem(key, JSON.stringify(Array.from(state.unsaved.values())));
+        localStorage.setItem(key, JSON.stringify(entries));
       }
     } catch (_) {
       // storage unavailable: the edits still live in this tab
     }
   }
 
-  // Unsaved positions from an earlier visit to this project (a reload, a crashed tab).
+  // Keeps a drawing for a project that is no longer the one on screen.
+  function storeUnsavedFor(project, entry) {
+    try {
+      const list = safeJsonParse(localStorage.getItem(unsavedKey(project)) || "");
+      const kept = Array.isArray(list) ? list : [];
+      localStorage.setItem(unsavedKey(project), JSON.stringify(kept.concat([entry])));
+    } catch (_) {
+      // storage unavailable
+    }
+  }
+
+  // Unsaved changes from an earlier visit to this project (a reload, a crashed tab).
   function loadStoredUnsaved() {
     state.unsaved = new Map();
     try {
       const list = safeJsonParse(localStorage.getItem(unsavedKey(state.project)) || "");
       if (!Array.isArray(list)) return;
       for (const entry of list) {
-        if (entry && typeof entry.id === "string" && entry.patch && typeof entry.patch === "object") {
+        if (!entry || typeof entry.id !== "string") continue;
+        if (entry.patch && typeof entry.patch === "object") {
           state.unsaved.set(entry.id, { id: entry.id, patch: entry.patch, at: entry.at || 0 });
+        } else if (entry.add && typeof entry.add === "object") {
+          state.unsaved.set(entry.id, { id: entry.id, add: entry.add, at: entry.at || 0 });
         }
       }
     } catch (_) {
@@ -698,15 +750,32 @@
     }
   }
 
-  // Lays unsaved positions over a board that just came from the server, so a reload or a live
-  // update never silently puts a card back where the disk still has it.
+  // Lays unsaved changes over a board that just came from the server, so a reload or a live
+  // update never silently puts a card back where the disk still has it, or drops a new drawing.
   function applyUnsavedTo(cards) {
-    if (state.unsaved.size === 0) return;
+    if (state.unsaved.size === 0 && state.adding.size === 0) return;
     const byId = new Map(cards.map((card) => [card.id, card]));
+    for (const [id, entry] of Array.from(state.adding.entries())) {
+      if (entry.card && (byId.has(entry.card.id) || Date.now() > entry.until)) {
+        state.adding.delete(id);
+      } else if (entry.card) {
+        cards.push(entry.card); // this snapshot is older than the answer to our request
+      } else if (!findTwin(cards, entry.add)) {
+        cards.push(localCard(entry));
+      }
+    }
     let dropped = false;
     for (const [id, entry] of Array.from(state.unsaved.entries())) {
       const card = byId.get(id);
-      if (card) {
+      if (entry.add) {
+        if (findTwin(cards, entry.add)) {
+          // The request got through, only its answer was lost.
+          state.unsaved.delete(id);
+          dropped = true;
+        } else {
+          cards.push(localCard(entry));
+        }
+      } else if (card) {
         Object.assign(card, entry.patch);
       } else {
         // The card is gone on the server; there is nothing left to save.
@@ -761,15 +830,37 @@
     renderSaveHealth();
     const project = state.project;
     try {
+      if (Array.from(state.unsaved.values()).some((entry) => entry.add)) {
+        // A new card sent twice would be on the board twice: see first which ones arrived.
+        try {
+          const board = await apiPost("board.get", {}, project);
+          if (state.project !== project) return;
+          for (const entry of Array.from(state.unsaved.values())) {
+            const twin = entry.add && findTwin(board.cards || [], entry.add);
+            if (twin) adoptCard(entry, twin);
+          }
+        } catch (err) {
+          state.saveError = errorInfo(err);
+          return;
+        }
+      }
       for (const entry of Array.from(state.unsaved.values())) {
         if (state.project !== project) return;
         if (state.unsaved.get(entry.id) !== entry) continue;
         try {
-          await fetchSave(entry);
-          if (state.unsaved.get(entry.id) === entry) state.unsaved.delete(entry.id);
-        } catch (err) {
-          if (err instanceof ApiError && err.status < 500) {
+          const saved = await fetchSave(entry, project);
+          if (entry.add) {
+            if (state.project === project) adoptCard(entry, saved);
+          } else if (state.unsaved.get(entry.id) === entry) {
             state.unsaved.delete(entry.id);
+          }
+        } catch (err) {
+          if (wasRefused(err)) {
+            state.unsaved.delete(entry.id);
+            if (entry.add) {
+              dropLocalCard(entry.id);
+              showToast(err.message || "Could not add the drawing", { color: "var(--danger)" });
+            }
           } else {
             state.saveError = errorInfo(err);
             break; // the same failure would hit every other card
@@ -794,19 +885,26 @@
 
   // One queued save, without going through the save-health hooks in apiPost (retryUnsaved
   // does its own bookkeeping).
-  async function fetchSave(entry) {
-    const qs = `?project=${encodeURIComponent(state.project)}`;
-    const res = await fetch(`/api/card.update${qs}`, {
+  async function fetchSave(entry, project) {
+    const qs = `?project=${encodeURIComponent(project)}`;
+    const res = await fetch(`/api/${entry.add ? "card.add" : "card.update"}${qs}`, {
       method: "POST",
       credentials: "same-origin",
       headers: buildHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(Object.assign({ id: entry.id }, entry.patch)),
+      body: JSON.stringify(entry.add || Object.assign({ id: entry.id }, entry.patch)),
     });
     return parseResponse(res);
   }
 
+  // The server looked at the request and said no. A lost session (401) is not that: the change
+  // can still be saved after signing in again.
+  function wasRefused(err) {
+    return err instanceof ApiError && err.status < 500 && err.status !== 401;
+  }
+
   function unsavedLayoutText() {
     const rows = Array.from(state.unsaved.values()).map((entry) => {
+      if (entry.add) return Object.assign({ new: true }, entry.add);
       const card = getCard(entry.id);
       return Object.assign(
         { id: entry.id, code: (card && card.code) || null, title: card ? cardLabel(card) : null },
@@ -830,7 +928,7 @@
     if (state.unsaved.size > 0) {
       const n = state.unsaved.size;
       const ok = window.confirm(
-        `Discard ${n} unsaved ${n === 1 ? "change" : "changes"}? The cards go back to where they were last saved.`
+        `Discard ${n} unsaved ${n === 1 ? "change" : "changes"}? The board goes back to how it was last saved.`
       );
       if (!ok) return;
       state.unsaved.clear();
@@ -861,7 +959,7 @@
         n === 1 ? "1 change is not saved" : `${n} changes are not saved`;
       dom.saveBannerDetail.textContent =
         errorDetail(state.saveError) ||
-        "These positions were not saved earlier. Retry to save them, or discard them.";
+        "These changes were not saved earlier. Retry to save them, or discard them.";
     } else if (state.saveError) {
       dom.saveBannerTitle.textContent = "The last change was not saved";
       dom.saveBannerDetail.textContent = errorDetail(state.saveError);
@@ -1067,7 +1165,13 @@
     exitArtboardEdit({ silent: true });
     const sameProject = state.project === projectName && state.cardDom.size > 0;
     state.selectedIds.clear();
-    state.deleteUndoStack = [];
+    cancelDraft();
+    if (!sameProject) {
+      state.undoStack = [];
+      state.redoStack = [];
+      state.adding.clear();
+      state.erasingIds.clear();
+    }
     state.deletingIds.clear();
     state.project = projectName;
     state.hasFittedProject = sameProject && state.hasFittedProject;
@@ -1627,6 +1731,8 @@
       el.style.width = `${Math.max(card.w || 160, 1)}px`;
       el.style.height = `${Math.max(card.h || 80, 1)}px`;
 
+      el.classList.toggle("is-hidden", state.erasingIds.has(card.id));
+
       updateCardContent(el, card);
     }
 
@@ -1724,6 +1830,11 @@
       const svg = document.createElementNS(SVG_NS, "svg");
       svg.classList.add("ink-svg");
       el.appendChild(svg);
+    } else if (card.kind === "text") {
+      const body = document.createElement("div");
+      body.className = "text-body";
+      body.dir = "auto";
+      el.appendChild(body);
     }
 
     return el;
@@ -1821,6 +1932,11 @@
       renderShapeCard(el, card);
     } else if (card.kind === "ink") {
       renderInkCard(el, card);
+    } else if (card.kind === "text") {
+      const body = el.querySelector(".text-body");
+      body.textContent = card.text || "";
+      body.style.fontSize = `${textCardSize(card)}px`;
+      body.style.color = inkColorValue(card.color);
     }
   }
 
@@ -1837,13 +1953,14 @@
     ]);
     if (el.dataset.sig === sig) return;
     el.dataset.sig = sig;
+    el.classList.toggle("is-backdrop", isBackdrop(card));
 
     const svg = el.querySelector(".shape-svg");
     const label = el.querySelector(".shape-label");
     svg.textContent = "";
-    const w = Math.max(card.w || 120, 4);
-    const h = Math.max(card.h || 80, 4);
-    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    // No viewBox: it would shrink a level line to fit a card one pixel high.
+    const w = Math.max(card.w || 120, 1);
+    const h = Math.max(card.h || 80, 1);
 
     const stroke = inkColorValue(card.color);
     const fill = card.fill ? `${stroke}26` : "none";
@@ -1856,14 +1973,12 @@
       node.setAttribute("rx", String(Math.max(w / 2 - 2, 1)));
       node.setAttribute("ry", String(Math.max(h / 2 - 2, 1)));
       node.setAttribute("stroke", stroke);
-      node.setAttribute("stroke-width", "2.2");
       node.setAttribute("fill", fill);
       svg.appendChild(node);
     } else if (fig === "triangle") {
       const node = document.createElementNS(SVG_NS, "polygon");
       node.setAttribute("points", `${w / 2},2 ${w - 2},${h - 2} 2,${h - 2}`);
       node.setAttribute("stroke", stroke);
-      node.setAttribute("stroke-width", "2.2");
       node.setAttribute("stroke-linejoin", "round");
       node.setAttribute("fill", fill);
       svg.appendChild(node);
@@ -1871,7 +1986,6 @@
       const node = document.createElementNS(SVG_NS, "polygon");
       node.setAttribute("points", `${w / 2},2 ${w - 2},${h / 2} ${w / 2},${h - 2} 2,${h / 2}`);
       node.setAttribute("stroke", stroke);
-      node.setAttribute("stroke-width", "2.2");
       node.setAttribute("stroke-linejoin", "round");
       node.setAttribute("fill", fill);
       svg.appendChild(node);
@@ -1883,42 +1997,41 @@
       const ry = h / 2 - 3;
       for (let i = 0; i < 10; i += 1) {
         const ang = -Math.PI / 2 + (i * Math.PI) / 5;
-        const r = i % 2 === 0 ? 1 : 0.45;
-        pts.push(`${(cx + Math.cos(ang) * rx * r).toFixed(1)},${(cy + Math.sin(ang) * ry * r).toFixed(1)}`);
+        const r = i % 2 === 0 ? 1 : 0.42;
+        pts.push(`${(cx + Math.cos(ang) * rx * r).toFixed(1)},${(cy + Math.sin(ang) * ry * r + ry * 0.06).toFixed(1)}`);
       }
       const node = document.createElementNS(SVG_NS, "polygon");
       node.setAttribute("points", pts.join(" "));
       node.setAttribute("stroke", stroke);
-      node.setAttribute("stroke-width", "2.2");
       node.setAttribute("stroke-linejoin", "round");
       node.setAttribute("fill", fill);
       svg.appendChild(node);
     } else if (fig === "line" || fig === "arrow") {
-      const pts = Array.isArray(card.points) && card.points.length >= 4
-        ? card.points
-        : [0, h / 2, w, h / 2];
-      const line = document.createElementNS(SVG_NS, "line");
-      line.setAttribute("x1", String(pts[0]));
-      line.setAttribute("y1", String(pts[1]));
-      line.setAttribute("x2", String(pts[2]));
-      line.setAttribute("y2", String(pts[3]));
-      line.setAttribute("stroke", stroke);
-      line.setAttribute("stroke-width", "2.4");
-      line.setAttribute("stroke-linecap", "round");
+      const p = Array.isArray(card.points) ? card.points : [];
+      const [ax, ay, bx, by] =
+        p.length >= 4 ? [p[0], p[1], p[p.length - 2], p[p.length - 1]] : [0, 0, w, h];
+      let d = `M ${ax} ${ay} L ${bx} ${by}`;
       if (fig === "arrow") {
-        line.style.color = stroke;
-        line.setAttribute("marker-end", "url(#edge-arrow)");
+        // Not an SVG marker: those take their colour from where they are defined.
+        const turn = Math.atan2(by - ay, bx - ax);
+        const wing = (a) => `${(bx - 12 * Math.cos(a)).toFixed(1)} ${(by - 12 * Math.sin(a)).toFixed(1)}`;
+        d += ` M ${wing(turn + 0.45)} L ${bx} ${by} L ${wing(turn - 0.45)}`;
       }
-      svg.appendChild(line);
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", d);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", stroke);
+      path.setAttribute("stroke-linecap", "round");
+      path.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(path);
     } else {
       const node = document.createElementNS(SVG_NS, "rect");
       node.setAttribute("x", "1.5");
       node.setAttribute("y", "1.5");
       node.setAttribute("width", String(Math.max(w - 3, 1)));
       node.setAttribute("height", String(Math.max(h - 3, 1)));
-      node.setAttribute("rx", "10");
+      node.setAttribute("rx", String(Math.min(Math.min(w, h) * 0.08, 10)));
       node.setAttribute("stroke", stroke);
-      node.setAttribute("stroke-width", "2.2");
       node.setAttribute("fill", fill);
       svg.appendChild(node);
     }
@@ -1934,25 +2047,28 @@
     const svg = el.querySelector(".ink-svg");
     svg.textContent = "";
     const pts = Array.isArray(card.points) ? card.points : [];
-    if (pts.length < 4) return;
-    const pairs = [];
-    for (let i = 0; i + 1 < pts.length; i += 2) {
-      pairs.push(`${pts[i].toFixed(1)},${pts[i + 1].toFixed(1)}`);
+    if (pts.length < 2) return;
+    const marker = card.ink === "marker";
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", smoothPath(pts));
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", inkColorValue(card.color));
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    path.classList.toggle("is-marker", marker);
+    path.setAttribute("stroke-opacity", marker ? "0.38" : "1");
+    svg.appendChild(path);
+  }
+
+  // A curve through the middle of each two neighbouring points, as the Mac app draws it.
+  function smoothPath(p) {
+    const n = (v) => Math.round(v * 10) / 10;
+    const last = p.length - (p.length % 2) - 2;
+    let d = `M ${n(p[0])} ${n(p[1])}`;
+    for (let i = 2; i < last; i += 2) {
+      d += ` Q ${n(p[i])} ${n(p[i + 1])} ${n((p[i] + p[i + 2]) / 2)} ${n((p[i + 1] + p[i + 3]) / 2)}`;
     }
-    const poly = document.createElementNS(SVG_NS, "polyline");
-    poly.setAttribute("points", pairs.join(" "));
-    poly.setAttribute("fill", "none");
-    poly.setAttribute("stroke", inkColorValue(card.color));
-    poly.setAttribute("stroke-linecap", "round");
-    poly.setAttribute("stroke-linejoin", "round");
-    if (card.ink === "marker") {
-      poly.setAttribute("stroke-width", "12");
-      poly.setAttribute("stroke-opacity", "0.42");
-    } else {
-      poly.setAttribute("stroke-width", "3");
-      poly.setAttribute("stroke-opacity", "0.95");
-    }
-    svg.appendChild(poly);
+    return `${d} L ${n(p[last])} ${n(p[last + 1])}`;
   }
 
   function updateCardsSelectionAndModeClasses() {
@@ -1964,6 +2080,7 @@
       el.classList.toggle("is-active-edit", editId === card.id);
       el.classList.toggle("is-dimmed", Boolean(editId && editId !== card.id));
     }
+    renderToolOptions();
   }
 
   function updateCardsPresenceChrome() {
@@ -2915,10 +3032,23 @@
     });
   }
 
+  function openCreateTextModal(wx, wy) {
+    openModal("text", {
+      mode: "createText",
+      title: "New Text",
+      label: "Text on the board",
+      initialValue: "",
+      submitLabel: "Add Text",
+      x: wx,
+      y: wy,
+      cursorAtEnd: true,
+    });
+  }
+
   function openEditNoteModal(card) {
     openModal("text", {
       mode: "editNote",
-      title: card.kind === "idea" ? "Edit Idea" : "Edit Note",
+      title: card.kind === "idea" ? "Edit Idea" : card.kind === "text" ? "Edit Text" : "Edit Note",
       label: "Text",
       initialValue: card.text || "",
       submitLabel: "Save",
@@ -3015,23 +3145,33 @@
         showToast("Pinned @agent note");
       } else if (mode === "createNote") {
         const { x, y } = state.modal;
-        await apiPost("card.add", {
+        const card = await apiPost("card.add", {
           kind: "note",
           text: trimmed,
           x,
           y,
         });
+        pushStep({ type: "add", entry: { id: card.id, card } });
         closeModal();
         setTool("select");
         showToast("Added note");
-      } else if (mode === "editNote") {
-        const cardId = state.modal.cardId;
-        await apiPost("card.update", {
-          id: cardId,
-          text: trimmed,
-        });
+      } else if (mode === "createText") {
+        const { x, y } = state.modal;
         closeModal();
-        showToast("Saved note");
+        setTool("select");
+        addCard(textInput(val.trimEnd(), x, y), { select: true });
+      } else if (mode === "editNote") {
+        const card = getCard(state.modal.cardId);
+        if (!card) throw new Error("This card was deleted in the meantime.");
+        const patch =
+          card.kind === "text"
+            ? Object.assign({ text: val.trimEnd() }, textBox(val.trimEnd(), textCardSize(card)))
+            : { text: trimmed };
+        const before = pick(card, Object.keys(patch));
+        await apiPost("card.update", Object.assign({ id: card.id }, patch));
+        pushStep({ type: "patch", before: [{ id: card.id, patch: before }], after: [{ id: card.id, patch }] });
+        closeModal();
+        showToast(card.kind === "text" ? "Saved text" : "Saved note");
       }
     } catch (err) {
       dom.errorText.textContent = err.message || "Operation failed.";
@@ -3044,143 +3184,736 @@
   // =========================================================================
 
   function setTool(tool) {
+    cancelDraft();
+    if (tool !== "select" && tool !== "hand") exitArtboardEdit();
     state.tool = tool;
     for (const btn of dom.toolButtons) {
-      btn.classList.toggle("is-active", btn.dataset.tool === tool);
+      const on = btn.dataset.tool === tool;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
     }
     updateViewportCursor();
+    renderToolOptions();
   }
 
   function updateViewportCursor() {
-    dom.viewport.classList.remove("cursor-grab", "cursor-grabbing", "cursor-crosshair");
+    dom.viewport.classList.remove(
+      "cursor-grab",
+      "cursor-grabbing",
+      "cursor-crosshair",
+      "cursor-text",
+      "cursor-eraser"
+    );
     if (state.gesture && state.gesture.type === "pan") {
       dom.viewport.classList.add("cursor-grabbing");
     } else if (state.spaceDown || state.tool === "hand") {
       dom.viewport.classList.add("cursor-grab");
-    } else if (state.tool === "note") {
+    } else if (state.tool === "text" || state.tool === "eraser") {
+      dom.viewport.classList.add(`cursor-${state.tool}`);
+    } else if (state.tool !== "select") {
       dom.viewport.classList.add("cursor-crosshair");
     }
   }
 
-  async function deleteSelectedCards() {
-    if (state.edit.cardId || state.selectedIds.size === 0) return;
-    const selectedCards = [];
-    for (const id of state.selectedIds) {
-      if (state.deletingIds.has(id)) continue;
-      const card = getCard(id);
-      if (card) {
-        selectedCards.push(card);
-      }
+  // The strip above the tools: colours, and the figure for the Shape tool. With the Select tool it
+  // shows the colour of the selected drawings, to change it.
+  function renderToolOptions() {
+    let picked = null;
+    let visible = false;
+    if (state.tool === "select") {
+      const colors = new Set(selectedDrawings().map((card) => card.color || "ink"));
+      visible = colors.size > 0;
+      if (colors.size === 1) [picked] = colors;
+    } else if (DRAW_TOOLS.has(state.tool) && state.tool !== "eraser") {
+      visible = true;
+      picked = state.tool === "marker" ? state.markerColor : state.inkColor;
     }
-    if (!selectedCards.length) return;
-
-    const project = state.project;
-    const ids = selectedCards.map((c) => c.id);
-    for (const id of ids) state.deletingIds.add(id);
-
-    try {
-      const res = await apiPost("card.delete", { ids });
-      if (state.project !== project) return;
-      const goneList = Array.isArray(res.ids) && res.ids.length ? res.ids : ids;
-      const goneIds = new Set(goneList);
-      const deletedCards =
-        Array.isArray(res.cards) && res.cards.length ? res.cards : selectedCards;
-      const deletedEdges = Array.isArray(res.edges) ? res.edges : [];
-
-      state.cards = state.cards.filter((c) => !goneIds.has(c.id));
-      state.edges = state.edges.filter(
-        (edge) => !goneIds.has(edge.from) && !goneIds.has(edge.to)
-      );
-      for (const id of goneIds) {
-        state.selectedIds.delete(id);
-      }
-      if (state.toastCardId && goneIds.has(state.toastCardId)) {
-        state.toastCardId = null;
-      }
-      if (state.lastTap.cardId && goneIds.has(state.lastTap.cardId)) {
-        state.lastTap.cardId = null;
-      }
-
-      if (deletedCards.length > 0) {
-        state.deleteUndoStack.push({ cards: deletedCards, edges: deletedEdges });
-        if (state.deleteUndoStack.length > 20) {
-          state.deleteUndoStack.shift();
-        }
-      }
-
-      renderBoard();
-      syncSelectionToServer();
-
-      const artboards = deletedCards.filter((c) => c.kind === "artboard");
-      const nonArtboards = deletedCards.filter((c) => c.kind !== "artboard");
-      let toastMsg;
-      if (artboards.length > 0 && nonArtboards.length === 0) {
-        toastMsg =
-          artboards.length === 1
-            ? `Removed ${cardLabel(artboards[0])} from board (HTML kept)`
-            : `Removed ${artboards.length} artboards from board (files kept)`;
-      } else if (artboards.length > 0 && nonArtboards.length > 0) {
-        toastMsg = `Removed ${deletedCards.length} cards from board (HTML kept)`;
-      } else {
-        toastMsg =
-          deletedCards.length === 1 ? "Deleted card" : `Deleted ${deletedCards.length} cards`;
-      }
-      showToast(toastMsg);
-    } catch (err) {
-      showToast(err.message || "Delete failed", { color: "var(--danger)" });
-    } finally {
-      for (const id of ids) state.deletingIds.delete(id);
+    dom.toolOptions.classList.toggle("is-hidden", !visible);
+    dom.app.classList.toggle("has-tool-options", visible);
+    dom.figureOptions.classList.toggle("is-hidden", state.tool !== "shape");
+    for (const btn of dom.inkButtons) {
+      const on = btn.dataset.ink === picked;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    }
+    for (const btn of dom.figureButtons) {
+      const on = btn.dataset.figure === state.figure;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", String(on));
     }
   }
 
-  async function undoLastDelete() {
-    if (state.edit.cardId || state.deleteUndoStack.length === 0) return;
-    const project = state.project;
-    const entry = state.deleteUndoStack.pop();
-    if (!entry || !Array.isArray(entry.cards) || entry.cards.length === 0) return;
+  function selectedDrawings() {
+    if (state.edit.cardId) return [];
+    return state.cards.filter((card) => isDrawing(card) && state.selectedIds.has(card.id));
+  }
 
-    try {
-      const res = await apiPost("board.restore", {
-        cards: entry.cards,
-        edges: entry.edges || [],
+  function pickInk(color) {
+    if (state.tool === "marker") {
+      state.markerColor = color;
+    } else {
+      state.inkColor = color;
+    }
+    if (state.tool === "select") {
+      const cards = selectedDrawings().filter((card) => (card.color || "ink") !== color);
+      if (cards.length > 0) {
+        const step = {
+          type: "patch",
+          before: cards.map((card) => ({ id: card.id, patch: { color: card.color || "ink" } })),
+          after: cards.map((card) => ({ id: card.id, patch: { color } })),
+        };
+        pushStep(step);
+        applyPatches(step.after);
+      }
+    }
+    renderToolOptions();
+  }
+
+  // =========================================================================
+  // Drawings: what they are, what is under the pointer
+  // =========================================================================
+
+  function isDrawing(card) {
+    return card.kind === "ink" || card.kind === "shape" || card.kind === "text";
+  }
+
+  // A tinted shape lies behind the cards; every other drawing lies over them.
+  function isBackdrop(card) {
+    return card.kind === "shape" && Boolean(card.fill) && !OPEN_FIGURES.has(card.figure);
+  }
+
+  function isNewCard(id) {
+    return id.startsWith(NEW_CARD);
+  }
+
+  function pick(obj, keys) {
+    return Object.fromEntries(keys.map((key) => [key, obj[key]]));
+  }
+
+  // The card under the pointer. A drawing counts where its line is, so the slide inside a circle
+  // can still be clicked; only where nothing else is does the box around a drawing count too.
+  function cardAt(e) {
+    const p = screenToWorld(e.clientX, e.clientY);
+    const el = e.target && e.target.closest ? e.target.closest(".card") : null;
+    const under = el ? getCard(el.dataset.cardId) : null;
+    if (state.edit.cardId) return under;
+    const slack = Math.max(DRAWING_SLACK, (e.pointerType === "touch" ? 12 : 4) / state.camera.z);
+    const drawings = state.cards.filter((card) => isDrawing(card) && !isNewCard(card.id)).reverse();
+    return (
+      drawings.find((card) => !isBackdrop(card) && isTouched(card, p, slack)) ||
+      under ||
+      drawings.find((card) => boxContains(card, p, slack)) ||
+      null
+    );
+  }
+
+  function boxContains(card, p, slack = 0) {
+    return (
+      p.x >= card.x - slack &&
+      p.x <= card.x + card.w + slack &&
+      p.y >= card.y - slack &&
+      p.y <= card.y + card.h + slack
+    );
+  }
+
+  // Whether a pointer at `p` that reaches `reach` around itself is on `card` as it is drawn.
+  // Artboards, images and areas never count: this is for what lies over them.
+  function isTouched(card, p, reach) {
+    if (card.kind === "note" || card.kind === "idea" || card.kind === "text") {
+      return boxContains(card, p);
+    }
+    if (card.kind !== "ink" && card.kind !== "shape") return false;
+    if (!boxContains(card, p, reach + 8)) return false;
+    if (card.kind === "ink") {
+      const line = [];
+      const pts = card.points || [];
+      for (let i = 0; i + 1 < pts.length; i += 2) line.push([card.x + pts[i], card.y + pts[i + 1]]);
+      return isNearPath(line, false, p, reach + (card.ink === "marker" ? 7 : 1.5));
+    }
+    if (isBackdrop(card)) return boxContains(card, p);
+    return isNearPath(shapeOutline(card), !OPEN_FIGURES.has(card.figure), p, reach + 1.5);
+  }
+
+  function shapeOutline(card) {
+    const { x, y, w, h } = card;
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const round = (count, reach, drop) =>
+      Array.from({ length: count }, (_, k) => {
+        const a = (k * Math.PI * 2) / count - Math.PI / 2;
+        return [cx + (Math.cos(a) * w * reach(k)) / 2, cy + (Math.sin(a) * h * reach(k)) / 2 + drop];
       });
-      if (state.project !== project) return;
-      const restoredCards =
-        Array.isArray(res.cards) && res.cards.length ? res.cards : entry.cards;
-      const restoredEdges = Array.isArray(res.edges) ? res.edges : [];
+    switch (card.figure) {
+      case "line":
+      case "arrow": {
+        const p = card.points || [];
+        if (p.length < 4) return [[x, y], [x + w, y + h]];
+        return [[x + p[0], y + p[1]], [x + p[p.length - 2], y + p[p.length - 1]]];
+      }
+      case "ellipse":
+        return round(48, () => 1, 0);
+      case "star":
+        return round(10, (k) => (k % 2 === 0 ? 1 : 0.42), h * 0.03);
+      case "triangle":
+        return [[cx, y], [x + w, y + h], [x, y + h]];
+      case "diamond":
+        return [[cx, y], [x + w, cy], [cx, y + h], [x, cy]];
+      default:
+        return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    }
+  }
 
-      const existingCardIds = new Set(state.cards.map((c) => c.id));
-      for (const card of restoredCards) {
-        if (!existingCardIds.has(card.id)) {
-          state.cards.push(card);
-          existingCardIds.add(card.id);
-        }
-      }
-      const existingEdgeIds = new Set(state.edges.map((edge) => edge.id));
-      for (const edge of restoredEdges) {
-        if (!existingEdgeIds.has(edge.id)) {
-          state.edges.push(edge);
-          existingEdgeIds.add(edge.id);
-        }
-      }
+  function isNearPath(line, closed, p, slack) {
+    if (line.length === 1) return Math.hypot(p.x - line[0][0], p.y - line[0][1]) <= slack;
+    const count = closed ? line.length : line.length - 1;
+    for (let i = 0; i < count; i += 1) {
+      const [ax, ay] = line[i];
+      const [bx, by] = line[(i + 1) % line.length];
+      const dx = bx - ax;
+      const dy = by - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? clamp(((p.x - ax) * dx + (p.y - ay) * dy) / len2, 0, 1) : 0;
+      if (Math.hypot(p.x - ax - dx * t, p.y - ay - dy * t) <= slack) return true;
+    }
+    return false;
+  }
 
-      state.selectedIds.clear();
-      for (const card of restoredCards) {
-        state.selectedIds.add(card.id);
+  // =========================================================================
+  // Drawings: what a new one looks like
+  // =========================================================================
+
+  function inkInput(points, ink, color) {
+    const pad = ink === "marker" ? 8 : 3;
+    let [left, top] = points[0];
+    let [right, bottom] = points[0];
+    for (const [px, py] of points) {
+      left = Math.min(left, px);
+      top = Math.min(top, py);
+      right = Math.max(right, px);
+      bottom = Math.max(bottom, py);
+    }
+    const x = Math.floor(left - pad);
+    const y = Math.floor(top - pad);
+    return {
+      kind: "ink",
+      x,
+      y,
+      w: Math.ceil(right + pad) - x,
+      h: Math.ceil(bottom + pad) - y,
+      exact: true,
+      points: points.flatMap(([px, py]) => [
+        Math.round((px - x) * 10) / 10,
+        Math.round((py - y) * 10) / 10,
+      ]),
+      ink,
+      color,
+    };
+  }
+
+  function shapeInput(from, to, figure, color) {
+    const x = Math.round(Math.min(from.x, to.x));
+    const y = Math.round(Math.min(from.y, to.y));
+    const input = {
+      kind: "shape",
+      x,
+      y,
+      w: Math.max(Math.round(Math.abs(from.x - to.x)), 1),
+      h: Math.max(Math.round(Math.abs(from.y - to.y)), 1),
+      exact: true,
+      figure,
+      color,
+      fill: false,
+    };
+    if (OPEN_FIGURES.has(figure)) {
+      input.points = [from.x - x, from.y - y, to.x - x, to.y - y].map(Math.round);
+    }
+    return input;
+  }
+
+  // Shift keeps boxes square, and lines and arrows at steps of 45 degrees.
+  function constrainShape(from, to, figure) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    if (OPEN_FIGURES.has(figure)) {
+      const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+      const len = Math.hypot(dx, dy);
+      return { x: from.x + len * Math.cos(angle), y: from.y + len * Math.sin(angle) };
+    }
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    return { x: from.x + (dx < 0 ? -side : side), y: from.y + (dy < 0 ? -side : side) };
+  }
+
+  function lineCount(text) {
+    return text.split("\n").length;
+  }
+
+  // A text card is exactly as tall as its lines, so its height says how big they are.
+  function textCardSize(card) {
+    return Math.max((card.h || 0) / (lineCount(card.text || "") * TEXT_LINE), 1);
+  }
+
+  function textBox(text, size) {
+    const ctx = document.createElement("canvas").getContext("2d");
+    ctx.font = `${size}px ${getComputedStyle(document.body).fontFamily}`;
+    const widest = Math.max(...text.split("\n").map((line) => ctx.measureText(line).width));
+    return {
+      w: Math.ceil(Math.max(widest, size * 0.4)),
+      h: Math.round(lineCount(text) * size * TEXT_LINE * 100) / 100,
+    };
+  }
+
+  function textInput(text, wx, wy) {
+    const size = clamp(Math.round(TEXT_SCREEN_SIZE / state.camera.z), 6, 400);
+    return Object.assign(
+      {
+        kind: "text",
+        text,
+        x: Math.round(wx),
+        y: Math.round(wy - (size * TEXT_LINE) / 2),
+        exact: true,
+        color: state.inkColor,
+      },
+      textBox(text, size)
+    );
+  }
+
+  // =========================================================================
+  // Drawings: the one under the pointer
+  // =========================================================================
+
+  function isDraft(g) {
+    return Boolean(g) && (g.type === "ink" || g.type === "shape" || g.type === "erase");
+  }
+
+  function beginDraft(e) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    const common = { pointerId: e.pointerId, pointerType: e.pointerType, startedAt: performance.now() };
+    if (state.tool === "eraser") {
+      state.gesture = Object.assign(common, { type: "erase", last: world, erased: new Set() });
+      eraseAlong(state.gesture, world);
+    } else if (state.tool === "shape") {
+      state.gesture = Object.assign(common, { type: "shape", from: world, to: world });
+    } else {
+      state.gesture = Object.assign(common, {
+        type: "ink",
+        ink: state.tool,
+        points: [[world.x, world.y]],
+      });
+    }
+  }
+
+  function moveDraft(g, e) {
+    if (g.type === "shape") {
+      const world = screenToWorld(e.clientX, e.clientY);
+      g.to = e.shiftKey ? constrainShape(g.from, world, state.figure) : world;
+      showDraft(g);
+      return;
+    }
+    // The browser hands over the moves of a whole frame at once: a quick curve needs them all.
+    const moves = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    for (const move of moves.length > 0 ? moves : [e]) {
+      const world = screenToWorld(move.clientX, move.clientY);
+      if (g.type === "erase") eraseAlong(g, world);
+      else addInkPoint(g, world);
+    }
+    if (g.type === "ink") showDraft(g);
+  }
+
+  function addInkPoint(g, world) {
+    const [lx, ly] = g.points[g.points.length - 1];
+    if (Math.hypot(world.x - lx, world.y - ly) * state.camera.z < INK_MIN_STEP) return;
+    g.points.push([world.x, world.y]);
+    if (g.points.length >= INK_MAX_POINTS) {
+      addCard(draftInput(g));
+      g.points = [[world.x, world.y]];
+    }
+  }
+
+  function draftInput(g) {
+    if (g.type === "shape") return shapeInput(g.from, g.to, state.figure, state.inkColor);
+    return inkInput(g.points, g.ink, g.ink === "marker" ? state.markerColor : state.inkColor);
+  }
+
+  function showDraft(g) {
+    if (g.raf) return;
+    g.raf = requestAnimationFrame(() => {
+      g.raf = 0;
+      if (state.gesture !== g) return;
+      const card = draftInput(g);
+      let el = dom.layerDraft.firstElementChild;
+      if (!el) {
+        el = createCardElement(card);
+        dom.layerDraft.appendChild(el);
       }
+      el.style.transform = `translate3d(${card.x}px, ${card.y}px, 0)`;
+      el.style.width = `${card.w}px`;
+      el.style.height = `${card.h}px`;
+      updateCardContent(el, card);
+    });
+  }
+
+  function endDraft(g, e) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    state.gesture = null;
+    dom.layerDraft.textContent = "";
+    if (g.type === "erase") {
+      eraseAlong(g, world);
+      finishErase(g);
+    } else if (g.type === "ink") {
+      addInkPoint(g, world);
+      if (g.points.length >= 2) addCard(draftInput(g));
+    } else {
+      g.to = e.shiftKey ? constrainShape(g.from, world, state.figure) : world;
+      if (Math.hypot(g.to.x - g.from.x, g.to.y - g.from.y) * state.camera.z > SHAPE_DRAG_MIN) {
+        const input = draftInput(g);
+        setTool("select");
+        addCard(input, { select: true });
+      }
+    }
+    updateViewportCursor();
+  }
+
+  // Drops the drawing in progress. False when there was none.
+  function cancelDraft() {
+    const g = state.gesture;
+    if (!isDraft(g)) return false;
+    state.gesture = null;
+    dom.layerDraft.textContent = "";
+    if (g.type === "erase" && g.erased.size > 0) {
+      for (const id of g.erased) state.erasingIds.delete(id);
       renderBoard();
-      syncSelectionToServer();
+    }
+    return true;
+  }
 
-      showToast(
-        restoredCards.length === 1
-          ? `Restored ${cardLabel(restoredCards[0])}`
-          : `Restored ${restoredCards.length} cards`
-      );
-    } catch (err) {
-      if (state.project === project) {
-        state.deleteUndoStack.push(entry);
+  // A second finger means the first one was not drawing, unless it had been at it for a while.
+  function endDraftForPinch() {
+    const g = state.gesture;
+    if (g && g.type === "ink" && g.points.length >= 2 && performance.now() - g.startedAt > 300) {
+      state.gesture = null;
+      dom.layerDraft.textContent = "";
+      addCard(draftInput(g));
+      return;
+    }
+    cancelDraft();
+  }
+
+  function eraseAlong(g, to) {
+    const reach = (g.pointerType === "touch" ? ERASER_REACH_TOUCH : ERASER_REACH) / state.camera.z;
+    const { x, y } = g.last;
+    const steps = clamp(Math.ceil(Math.hypot(to.x - x, to.y - y) / (reach * 0.5)), 1, 400);
+    g.last = to;
+    let found = false;
+    for (const card of state.cards) {
+      if (state.erasingIds.has(card.id) || state.adding.has(card.id)) continue;
+      for (let i = 0; i <= steps; i += 1) {
+        const at = { x: x + ((to.x - x) * i) / steps, y: y + ((to.y - y) * i) / steps };
+        if (isTouched(card, at, reach)) {
+          g.erased.add(card.id);
+          state.erasingIds.add(card.id);
+          found = true;
+          break;
+        }
       }
-      showToast(err.message || "Undo failed", { color: "var(--danger)" });
+    }
+    if (found) renderBoard();
+  }
+
+  function finishErase(g) {
+    const ids = [];
+    for (const id of g.erased) {
+      if (!isNewCard(id)) {
+        ids.push(id);
+        continue;
+      }
+      state.unsaved.delete(id);
+      state.erasingIds.delete(id);
+      dropLocalCard(id);
+      persistUnsaved();
+      renderSaveHealth();
+    }
+    if (ids.length === 0) return;
+    const step = { type: "delete", ids, cards: [], edges: [] };
+    pushStep(step);
+    enqueue(async (project) => {
+      try {
+        await deleteCards(step, project);
+      } catch (err) {
+        dropStep(step);
+        showToast(err.message || "Could not erase", { color: "var(--danger)" });
+      } finally {
+        for (const id of ids) state.erasingIds.delete(id);
+        renderBoard();
+      }
+    });
+  }
+
+  // =========================================================================
+  // New cards: on screen at once, then on the server
+  // =========================================================================
+
+  // Runs `job` after the ones before it, for the project that is open now.
+  function enqueue(job) {
+    const project = state.project;
+    state.boardQueue = state.boardQueue.then(() => job(project)).catch(() => {});
+  }
+
+  function localCard(entry) {
+    return Object.assign({}, entry.add, { id: entry.id });
+  }
+
+  function findTwin(cards, input) {
+    return cards.find(
+      (card) =>
+        !isNewCard(card.id) &&
+        ["kind", "x", "y", "w", "h", "figure", "ink", "text"].every((key) => card[key] === input[key]) &&
+        (card.points || []).length === (input.points || []).length
+    );
+  }
+
+  function dropLocalCard(id) {
+    state.cards = state.cards.filter((card) => card.id !== id);
+    renderBoard();
+  }
+
+  function addCard(input, { select = false } = {}) {
+    state.addCount += 1;
+    const entry = {
+      id: `${NEW_CARD}${Date.now().toString(36)}-${state.addCount}`,
+      add: input,
+      at: Date.now(),
+    };
+    const step = { type: "add", entry };
+    pushStep(step);
+    showNewCard(entry);
+    enqueue((project) => sendNewCard(entry, step, project, select));
+  }
+
+  function showNewCard(entry) {
+    state.adding.set(entry.id, entry);
+    state.cards.push(localCard(entry));
+    renderBoard();
+  }
+
+  async function sendNewCard(entry, step, project, select) {
+    try {
+      const card = await apiPost("card.add", entry.add, project);
+      entry.card = card;
+      if (state.project !== project) return;
+      adoptCard(entry, card);
+      if (select && state.tool === "select" && !state.edit.cardId && !state.gesture) {
+        selectOnly(card.id, true);
+      }
+    } catch (err) {
+      const refused = wasRefused(err);
+      if (state.project !== project) {
+        if (!refused) storeUnsavedFor(project, entry);
+        return;
+      }
+      state.adding.delete(entry.id);
+      if (refused) {
+        dropStep(step);
+        dropLocalCard(entry.id);
+        showToast(err.message || "Could not add the drawing", { color: "var(--danger)" });
+        return;
+      }
+      state.unsaved.set(entry.id, entry);
+      persistUnsaved();
+      renderSaveHealth();
+      scheduleSaveRetry();
+    }
+  }
+
+  // The server's card takes the place of the one drawn here.
+  function adoptCard(entry, card) {
+    entry.card = card;
+    entry.until = Date.now() + 3000;
+    state.unsaved.delete(entry.id);
+    state.adding.set(entry.id, entry);
+    persistUnsaved();
+    const known = state.cards.some((c) => c.id === card.id);
+    if (known) {
+      state.cards = state.cards.filter((c) => c.id !== entry.id);
+    } else {
+      const at = state.cards.findIndex((c) => c.id === entry.id);
+      if (at >= 0) state.cards[at] = card;
+      else state.cards.push(card);
+      const node = state.cardDom.get(entry.id);
+      if (node) {
+        node.dataset.cardId = card.id;
+        state.cardDom.delete(entry.id);
+        state.cardDom.set(card.id, node);
+      }
+    }
+    renderBoard();
+    renderSaveHealth();
+  }
+
+  // =========================================================================
+  // Deleting, undo and redo
+  // =========================================================================
+
+  function pushStep(step) {
+    state.undoStack.push(step);
+    if (state.undoStack.length > UNDO_LIMIT) state.undoStack.shift();
+    state.redoStack = [];
+  }
+
+  function dropStep(step) {
+    state.undoStack = state.undoStack.filter((s) => s !== step);
+    state.redoStack = state.redoStack.filter((s) => s !== step);
+  }
+
+  // Takes `step.ids` off the board and keeps what they were in the step.
+  async function deleteCards(step, project) {
+    const res = await apiPost("card.delete", { ids: step.ids }, project);
+    const goneIds = new Set(Array.isArray(res.ids) && res.ids.length ? res.ids : step.ids);
+    step.cards =
+      Array.isArray(res.cards) && res.cards.length
+        ? res.cards
+        : state.cards.filter((c) => goneIds.has(c.id));
+    step.edges = Array.isArray(res.edges) ? res.edges : [];
+    for (const [id, entry] of state.adding) {
+      if (entry.card && goneIds.has(entry.card.id)) state.adding.delete(id);
+    }
+    if (state.project !== project) return;
+    state.cards = state.cards.filter((c) => !goneIds.has(c.id));
+    state.edges = state.edges.filter((edge) => !goneIds.has(edge.from) && !goneIds.has(edge.to));
+    for (const id of goneIds) state.selectedIds.delete(id);
+    if (state.toastCardId && goneIds.has(state.toastCardId)) state.toastCardId = null;
+    if (state.lastTap.cardId && goneIds.has(state.lastTap.cardId)) state.lastTap.cardId = null;
+    renderBoard();
+    syncSelectionToServer();
+  }
+
+  async function restoreCards(step, project) {
+    const res = await apiPost("board.restore", { cards: step.cards, edges: step.edges || [] }, project);
+    if (state.project !== project) return;
+    const restored = new Set(step.cards.map((c) => c.id));
+    const cards = Array.isArray(res.cards) && res.cards.length ? res.cards : step.cards;
+    const edges = Array.isArray(res.edges) ? res.edges : [];
+    const knownCards = new Set(state.cards.map((c) => c.id));
+    for (const card of cards) {
+      if (!knownCards.has(card.id)) state.cards.push(card);
+    }
+    const knownEdges = new Set(state.edges.map((edge) => edge.id));
+    for (const edge of edges) {
+      if (!knownEdges.has(edge.id)) state.edges.push(edge);
+    }
+    state.selectedIds.clear();
+    for (const id of restored) state.selectedIds.add(id);
+    renderBoard();
+    syncSelectionToServer();
+  }
+
+  function applyPatches(rows) {
+    for (const { id, patch } of rows) {
+      const card = getCard(id);
+      if (!card) continue;
+      Object.assign(card, patch);
+      saveCardLayout(id, patch);
+    }
+    renderBoard();
+  }
+
+  async function deleteSelectedCards() {
+    if (state.edit.cardId || state.selectedIds.size === 0) return;
+    const cards = state.cards.filter(
+      (card) =>
+        state.selectedIds.has(card.id) && !state.deletingIds.has(card.id) && !isNewCard(card.id)
+    );
+    if (!cards.length) return;
+
+    const ids = cards.map((c) => c.id);
+    const step = { type: "delete", ids, cards: [], edges: [] };
+    for (const id of ids) state.deletingIds.add(id);
+    pushStep(step);
+    enqueue(async (project) => {
+      try {
+        await deleteCards(step, project);
+        if (state.project !== project) return;
+        const artboards = step.cards.filter((c) => c.kind === "artboard");
+        let msg;
+        if (artboards.length > 0 && artboards.length === step.cards.length) {
+          msg =
+            artboards.length === 1
+              ? `Removed ${cardLabel(artboards[0])} from board (HTML kept)`
+              : `Removed ${artboards.length} artboards from board (files kept)`;
+        } else if (artboards.length > 0) {
+          msg = `Removed ${step.cards.length} cards from board (HTML kept)`;
+        } else {
+          msg = step.cards.length === 1 ? "Deleted card" : `Deleted ${step.cards.length} cards`;
+        }
+        showToast(msg);
+      } catch (err) {
+        dropStep(step);
+        showToast(err.message || "Delete failed", { color: "var(--danger)" });
+      } finally {
+        for (const id of ids) state.deletingIds.delete(id);
+      }
+    });
+  }
+
+  function undo() {
+    runStep(state.undoStack, state.redoStack, undoStep, "Undo failed");
+  }
+
+  function redo() {
+    runStep(state.redoStack, state.undoStack, redoStep, "Redo failed");
+  }
+
+  function runStep(from, to, run, failure) {
+    if (state.edit.cardId || isDraft(state.gesture)) return;
+    const step = from.pop();
+    if (!step) return;
+    to.push(step);
+    enqueue(async (project) => {
+      if (state.project !== project) return;
+      try {
+        await run(step, project);
+      } catch (err) {
+        if (state.project !== project) return;
+        // It did not happen, so it stays where it was.
+        dropStep(step);
+        (run === undoStep ? state.undoStack : state.redoStack).push(step);
+        showToast(err.message || failure, { color: "var(--danger)" });
+      }
+    });
+  }
+
+  async function undoStep(step, project) {
+    if (step.type === "patch") {
+      applyPatches(step.before);
+    } else if (step.type === "delete") {
+      if (step.cards.length === 0) return; // the deletion itself was refused
+      await restoreCards(step, project);
+      showToast(
+        step.cards.length === 1
+          ? `Restored ${cardLabel(step.cards[0])}`
+          : `Restored ${step.cards.length} cards`
+      );
+    } else if (step.entry.card) {
+      step.ids = [step.entry.card.id];
+      await deleteCards(step, project);
+    } else {
+      // Never saved: it is only on this screen.
+      state.unsaved.delete(step.entry.id);
+      persistUnsaved();
+      dropLocalCard(step.entry.id);
+      renderSaveHealth();
+    }
+  }
+
+  async function redoStep(step, project) {
+    if (step.type === "patch") {
+      applyPatches(step.after);
+    } else if (step.type === "delete") {
+      await deleteCards(step, project);
+    } else if (step.entry.card) {
+      await restoreCards(step, project);
+    } else {
+      showNewCard(step.entry);
+      await sendNewCard(step.entry, step, project, false);
     }
   }
 
@@ -3205,6 +3938,15 @@
     if (e.button === 2) return; // Ignore right-click
     cancelCameraAnim();
 
+    if (DRAW_TOOLS.has(state.tool) && !state.spaceDown) {
+      // A palm resting on the screen neither ends a stylus stroke nor starts one of its own.
+      if (e.pointerType === "touch" && state.gesture && state.gesture.pointerType === "pen") return;
+      if (e.pointerType === "pen") {
+        state.activePointers.clear();
+        cancelDraft();
+      }
+    }
+
     state.activePointers.set(e.pointerId, {
       x: e.clientX,
       y: e.clientY,
@@ -3225,6 +3967,7 @@
           state.gesture = null;
           renderBoard();
         }
+        endDraftForPinch();
         state.gesture = {
           type: "pinch",
           lastDist: m.dist,
@@ -3240,9 +3983,8 @@
     // Focus viewport and clear stale HUD focus so keyboard shortcuts work cleanly
     focusViewport();
 
-    const cardEl = e.target && e.target.closest ? e.target.closest(".card") : null;
-    const cardId = cardEl ? cardEl.dataset.cardId : null;
-    const card = cardId ? getCard(cardId) : null;
+    const card = cardAt(e);
+    const cardId = card ? card.id : null;
     const isTouch = e.pointerType === "touch";
 
     // Middle-mouse drag, Space+drag, or Hand tool -> Pan
@@ -3259,10 +4001,16 @@
       return;
     }
 
-    // Note placement tool
-    if (state.tool === "note" && !state.edit.cardId) {
+    if (!state.edit.cardId && DRAW_TOOLS.has(state.tool) && state.tool !== "text") {
+      beginDraft(e);
+      return;
+    }
+
+    // Note and text placement tools
+    if ((state.tool === "note" || state.tool === "text") && !state.edit.cardId) {
       state.gesture = {
         type: "noteTap",
+        tool: state.tool,
         startX: e.clientX,
         startY: e.clientY,
         camStartX: state.camera.x,
@@ -3378,6 +4126,10 @@
 
     if (state.gesture) {
       const g = state.gesture;
+      if (isDraft(g)) {
+        if (g.pointerId === e.pointerId) moveDraft(g, e);
+        return;
+      }
       const dx = e.clientX - g.startX;
       const dy = e.clientY - g.startY;
       const dist = Math.hypot(dx, dy);
@@ -3452,7 +4204,7 @@
       if (!card) return;
       if (card.kind === "artboard") {
         enterArtboardEdit(card.id);
-      } else if (card.kind === "note" || card.kind === "idea") {
+      } else if (card.kind === "note" || card.kind === "idea" || card.kind === "text") {
         openEditNoteModal(card);
       }
       return;
@@ -3472,6 +4224,13 @@
     const g = state.gesture;
     if (!g) return;
 
+    if (isDraft(g)) {
+      if (g.pointerId !== e.pointerId) return;
+      if (e.type === "pointercancel") cancelDraft();
+      else endDraft(g, e);
+      return;
+    }
+
     if (g.type === "pinch") {
       if (state.activePointers.size < 2) {
         state.gesture = null;
@@ -3488,6 +4247,11 @@
         const card = getCard(g.cardId);
         const nx = Math.round(g.curX);
         const ny = Math.round(g.curY);
+        pushStep({
+          type: "patch",
+          before: [{ id: g.cardId, patch: { x: g.origX, y: g.origY } }],
+          after: [{ id: g.cardId, patch: { x: nx, y: ny } }],
+        });
         if (card) {
           card.x = nx;
           card.y = ny;
@@ -3518,7 +4282,8 @@
     if (g.type === "noteTap") {
       if (!g.moved) {
         const world = screenToWorld(e.clientX, e.clientY);
-        openCreateNoteModal(world.x, world.y);
+        if (g.tool === "text") openCreateTextModal(world.x, world.y);
+        else openCreateNoteModal(world.x, world.y);
       }
       return;
     }
@@ -3580,6 +4345,11 @@
         exitArtboardEdit();
         return;
       }
+      if (DRAW_TOOLS.has(state.tool)) {
+        e.preventDefault();
+        if (!cancelDraft()) setTool("select");
+        return;
+      }
       if (state.selectedIds.size > 0) {
         e.preventDefault();
         selectOnly(null, true);
@@ -3609,11 +4379,16 @@
       return;
     }
 
-    if (mod && !e.shiftKey && !e.altKey && matchesShortcutKey(e, "z", "KeyZ")) {
-      if (!state.edit.cardId && state.deleteUndoStack.length > 0) {
-        e.preventDefault();
-        if (!e.repeat) undoLastDelete();
-      }
+    if (mod && !e.altKey && matchesShortcutKey(e, "z", "KeyZ")) {
+      e.preventDefault();
+      if (e.shiftKey) redo();
+      else undo();
+      return;
+    }
+
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && matchesShortcutKey(e, "y", "KeyY")) {
+      e.preventDefault();
+      redo();
       return;
     }
 
@@ -3644,20 +4419,12 @@
     }
 
     if (!mod && !e.altKey) {
-      if (matchesShortcutKey(e, "v", "KeyV")) {
-        e.preventDefault();
-        setTool("select");
-        return;
-      }
-      if (matchesShortcutKey(e, "h", "KeyH")) {
-        e.preventDefault();
-        setTool("hand");
-        return;
-      }
-      if (matchesShortcutKey(e, "n", "KeyN")) {
-        e.preventDefault();
-        setTool("note");
-        return;
+      for (const [letter, tool] of TOOL_KEYS) {
+        if (matchesShortcutKey(e, letter, `Key${letter.toUpperCase()}`)) {
+          e.preventDefault();
+          if (!e.repeat) setTool(tool);
+          return;
+        }
       }
       if (e.code === "Space" && !state.spaceDown) {
         e.preventDefault();
@@ -3739,6 +4506,20 @@
       });
     }
 
+    for (const btn of dom.inkButtons) {
+      btn.addEventListener("click", () => {
+        pickInk(btn.dataset.ink);
+        focusViewport();
+      });
+    }
+    for (const btn of dom.figureButtons) {
+      btn.addEventListener("click", () => {
+        state.figure = btn.dataset.figure;
+        renderToolOptions();
+        focusViewport();
+      });
+    }
+
     // Bottom-right Zoom Pill
     dom.btnZoomOut.addEventListener("click", () => {
       const rect = dom.viewport.getBoundingClientRect();
@@ -3792,8 +4573,15 @@
     });
 
     // Modals
+    // The tap that opened a dialog also ends in a click, on the backdrop that is there by then:
+    // only a press that began on the backdrop closes it.
+    let pressedBackdrop = false;
+    dom.modalBackdrop.addEventListener("pointerdown", (e) => {
+      pressedBackdrop = e.target === dom.modalBackdrop;
+    });
     dom.modalBackdrop.addEventListener("click", (e) => {
-      if (e.target === dom.modalBackdrop) closeModal();
+      if (pressedBackdrop && e.target === dom.modalBackdrop) closeModal();
+      pressedBackdrop = false;
     });
     for (const btn of document.querySelectorAll(".modal-close")) {
       btn.addEventListener("click", closeModal);
@@ -3836,9 +4624,14 @@
     });
     dom.saveBannerCopy.addEventListener("click", copyUnsavedLayout);
     dom.saveBannerDiscard.addEventListener("click", dismissSaveHealth);
+    window.addEventListener("pagehide", () => {
+      // A stroke drawn a moment ago may not have reached the server: the next visit looks.
+      const sent = Array.from(state.adding.values()).filter((entry) => !entry.card);
+      if (sent.length > 0) persistUnsaved(sent.map(({ id, add, at }) => ({ id, add, at })));
+    });
     window.addEventListener("beforeunload", (e) => {
       if (state.unsaved.size === 0) return;
-      // Positions are kept in localStorage too, but leaving should still be a choice.
+      // They are kept in localStorage too, but leaving should still be a choice.
       e.preventDefault();
       e.returnValue = "";
     });

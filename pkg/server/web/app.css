@@ -355,6 +355,14 @@ textarea {
   cursor: crosshair;
 }
 
+.viewport.cursor-text {
+  cursor: text;
+}
+
+.viewport.cursor-eraser {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='8' fill='%23ffffff66' stroke='%23333' stroke-width='1.5'/%3E%3C/svg%3E") 10 10, crosshair;
+}
+
 .stage {
   position: absolute;
   top: 0;
@@ -387,6 +395,10 @@ textarea {
 
 .layer-cards {
   z-index: 3;
+}
+
+.layer-draft {
+  z-index: 4;
 }
 
 .layer-edit {
@@ -779,7 +791,28 @@ textarea {
   -webkit-user-drag: none;
 }
 
-/* Shape & Ink Cards */
+/* Shape, Ink & Text Cards: over the other cards, and under the pointer only where they are drawn,
+   which app.js works out (cardAt). */
+
+.card-shape,
+.card-ink,
+.card-text {
+  z-index: 2;
+  pointer-events: none;
+}
+
+.card-shape.is-backdrop {
+  z-index: -1;
+}
+
+.card-text {
+  background: transparent;
+}
+
+.text-body {
+  white-space: pre;
+  line-height: 1.38;
+}
 
 .card-shape {
   background: transparent;
@@ -796,6 +829,19 @@ textarea {
   height: 100%;
   overflow: visible;
   pointer-events: none;
+}
+
+/* As thick as in the Mac app, but never too thin to see on a board that is zoomed out. */
+.shape-svg > * {
+  stroke-width: max(2.2px, calc(var(--inv-z, 1) * 1.25px));
+}
+
+.ink-svg path {
+  stroke-width: max(2.5px, calc(var(--inv-z, 1) * 1.5px));
+}
+
+.ink-svg path.is-marker {
+  stroke-width: max(14px, calc(var(--inv-z, 1) * 4px));
 }
 
 .shape-label {
@@ -1381,6 +1427,67 @@ textarea {
   color: #ffffff;
 }
 
+/* Drawing options, above the tool dock */
+
+.tool-options {
+  bottom: calc(64px + var(--safe-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px;
+  gap: 4px;
+}
+
+.figure-options,
+.ink-options {
+  display: flex;
+  gap: 2px;
+}
+
+.figure-options {
+  padding-right: 5px;
+  border-right: 1px solid var(--border);
+}
+
+.option-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.option-btn:hover {
+  background: var(--surface-elevated);
+}
+
+.option-btn[data-figure].is-active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.ink-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px var(--hud-border);
+}
+
+.option-btn.is-active .ink-swatch {
+  box-shadow: 0 0 0 2.5px var(--hud-bg), 0 0 0 4.5px var(--accent);
+}
+
+.ink-ink { background: var(--ink-default); }
+.ink-red { background: #e5484d; }
+.ink-blue { background: #3b82f6; }
+.ink-green { background: #2f9e5f; }
+.ink-yellow { background: #f2c200; }
+
 .zoom-readout {
   min-width: 48px;
   padding: 4px 6px;
@@ -1901,7 +2008,6 @@ textarea {
   .hud-meta,
   .hud-sep-conn,
   .conn-label,
-  .tool-label,
   .kbd {
     display: none;
   }
@@ -1963,17 +2069,43 @@ textarea {
 
   .hud-bottom-center {
     bottom: calc(10px + var(--safe-bottom));
-    left: calc(10px + var(--safe-left));
-    transform: none;
+    max-width: calc(100vw - 16px);
+    gap: 1px;
+  }
+
+  .tool-btn {
+    padding: 11px;
+  }
+
+  .tool-options {
+    bottom: calc(62px + var(--safe-bottom));
+    max-width: calc(100vw - 16px);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .figure-options {
+    padding-right: 0;
+    border-right: none;
+  }
+
+  .option-btn {
+    width: 38px;
+    height: 38px;
   }
 
   .hud-bottom-right {
-    bottom: calc(10px + var(--safe-bottom));
+    bottom: calc(62px + var(--safe-bottom));
     right: calc(10px + var(--safe-right));
   }
 
+  /* The drawing options need the room; two fingers zoom meanwhile. */
+  .has-tool-options .hud-bottom-right {
+    display: none;
+  }
+
   .hud-bottom-left {
-    bottom: calc(62px + var(--safe-bottom));
+    bottom: calc(154px + var(--safe-bottom));
     left: calc(10px + var(--safe-left));
     right: calc(10px + var(--safe-right));
     max-width: none;
