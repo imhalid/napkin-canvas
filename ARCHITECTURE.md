@@ -53,7 +53,7 @@ From the bottom up. A package may use only those above it in this table.
 | `watcher` | Finds artboards in a folder and reports changes, and tells the program's own writes from outside ones |
 | `web` | HTTP and SSE: connections, limits, streams |
 | `server` | Every operation an agent or the Web UI can call, presence, events and long polls, and the Web UI's files |
-| `mcp` | The stdio MCP bridge: tool names, schemas, descriptions and the `initialize` instructions |
+| `mcp` | MCP: tool names, schemas, descriptions and the `initialize` instructions, and the stdio bridge. `server` answers the same messages at `/mcp` |
 | `app` | The macOS app: event loop, input, Edit mode, home screen, saving, Metal frames |
 | `napkin` | The `napkin` binary and its commands |
 | `reftest` | A development tool: compares pairs of pages by their pixels, for `tools/wpt.py` and `tools/pages.py` |
@@ -86,7 +86,7 @@ The allocators of macOS and Linux keep large blocks that were freed, macOS every
 
 ## The server
 
-`POST /api/<op>?project=NAME`, `GET /api/events?project=NAME` (SSE), `GET /media/<project>/<file>`, `GET /health`, and the Web UI at `/`. It binds `127.0.0.1` unless told otherwise, and refuses a public address without a token.
+`POST /api/<op>?project=NAME`, `GET /api/events?project=NAME` (SSE), `GET /media/<project>/<file>`, `GET /health`, `POST /mcp` (MCP's Streamable HTTP, without sessions), and the Web UI at `/`. It binds `127.0.0.1` unless told otherwise, and refuses a public address without a token.
 
 Operations: `board.get`, `card.add`, `card.update`, `card.delete`, `connect`, `disconnect`, `board.restore`, `show`, `draw`, `mentions`, `mention.reply`, `mention.done`, `mention.wait`, `artboard.list`, `artboard.open`, `artboard.create`, `artboard.duplicate`, `artboard.inspect`, `artboard.tree`, `artboard.patch`, `artboard.shot`, `export.pdf`, `fonts.list`, `font.install`, `projects.list`, `projects.create`, `file.read`, `file.write`, `selection.get`, `selection.set`, `agent.join`, `agent.cursor`, `agent.claim`, `agent.release`, `agent.broadcast`, `agents.list`, `events.wait`. [docs/MCP.md](docs/MCP.md) says what they are for and how errors look.
 

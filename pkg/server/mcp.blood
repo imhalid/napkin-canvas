@@ -1,0 +1,84 @@
+/// `POST /mcp`: MCP's Streamable HTTP, for clients that cannot start `napkin mcp`, such as claude.ai.
+///
+/// Every request stands alone. A call that is done soon is answered with JSON. One that takes longer
+/// turns into an event stream, because proxies give up on a silent request (Cloudflare after 125 s).
+namespace server
+
+/// What is on its way to the client of one request.
+priv struct OnTheWay {
+    /// The client can read an event stream.
+    streams: bool
+    streaming: bool = false
+    started: u64
+    next: u64
+}
+
+priv fn mcp_message(state: AppState, request: web.Request, mut exchange: web.Exchange) needs { OpServices, std.sys.Net, std.sys.Poll } {
+    // A client of a later protocol takes this for a server of an earlier one, and says `initialize`.
+    if request.header("mcp-protocol-version") is .Some(version) && !mcp.speaks(version.trim()) {
+        let known: Vec<str> = []
+        for v in mcp.SUPPORTED_PROTOCOL_VERSIONS { known.push(v.clone()) }
+        exchange.reply(refused_message(mcp.INVALID_REQUEST, "Unsupported MCP-Protocol-Version; send initialize first. Supported: ${std.text.join(known, ", ")}"))
+        return
+    }
+    let message = match move mcp.parse_json(request.body.view_of()) {
+        .Ok(value) => value
+        .Err(why) => {
+            exchange.reply(refused_message(mcp.PARSE_ERROR, "Parse error: $why"))
+            return
+        }
+    }
+    let named = filled(request.param("agent")) ?? request.header(AGENT_HEADER) ?? agent_of_session(request) ?? ""
+    let session = mcp.McpServer.over_http(state.config.public_url ?? "http://${request.header("host") ?? "127.0.0.1"}", filled(.Some(named)))
+        .with_default_project(filled(request.param("project")) ?? state.config.default_project)
+    let now = std.sys.Clock.now()
+    let period = state.config.mcp_keepalive_ms * 1_000_000
+    let reply = OnTheWay { streams: lower(request.header("accept") ?? "").contains("text/event-stream"), started: now, next: now + period }
+    let answer = session.handle_with(message) { call =>
+        let caller = Caller { project: .Some(call.project.clone()), agent: call.agent.clone() }
+        let body = call.arguments.encode()
+        let done: Result<str, ServerError> = try state.run(call.op, caller, std.bytes.of_str(body), { => still_there(call, period, mut reply, mut exchange) })
+        match move done {
+            .Ok(text) => mcp.call_result(mcp.parse_json(std.bytes.of_str(text)))
+            .Err(why) => mcp.call_result(.Err(why.message.clone()))
+        }
+    }
+    let .Some(found) = answer else {
+        if !reply.streaming { exchange.reply(web.Response.new(202)) }
+        return
+    }
+    if reply.streaming {
+        let _ = exchange.send_event(web.SseEvent { event: "message", data: found.encode(), id: 0 })
+        return
+    }
+    let response = web.Response.json(200, found.encode())
+    if session.client_agent() is .Some(name) { response.add_header("mcp-session-id", "$name.${fresh_hex()}") }
+    exchange.reply(move response)
+}
+
+/// [[web.Exchange.live]], with a sign of life for the client when one is due.
+priv fn still_there(call: mcp.Call, period: u64, mut reply: OnTheWay, mut exchange: web.Exchange) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !exchange.live() { return false }
+    let now = std.sys.Clock.now()
+    if !reply.streams || now < reply.next { return true }
+    if !reply.streaming {
+        reply.streaming = true
+        if !exchange.start_sse() { return false }
+    }
+    reply.next = now + period
+    match call.progress_after(now - reply.started) {
+        .Some(note) => exchange.send_event(web.SseEvent { event: "message", data: note.encode(), id: 0 })
+        .None => exchange.send_chunk(std.bytes.of_str(": waiting\n\n"))
+    }
+}
+
+/// The name `initialize` was given, which the session id begins with: the server itself keeps nothing.
+priv fn agent_of_session(request: web.Request) -> Option<str> {
+    let id = request.header("mcp-session-id")?
+    let end = id.len()
+    while end > 0 && id.byte(end - 1) != '.' { end -= 1 }
+    if end < 2 { return .None }
+    .Some(id[..end - 1].clone())
+}
+
+priv fn refused_message(code: i64, why: str) -> web.Response { web.Response.json(400, mcp.error_response(.Null, code, why).encode()) }

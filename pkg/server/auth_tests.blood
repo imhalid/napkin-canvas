@@ -60,6 +60,9 @@ fn play_token(h: Harness) needs { PlayServices } fails { Trouble } {
         assert said.status == 401
         assert said.at("authRequired") == "true"
     }
+    let ping = "{'jsonrpc':'2.0','id':1,'method':'ping'}"
+    assert h.send("POST", "/mcp", "", ping)?.status == 401
+    assert h.send("POST", "/mcp", "Authorization: Bearer canvas-secret-123\r\n", ping)?.status == 200
     let get_board = "/api/board.get?project=deck"
     assert h.send("POST", get_board, "Authorization: Bearer wrong\r\n", "{}")?.status == 401
     let bearer = h.send("POST", get_board, "Authorization: Bearer canvas-secret-123\r\n", "{}")?
@@ -101,6 +104,7 @@ test "allowed origins and forwarded hosts" {
 fn play_origins(h: Harness) needs { PlayServices } fails { Trouble } {
     let studio = "https://studio.example.com"
     assert h.send("POST", "/api/board.get", "Origin: https://evil.example\r\n", "{}")?.status == 403
+    assert h.send("POST", "/mcp", "Origin: https://evil.example\r\n", "{'jsonrpc':'2.0','id':1,'method':'ping'}")?.status == 403
 
     let preflight = h.send("OPTIONS", "/api/board.get", "Origin: $studio\r\n", "")?
     assert preflight.status == 204

@@ -203,6 +203,15 @@ env = { NAPKIN_URL = "https://canvas.example.com", NAPKIN_TOKEN = "your-token-he
 }
 ```
 
+### claude.ai (web and mobile) & other HTTP clients
+
+These need no `napkin` binary: the server answers MCP itself at `/mcp`. On claude.ai, add a custom connector:
+
+- URL: `https://canvas.example.com/mcp`
+- Request header: `Authorization` with the value `Bearer your-token-here`
+
+The calls come from Anthropic's servers, so the address must be reachable from the public internet on port 443. A server that is only on your tailnet (Option A) is not. The token gives full access to the boards and files of the server, so enter it only in clients you trust. More in [docs/MCP.md](../docs/MCP.md#claudeai-and-other-clients-over-http).
+
 ### CLI & HTTP API
 
 ```bash
