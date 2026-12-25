@@ -1,0 +1,139 @@
+/// Signing in to `/mcp`, as claude.ai does it for a member of an organization.
+namespace server
+
+priv const URL: str = "https://canvas.example.ts.net"
+priv const CLAUDE: str = "https://claude.ai/api/mcp/auth_callback"
+priv const CLAUDE_SENT: str = "https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback"
+// The pair of RFC 7636, appendix B.
+priv const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+priv const CHALLENGE: str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+test "signing in to mcp" {
+    provide { sk.Lib, Machine } { assert with_config(ServerConfig { token: .Some("canvas-secret-123"), public_url: .Some(URL) }, .SignIn) == "" }
+}
+
+test "a canvas without a token has no sign-in" {
+    provide { sk.Lib, Machine } { assert with_config(ServerConfig {}, .OpenSignIn) == "" }
+}
+
+test "a key used twice has two owners" {
+    let l = Logins { codes: [], grants: [] }
+    l.keep(Grant { id: "g", turn: 0, turned_ms: 0, revoked: false })
+    assert l.renew("g", 0, 1_000) == .Some(1)
+    // The answer got lost and the client asks again.
+    assert l.renew("g", 0, 2_000) == .Some(1)
+    assert l.renew("g", 1, 500_000) == .Some(2)
+    assert l.renew("g", 0, 500_001) is .None
+    assert l.renew("g", 2, 500_002) is .None
+    // Known again after a restart.
+    assert l.renew("other", 7, 600_000) == .Some(8)
+    for i in 0..MAX_GRANTS + 5 { l.keep(Grant { id: "$i", turn: 0, turned_ms: 0, revoked: false }) }
+    assert l.grants.len() == MAX_GRANTS
+}
+
+test "keys belong to one token, one kind and one client" {
+    let made = signed_key("token", "r", Key { grant: "g", turn: 3, until_ms: 99 }, "client")
+    let key = read_key("token", "r", made, "client")
+    assert key is .Some(k) && k.grant == "g" && k.turn == 3 && k.until_ms == 99
+    assert read_key("changed", "r", made, "client") is .None
+    assert read_key("token", "a", made, "client") is .None
+    assert read_key("token", "r", made, "someone") is .None
+    assert read_key("token", "r", made.replace(".99.", ".999."), "client") is .None
+    for junk in ["", "r", "r.g.3.99", "r.g.3.99.", "r.g.3.99.00.1", "...."] { assert read_key("token", "r", junk, "client") is .None }
+}
+
+test "where a sign-in may lead" {
+    assert trusted_host(CLAUDE) == .Some("claude.ai") && trusted_host("https://claude.com/api/mcp/auth_callback") == .Some("claude.com")
+    for local in ["http://localhost:3118/callback", "http://127.0.0.1/callback", "http://[::1]:9/", "http://localhost"] { assert trusted_host(local).is_some() }
+    for bad in [
+        "", "https://claude.ai", "https://claude.ai/api/mcp/auth_callback/", "https://claude.ai.evil.example/api/mcp/auth_callback", "http://claude.ai/api/mcp/auth_callback",
+        "https://evil.example/", "http://localhost.evil.example/", "http://localhost@evil.example/", "http://localhost:80@evil.example/", "http://localhost:x/",
+        "http://127.0.0.1.evil.example/", "javascript:alert(1)", "https://localhost/callback", "http://localhost/\r\nset-cookie: a=b", "http://localhost\\@evil.example/", "HTTP://evil.example/",
+    ] { assert trusted_host(bad).is_none() }
+}
+
+priv fn asking(redirect: str) -> str { "response_type=code&client_id=c1&redirect_uri=$redirect&state=a%26b%22%3E&code_challenge=$CHALLENGE&code_challenge_method=S256&resource=https%3A%2F%2Fcanvas.example.ts.net%2Fmcp" }
+
+/// Types the token on the page and returns the code Claude is sent.
+priv fn Harness.sign_in(h: Harness) -> str needs { std.sys.Net } fails { Trouble } {
+    let gone = h.send("POST", "/oauth/authorize", "Origin: $URL\r\n", "${asking(CLAUDE_SENT)}&token=canvas-secret-123")?
+    if gone.status != 303 { fail Trouble { what: "no redirect but ${gone.status} ${gone.text()}" } }
+    let to = gone.field("location")
+    must(to.starts_with("$CLAUDE?code=") && to.ends_with("&state=a%26b%22%3E&iss=https%3A%2F%2Fcanvas.example.ts.net"), "a way back, not $to")?
+    let rest: str = to["$CLAUDE?code=".len()..].clone()
+    rest.split("&")[0].clone()
+}
+
+priv fn Harness.keys_for(h: Harness, code: str, client: str, verifier: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    h.send("POST", "/oauth/token", "", "grant_type=authorization_code&code=$code&client_id=$client&redirect_uri=$CLAUDE_SENT&code_verifier=$verifier")?
+}
+
+fn play_sign_in(h: Harness) needs { PlayServices } fails { Trouble } {
+    let ping = "{'jsonrpc':'2.0','id':1,'method':'ping'}"
+    let refused = h.send("POST", "/mcp", "", ping)?
+    assert refused.status == 401 && refused.field("www-authenticate") == "Bearer resource_metadata=\"$URL/.well-known/oauth-protected-resource/mcp\""
+    for path in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"] {
+        let about = h.get(path)?
+        assert about.status == 200 && about.at("resource") == "$URL/mcp" && about.at("authorization_servers.0") == URL
+    }
+    let how = h.get("/.well-known/oauth-authorization-server")?
+    assert how.at("issuer") == URL && how.at("token_endpoint") == "$URL/oauth/token" && how.at("code_challenge_methods_supported.0") == "S256"
+
+    let known = h.send("POST", "/oauth/register", "", "{'client_name':'Claude','redirect_uris':['$CLAUDE']}")?
+    assert known.status == 201 && known.at("client_id").starts_with("napkin-") && known.at("redirect_uris.0") == CLAUDE && known.at("token_endpoint_auth_method") == "none"
+    assert h.send("POST", "/oauth/register", "", "{'redirect_uris':['$CLAUDE','https://evil.example/cb']}")?.at("error") == "invalid_redirect_uri"
+    for body in ["{}", "[]", "{'redirect_uris':[]}", "{'redirect_uris':[5]}", "nonsense"] { assert h.send("POST", "/oauth/register", "", body)?.status == 400 }
+
+    // The page names who asks, and nothing of the link becomes markup.
+    let page = h.get("/oauth/authorize?${asking(CLAUDE_SENT)}")?
+    assert page.status == 200 && page.field("content-type").starts_with("text/html") && page.field("content-security-policy").contains("frame-ancestors 'none'")
+    assert page.text().contains("<strong>claude.ai</strong>") && page.text().contains("value=\"a&amp;b&quot;&gt;\"")
+    assert h.get("/oauth/authorize?${asking("http%3A%2F%2Flocalhost%3A3118%2Fcallback")}")?.text().contains("A program on your computer (localhost)")
+    // A stranger's address gets neither a page to type in nor a redirect.
+    for method in ["GET", "POST"] {
+        let said = asking("https%3A%2F%2Fevil.example%2Fcb")
+        let stranger = if method == "GET" { h.get("/oauth/authorize?$said")? } else { h.send("POST", "/oauth/authorize", "Origin: $URL\r\n", "$said&token=canvas-secret-123")? }
+        assert stranger.status == 400 && stranger.field("location") == "" && !stranger.text().contains("name=\"token\"")
+    }
+    assert h.get("/oauth/authorize?${asking(CLAUDE_SENT).replace("S256", "plain")}")?.field("location").starts_with("$CLAUDE?error=invalid_request")
+    assert h.get("/oauth/authorize?${asking(CLAUDE_SENT).replace("canvas.example", "other.example")}")?.field("location").starts_with("$CLAUDE?error=invalid_target")
+    let wrong = h.send("POST", "/oauth/authorize", "Origin: $URL\r\n", "${asking(CLAUDE_SENT)}&token=nope")?
+    assert wrong.status == 401 && wrong.field("location") == "" && wrong.text().contains("not the token of this canvas") && !wrong.text().contains("nope")
+    assert h.send("POST", "/oauth/authorize", "Origin: https://evil.example\r\n", "${asking(CLAUDE_SENT)}&token=canvas-secret-123")?.status == 403
+
+    // A code is good once, for the client that asked, with its verifier.
+    assert h.keys_for(h.sign_in()?, "c2", VERIFIER)?.at("error") == "invalid_grant"
+    assert h.keys_for(h.sign_in()?, "c1", "x${VERIFIER[1..]}")?.at("error") == "invalid_grant"
+    let code = h.sign_in()?
+    let keys = h.keys_for(code, "c1", VERIFIER)?
+    assert keys.status == 200 && keys.at("token_type") == "Bearer" && keys.at("expires_in") == "3600" && keys.field("cache-control") == "no-store"
+    assert !keys.text().contains("canvas-secret-123")
+    assert h.keys_for(code, "c1", VERIFIER)?.at("error") == "invalid_grant"
+
+    // The key opens `/mcp` and nothing else.
+    let access = "Authorization: Bearer ${keys.at("access_token")}\r\n"
+    assert h.send("POST", "/mcp", access, ping)?.status == 200
+    assert h.send("POST", "/api/board.get?project=deck", access, "{}")?.status == 401
+    assert h.send("GET", "/api/events?project=deck", access, "")?.status == 401
+    let broken = h.send("POST", "/mcp", "Authorization: Bearer ${keys.at("refresh_token")}\r\n", ping)?
+    assert broken.status == 401 && broken.field("www-authenticate").contains("error=\"invalid_token\"")
+
+    let renew = "grant_type=refresh_token&client_id=c1&refresh_token="
+    let next = h.send("POST", "/oauth/token", "", "$renew${keys.at("refresh_token")}")?
+    assert next.status == 200 && next.at("refresh_token") != keys.at("refresh_token")
+    assert h.send("POST", "/mcp", "Authorization: Bearer ${next.at("access_token")}\r\n", ping)?.status == 200
+    assert h.send("POST", "/oauth/token", "", "${renew.replace("c1", "c2")}${next.at("refresh_token")}")?.at("error") == "invalid_grant"
+    assert h.send("POST", "/oauth/token", "", "${renew}junk")?.at("error") == "invalid_grant"
+    assert h.send("POST", "/oauth/token", "", "grant_type=password")?.at("error") == "unsupported_grant_type"
+    // Used again when it is two turns old: whoever holds the grant now loses it too.
+    let third = h.send("POST", "/oauth/token", "", "$renew${next.at("refresh_token")}")?
+    assert h.send("POST", "/oauth/token", "", "$renew${keys.at("refresh_token")}")?.at("error") == "invalid_grant"
+    assert h.send("POST", "/mcp", "Authorization: Bearer ${third.at("access_token")}\r\n", ping)?.status == 401
+    // Only who comes with a key may send much.
+    assert h.send("POST", "/mcp", "", " ".repeat(web.DEFAULT_BODY_LIMIT + 1))?.status == 413
+}
+
+fn play_open_sign_in(h: Harness) needs { PlayServices } fails { Trouble } {
+    assert h.send("POST", "/mcp", "", "{'jsonrpc':'2.0','id':1,'method':'ping'}")?.status == 200
+    for path in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server", "/oauth/authorize"] { assert h.get(path)?.status == 404 }
+}

@@ -53,16 +53,20 @@ pub fn extract_cookie(request: Request, name: str) -> Option<str> {
     .None
 }
 
+/// The token of `Authorization: Bearer <token>`.
+pub fn bearer(request: Request) -> Option<str> {
+    let auth: str = std.text.trim(request.header("authorization")?)
+    let at: u64 = 0
+    while at < auth.len() && auth.byte(at) != ' ' && auth.byte(at) != '\t' { at += 1 }
+    if at == auth.len() || lower(auth[0..at].clone()) != "bearer" { return .None }
+    .Some(std.text.trim(auth[at + 1..auth.len()].clone()))
+}
+
 /// Whether the request carries `Authorization: Bearer <token>`, `X-Canvas-Token: <token>` or a
 /// `canvas_session` cookie matching `expected_token`.
 pub fn is_authorized(request: Request, expected_token: str) -> bool {
-    if request.header("authorization") is .Some(raw) {
-        let auth: str = std.text.trim(raw)
-        let at: u64 = 0
-        while at < auth.len() && auth.byte(at) != ' ' && auth.byte(at) != '\t' { at += 1 }
-        if at < auth.len() && lower(auth[0..at].clone()) == "bearer" {
-            if constant_time_eq(std.text.trim(auth[at + 1..auth.len()].clone()), expected_token) { return true }
-        }
+    if bearer(request) is .Some(token) {
+        if constant_time_eq(token, expected_token) { return true }
     }
     if request.header(TOKEN_HEADER) is .Some(token) {
         if constant_time_eq(std.text.trim(token), expected_token) { return true }

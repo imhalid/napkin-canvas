@@ -1,0 +1,434 @@
+/// Signing in to `/mcp` with OAuth 2.1, so that a connector shared by a whole organization, as on
+/// claude.ai, still opens only for who knows the server's token.
+///
+/// The person types the token on a page of this server. The client gets keys of its own that open
+/// `/mcp` and nothing else. They are signed with a secret made from the token: they outlive a
+/// restart, and end when the token is changed.
+namespace server
+
+/// Where the sign-in happens. Open to everyone.
+priv const OAUTH_PATHS: [str; 6] = [
+    "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
+    "/oauth/register", "/oauth/authorize", "/oauth/token",
+]
+priv fn is_oauth_path(path: str) -> bool {
+    for known in OAUTH_PATHS { if known == path { return true } }
+    false
+}
+
+/// Where a code may be sent, besides to a program on the person's own computer. With any other
+/// address a link to the sign-in page could hand the boards to a stranger.
+priv const OAUTH_REDIRECTS: [str; 2] = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"]
+priv const CODE_MS: u64 = 120_000
+priv const ACCESS_MS: u64 = 3_600_000
+/// Counted from the last use.
+priv const REFRESH_MS: u64 = 7_776_000_000
+/// How long the key before the current one still renews: its answer may have been lost.
+priv const RENEW_AGAIN_MS: u64 = 60_000
+priv const MAX_CODES: u64 = 32
+priv const MAX_GRANTS: u64 = 256
+priv const MAX_PARAM: u64 = 2048
+priv const SIGN_IN_CSP: str = "default-src 'none'; style-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'"
+
+// ----- what the server remembers --------------------------------------------------------
+
+/// A sign-in the client has not collected yet.
+priv struct Code { secret: str, client: str, redirect: str, challenge: str, until_ms: u64 }
+
+/// One signed-in client. After a restart it is known again from its first renewal on.
+priv struct Grant { id: str, turn: u64, turned_ms: u64, revoked: bool }
+
+struct Logins { codes: Vec<Code>, grants: Vec<Grant> }
+
+/// Ends in [[server.LoginState.release]].
+struct LoginState { priv table: std.sync.Shared<std.sync.Mutex<Logins>> }
+
+fn LoginState.new() -> LoginState { LoginState { table: std.sync.Shared.new_mutex(Logins { codes: [], grants: [] }) } }
+
+fn LoginState.release(move s: LoginState) {
+    let LoginState { table } = move s
+    std.sync.Shared.release_mutex_with(move table) { move _ => () }
+}
+
+fn Logins.keep(mut l: Logins, grant: Grant) {
+    if l.grants.len() >= MAX_GRANTS { let _ = l.grants.try_remove(0) }
+    l.grants.push(grant.clone())
+}
+
+/// The turn the next key of `id` has, when the one of `turn` may renew. A key used again long
+/// after its turn has two owners: neither keeps the grant.
+fn Logins.renew(mut l: Logins, id: str, turn: u64, now: u64) -> Option<u64> {
+    let .Some(at) = l.grants.find_index({ g => g.id == id }) else {
+        l.keep(Grant { id: id.clone(), turn: turn + 1, turned_ms: now, revoked: false })
+        return .Some(turn + 1)
+    }
+    if l.grants[at].revoked { return .None }
+    let current = l.grants[at].turn
+    if turn + 1 == current && now < l.grants[at].turned_ms + RENEW_AGAIN_MS { return .Some(current) }
+    if turn < current {
+        l.grants[at].revoked = true
+        return .None
+    }
+    l.grants[at].turn = turn + 1
+    l.grants[at].turned_ms = now
+    .Some(turn + 1)
+}
+
+/// The code with this secret, which is then gone.
+priv fn Logins.collect(mut l: Logins, secret: str, now: u64) -> Option<Code> {
+    let found: Option<Code> = .None
+    let rest: Vec<Code> = []
+    for code in l.codes {
+        if web.constant_time_eq(code.secret, secret) { found = .Some(code.clone()) } else if code.until_ms > now { rest.push(code.clone()) }
+    }
+    l.codes = rest
+    let code = found?
+    if code.until_ms > now { .Some(code) } else { .None }
+}
+
+// ----- keys -----------------------------------------------------------------------------
+
+/// What a key says once its signature is right.
+priv struct Key { grant: str, turn: u64, until_ms: u64 }
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn signature(token: str, said: str, client: str) -> str {
+    let secret: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str(token), std.bytes.of_str("napkin-canvas-oauth-v1"))
+    let mac: [u8; 32] = std.crypto.hmac_sha256(secret, std.bytes.of_str("$said\n$client"))
+    hex(mac)
+}
+
+/// `kind` is `a` for access and `r` for renewal; a renewal key is good only for its client.
+priv fn signed_key(token: str, kind: str, key: Key, client: str) -> str {
+    let said = "$kind.${key.grant}.${key.turn}.${key.until_ms}"
+    "$said.${signature(token, said, client)}"
+}
+
+/// The key when this server signed it, however old it is.
+priv fn read_key(token: str, kind: str, text: str, client: str) -> Option<Key> {
+    let parts: Vec<str> = []
+    for part in text.split(".") { parts.push(part.clone()) }
+    if parts.len() != 5 || parts[0] != kind { return .None }
+    let said = "$kind.${parts[1]}.${parts[2]}.${parts[3]}"
+    if !web.constant_time_eq(parts[4], signature(token, said, client)) { return .None }
+    .Some(Key { grant: parts[1].clone(), turn: parse_whole(parts[2])?, until_ms: parse_whole(parts[3])? })
+}
+
+/// Whether the request comes with a key of this server, even one that has run out: such a client
+/// is told so, whatever the size of what it sends.
+priv fn known_to_mcp(state: AppState, request: web.Request) -> bool {
+    let .Some(token) = state.config.token else { return true }
+    if web.is_authorized(request, token) { return true }
+    let .Some(text) = web.bearer(request) else { return false }
+    read_key(token, "a", text, "").is_some()
+}
+
+priv fn may_use_mcp(state: AppState, request: web.Request) -> bool needs { std.sys.Clock } {
+    let .Some(token) = state.config.token else { return true }
+    if web.is_authorized(request, token) { return true }
+    let .Some(text) = web.bearer(request) else { return false }
+    let .Some(key) = read_key(token, "a", text, "") else { return false }
+    if key.until_ms <= model.now_ms() { return false }
+    !std.sync.Shared.with_mutex(state.logins.table) { mut l => l.grants.any({ g => g.id == key.grant && g.revoked }) }
+}
+
+/// The refusal that leads a client to the sign-in.
+priv fn sign_in_first(state: AppState, request: web.Request) -> web.Response {
+    let reply = web.Response.error(401, "Authentication required")
+    let why = if web.bearer(request).is_some() { "error=\"invalid_token\", " } else { "" }
+    reply.add_header("www-authenticate", "Bearer ${why}resource_metadata=\"${own_url(state, request)}/.well-known/oauth-protected-resource/mcp\"")
+    reply
+}
+
+// ----- the routes -----------------------------------------------------------------------
+
+/// This server's address as the client knows it.
+priv fn own_url(state: AppState, request: web.Request) -> str {
+    if state.config.public_url is .Some(url) { return url.clone() }
+    let scheme = if web.is_https_request(request, .None) { "https" } else { "http" }
+    "$scheme://${request.header("host") ?? "127.0.0.1"}"
+}
+
+priv fn oauth(state: AppState, request: web.Request, mut exchange: web.Exchange) needs { std.sys.Clock, std.sys.Random } {
+    // An open server has nothing to sign in to.
+    let .Some(token) = state.config.token else {
+        exchange.reply(web.not_found())
+        return
+    }
+    let path = request.path
+    if path == "/oauth/authorize" {
+        if request.is_method("POST") {
+            exchange.reply(allow(state, token, request))
+        } else if allowed(request, "GET", mut exchange) {
+            exchange.reply(ask(state, request))
+        }
+        return
+    }
+    if path == "/oauth/register" || path == "/oauth/token" {
+        if allowed(request, "POST", mut exchange) { exchange.reply(if path == "/oauth/token" { exchange_code(state, token, request) } else { register(request) }) }
+        return
+    }
+    if allowed(request, "GET", mut exchange) { exchange.reply(if path == "/.well-known/oauth-authorization-server" { sign_in_metadata(state, request) } else { resource_metadata(state, request) }) }
+}
+
+priv fn resource_metadata(state: AppState, request: web.Request) -> web.Response {
+    let url = own_url(state, request)
+    let o = Obj.new()
+    o.text("resource", "$url/mcp")
+    o.text("resource_name", "Napkin Canvas")
+    o.raw("authorization_servers", texts_json([url]))
+    o.raw("bearer_methods_supported", texts_json(["header"]))
+    web.Response.json(200, o.finish())
+}
+
+priv fn sign_in_metadata(state: AppState, request: web.Request) -> web.Response {
+    let url = own_url(state, request)
+    let o = Obj.new()
+    o.text("issuer", url)
+    o.text("authorization_endpoint", "$url/oauth/authorize")
+    o.text("token_endpoint", "$url/oauth/token")
+    o.text("registration_endpoint", "$url/oauth/register")
+    o.raw("response_types_supported", texts_json(["code"]))
+    o.raw("grant_types_supported", texts_json(["authorization_code", "refresh_token"]))
+    o.raw("code_challenge_methods_supported", texts_json(["S256"]))
+    o.raw("token_endpoint_auth_methods_supported", texts_json(["none"]))
+    o.flag("authorization_response_iss_parameter_supported", true)
+    web.Response.json(200, o.finish())
+}
+
+/// An error as OAuth words it.
+priv fn oauth_error(code: str, why: str) -> web.Response {
+    let o = Obj.new()
+    o.text("error", code)
+    o.text("error_description", why)
+    secret_reply(400, o.finish())
+}
+
+priv fn secret_reply(status: u16, body: str) -> web.Response {
+    let reply = web.Response.json(status, body)
+    reply.add_header("cache-control", "no-store")
+    reply
+}
+
+/// The host a code may go to for `redirect`; `.None` when it may not go there.
+priv fn trusted_host(redirect: str) -> Option<str> {
+    if redirect.len() > MAX_PARAM { return .None }
+    for known in OAUTH_REDIRECTS {
+        if redirect == known { return .Some(known["https://".len()..known.len() - "/api/mcp/auth_callback".len()].clone()) }
+    }
+    if !redirect.starts_with("http://") { return .None }
+    let rest = redirect["http://".len()..].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' {
+        let b = rest.byte(end)
+        if !(is_alnum(b) || b == '.' || b == ':' || b == '[' || b == ']') { return .None }
+        end += 1
+    }
+    for i in end..rest.len() { if rest.byte(i) <= 32 || rest.byte(i) >= 127 || rest.byte(i) == '#' || rest.byte(i) == '\\' { return .None } }
+    let host = rest[..end].clone()
+    for local in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == local { return .Some(local.clone()) }
+        if host.starts_with("$local:") && parse_whole(host[local.len() + 1..].clone()).is_some() { return .Some(local.clone()) }
+    }
+    .None
+}
+
+/// `POST /oauth/register`. Nothing is kept: what a client may do hangs on where its code goes.
+priv fn register(request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
+    let asked = match move parse_json(request.body.view_of()) {
+        .Ok(value) => value
+        .Err(why) => return oauth_error("invalid_client_metadata", "Invalid JSON body: $why")
+    }
+    let redirects: Vec<str> = []
+    if asked.get_view("redirect_uris") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            let uri = if list.at_view(i) is .Some(one) { one.as_str() ?? "" } else { "" }
+            if trusted_host(uri).is_none() { return oauth_error("invalid_redirect_uri", "This canvas sends sign-ins only to claude.ai and to programs on your own computer") }
+            redirects.push(uri)
+        }
+    }
+    if redirects.is_empty() { return oauth_error("invalid_redirect_uri", "redirect_uris is required") }
+    let o = Obj.new()
+    o.text("client_id", "napkin-${fresh_hex()}")
+    o.count("client_id_issued_at", model.now_ms() / 1000)
+    if member_text(asked, "client_name") is .Some(name) { o.text("client_name", name) }
+    o.raw("redirect_uris", texts_json(redirects))
+    o.raw("grant_types", texts_json(["authorization_code", "refresh_token"]))
+    o.raw("response_types", texts_json(["code"]))
+    o.text("token_endpoint_auth_method", "none")
+    secret_reply(201, o.finish())
+}
+
+/// What the client wants with the sign-in page.
+priv struct Asked { client: str, redirect: str, host: str, state: str, challenge: str, resource: str }
+
+/// The parameters of a sign-in, or the answer to a request that is none.
+priv fn read_asked(state: AppState, request: web.Request) -> Result<Asked, web.Response> {
+    let redirect = request.param("redirect_uri") ?? ""
+    let .Some(host) = trusted_host(redirect) else {
+        return .Err(page(400, "Cannot sign in", "This link would send your sign-in to an address this canvas does not know. Do not type your token anywhere it leads to.", ""))
+    }
+    let asked = Asked {
+        client: request.param("client_id") ?? "",
+        redirect,
+        host,
+        state: request.param("state") ?? "",
+        challenge: request.param("code_challenge") ?? "",
+        resource: request.param("resource") ?? "",
+    }
+    let wrong = if request.param("response_type") != .Some("code") {
+        ("unsupported_response_type", "response_type must be code")
+    } else if asked.client.is_empty() || asked.client.len() > MAX_PARAM || asked.state.len() > MAX_PARAM {
+        ("invalid_request", "client_id is required, and client_id and state are at most 2048 characters long")
+    } else if asked.challenge.len() != 43 || request.param("code_challenge_method") != .Some("S256") {
+        ("invalid_request", "PKCE with code_challenge_method S256 is required")
+    } else if !is_our_resource(state, request, asked.resource) {
+        ("invalid_target", "resource must be ${own_url(state, request)}/mcp")
+    } else {
+        return .Ok(asked)
+    }
+    .Err(back(state, request, asked, [("error", wrong.0), ("error_description", wrong.1)]))
+}
+
+priv fn is_our_resource(state: AppState, request: web.Request, said: str) -> bool {
+    let url = own_url(state, request)
+    said.is_empty() || said == "$url/mcp" || said == "$url/mcp/" || said == url || said == "$url/"
+}
+
+/// Sends the browser back to the client.
+priv fn back(state: AppState, request: web.Request, asked: Asked, said: Vec<(str, str)>) -> web.Response {
+    let url = asked.redirect.clone()
+    let mark = if url.contains("?") { "&" } else { "?" }
+    for pair in said {
+        url.push("$mark${pair.0}=")
+        std.url.encode_component(mut url, pair.1)
+        mark = "&"
+    }
+    if !asked.state.is_empty() {
+        url.push("&state=")
+        std.url.encode_component(mut url, asked.state)
+    }
+    url.push("&iss=")
+    std.url.encode_component(mut url, own_url(state, request))
+    let reply = web.Response.new(303)
+    reply.add_header("location", url)
+    reply.add_header("cache-control", "no-store")
+    reply
+}
+
+priv fn ask(state: AppState, request: web.Request) -> web.Response {
+    match move read_asked(state, request) {
+        .Ok(asked) => sign_in_page(200, asked, "")
+        .Err(reply) => reply
+    }
+}
+
+/// The sign-in page was sent back with a token.
+priv fn allow(state: AppState, token: str, request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
+    let form = request.clone()
+    form.query = std.text.from_utf8_lossy(request.body.view_of())
+    let asked = match move read_asked(state, form) {
+        .Ok(found) => found
+        .Err(reply) => return reply
+    }
+    if !web.constant_time_eq((form.param("token") ?? "").trim(), token) { return sign_in_page(401, asked, "That is not the token of this canvas.") }
+    let secret = "${fresh_hex()}${fresh_hex()}"
+    let now = model.now_ms()
+    let code = Code { secret: secret.clone(), client: asked.client.clone(), redirect: asked.redirect.clone(), challenge: asked.challenge.clone(), until_ms: now + CODE_MS }
+    std.sync.Shared.with_mutex(state.logins.table) { mut l =>
+        if l.codes.len() >= MAX_CODES { let _ = l.codes.try_remove(0) }
+        l.codes.push(code.clone())
+    }
+    back(state, request, asked, [("code", secret)])
+}
+
+/// `POST /oauth/token`: a code, or the renewal key, for new keys.
+priv fn exchange_code(state: AppState, token: str, request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
+    let form = request.clone()
+    form.query = std.text.from_utf8_lossy(request.body.view_of())
+    let client = form.param("client_id") ?? ""
+    if !is_our_resource(state, request, form.param("resource") ?? "") { return oauth_error("invalid_target", "resource must be ${own_url(state, request)}/mcp") }
+    let now = model.now_ms()
+    match form.param("grant_type") ?? "" {
+        "authorization_code" => {
+            let secret = form.param("code") ?? ""
+            let found = std.sync.Shared.with_mutex(state.logins.table) { mut l => l.collect(secret, now) }
+            let .Some(code) = found else { return oauth_error("invalid_grant", "The code is wrong, used or older than two minutes") }
+            if code.client != client || code.redirect != (form.param("redirect_uri") ?? "") { return oauth_error("invalid_grant", "The code was given to another client_id or redirect_uri") }
+            let verifier = form.param("code_verifier") ?? ""
+            let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(verifier))
+            if verifier.len() < 43 || verifier.len() > 128 || !web.constant_time_eq(std.enc.base64_str(digest, .UrlNoPad), code.challenge) {
+                return oauth_error("invalid_grant", "code_verifier does not match the code_challenge")
+            }
+            let id = fresh_hex()
+            std.sync.Shared.with_mutex(state.logins.table) { mut l => l.keep(Grant { id: id.clone(), turn: 0, turned_ms: now, revoked: false }) }
+            keys(token, id, 0, client, now)
+        }
+        "refresh_token" => {
+            let old = read_key(token, "r", form.param("refresh_token") ?? "", client)
+            let .Some(key) = old else { return oauth_error("invalid_grant", "The refresh token is not one of this canvas") }
+            if key.until_ms <= now { return oauth_error("invalid_grant", "The refresh token has run out; sign in again") }
+            let turn = std.sync.Shared.with_mutex(state.logins.table) { mut l => l.renew(key.grant, key.turn, now) }
+            let .Some(next) = turn else { return oauth_error("invalid_grant", "The refresh token was used before; sign in again") }
+            keys(token, key.grant, next, client, now)
+        }
+        _ => oauth_error("unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
+    }
+}
+
+priv fn keys(token: str, grant: str, turn: u64, client: str, now: u64) -> web.Response {
+    let o = Obj.new()
+    o.text("access_token", signed_key(token, "a", Key { grant: grant.clone(), turn, until_ms: now + ACCESS_MS }, ""))
+    o.text("token_type", "Bearer")
+    o.count("expires_in", ACCESS_MS / 1000)
+    o.text("refresh_token", signed_key(token, "r", Key { grant: grant.clone(), turn, until_ms: now + REFRESH_MS }, client))
+    secret_reply(200, o.finish())
+}
+
+// ----- the page -------------------------------------------------------------------------
+
+priv fn attribute(s: str) -> str { escape_html(s).replace("\"", "&quot;").replace("'", "&#39;") }
+
+priv fn sign_in_page(status: u16, asked: Asked, wrong: str) -> web.Response {
+    let local = asked.host != "claude.ai" && asked.host != "claude.com"
+    let who = if local { "A program on your computer (${attribute(asked.host)})" } else { attribute(asked.host) }
+    let kept = ""
+    for pair in [
+        ("response_type", "code"), ("client_id", asked.client.clone()), ("redirect_uri", asked.redirect.clone()), ("state", asked.state.clone()),
+        ("code_challenge", asked.challenge.clone()), ("code_challenge_method", "S256"), ("resource", asked.resource.clone()),
+    ] {
+        kept.push("<input type=\"hidden\" name=\"${pair.0}\" value=\"${attribute(pair.1)}\">")
+    }
+    let error = if wrong.is_empty() { "" } else { "<p class=\"form-error\" role=\"alert\">$wrong</p>" }
+    page(status, "Connect to this canvas", "<strong>$who</strong> wants to read and change every board here. Go on only if you started this yourself.", "
+<form class=\"auth-form\" method=\"post\" action=\"/oauth/authorize\">$kept
+<label class=\"field\"><span class=\"field-label\">Access token</span>
+<input class=\"field-input\" type=\"password\" name=\"token\" placeholder=\"Paste token\" autocomplete=\"current-password\" autofocus required></label>
+$error<button class=\"btn btn-primary btn-block\" type=\"submit\">Allow</button></form>")
+}
+
+priv fn page(status: u16, title: str, lead: str, body: str) -> web.Response {
+    let reply = web.Response.bytes(status, "text/html; charset=utf-8", std.bytes.of_str("<!doctype html>
+<html lang=\"en\" data-theme=\"dark\">
+<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>$title - Napkin Canvas</title><link rel=\"stylesheet\" href=\"/app.css\"></head>
+<body><section class=\"auth-screen\"><div class=\"auth-card\">
+<div class=\"auth-header\"><div><h1 class=\"auth-title\">$title</h1><p class=\"auth-subtitle\">$lead</p></div></div>$body
+</div></section></body>
+</html>
+"))
+    reply.add_header("content-security-policy", SIGN_IN_CSP)
+    reply.add_header("x-content-type-options", "nosniff")
+    // `no-referrer` would send the form with `Origin: null`, which the guard refuses.
+    reply.add_header("referrer-policy", "same-origin")
+    reply.add_header("cache-control", "no-store")
+    reply
+}

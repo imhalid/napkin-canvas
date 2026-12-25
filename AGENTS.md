@@ -53,7 +53,7 @@ Install the Blood toolchain named in `workspace.blood` (see [CONTRIBUTING.md](CO
 | `pdfw` | Writing PDF from drawing calls, with embedded font subsets | `canvas.blood`, `draw.blood`, `font.blood` |
 | `pdf` | Shrinking a finished PDF (`lossless`, `share`) | `optimize.blood`, `share.blood` |
 | `watcher` | The debounced file watcher, and telling the app's own writes from outside edits | `lib.blood` |
-| `web`, `server` | HTTP and SSE, every operation agents call, and MCP over HTTP | `routes.blood`, `collab.blood`, `mcp.blood` |
+| `web`, `server` | HTTP and SSE, every operation agents call, and MCP over HTTP | `routes.blood`, `collab.blood`, `mcp.blood`, `oauth.blood` |
 | `mcp` | The stdio MCP bridge: tool names, schemas, descriptions, the `initialize` instructions | `tools.blood`, `server.blood` |
 | `app` | The macOS window: event loop, input, edit mode, home screen, saving | `shell.blood`, `board.blood`, `input.blood`, `home.blood` |
 | `napkin` | The `napkin` binary and its subcommands | `main.blood` |

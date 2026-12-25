@@ -14,6 +14,10 @@ priv struct OnTheWay {
 }
 
 priv fn mcp_message(state: AppState, request: web.Request, mut exchange: web.Exchange) needs { OpServices, std.sys.Net, std.sys.Poll } {
+    if !may_use_mcp(state, request) {
+        exchange.reply(sign_in_first(state, request))
+        return
+    }
     // A client of a later protocol takes this for a server of an earlier one, and says `initialize`.
     if request.header("mcp-protocol-version") is .Some(version) && !mcp.speaks(version.trim()) {
         let known: Vec<str> = []
