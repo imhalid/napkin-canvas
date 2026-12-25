@@ -85,12 +85,12 @@ Good to know:
 
 A client that cannot start a program on your computer connects to the server itself, at `/mcp`. It speaks MCP's Streamable HTTP in the versions from 2025-03-26 to 2025-11-25. claude.ai reaches it only at a public `https` address with a token: [deploy/README.md](../deploy/README.md) says how to run such a server.
 
-On claude.ai, add a custom connector with the address `https://canvas.example.com/mcp` and the request header `Authorization` with the value `Bearer YOUR_TOKEN`. In Claude Code:
+On claude.ai, add a custom connector with the address `https://canvas.example.com/mcp` and keep **OAuth** as the way to sign in. When you connect, a page of your own server asks for its token. In an organization everyone sees the connector, but only who knows the token can connect it.
 
-```bash
-claude mcp add --transport http napkin https://canvas.example.com/mcp --header "Authorization: Bearer YOUR_TOKEN"
-```
+In Claude Code, `claude mcp add --transport http napkin https://canvas.example.com/mcp` leads to the same page. A client that sends a fixed header can use `Authorization: Bearer YOUR_TOKEN` instead. Do not enter the token as a header or API key in a connector you share: everyone who has the connector would then use it.
 
+- Signing in never gives the token to the client. It gets keys of its own that open `/mcp` and nothing else: one for an hour, and one that renews it and ends after 90 days without use. To sign everyone out, change `NAPKIN_TOKEN` and restart the server.
+- A sign-in can only lead back to claude.ai, claude.com or a program on your own computer (`localhost`). Other clients on the web need the header.
 - The tools are the same as with `napkin mcp`. The board's files are on the server, so the agent reads and writes them with `file_read`, `file_write`, `artboard_create` and `artboard_patch`.
 - The server remembers nothing between two calls. `/mcp?project=NAME` sets the board that is used when a call names none, and `/mcp?agent=NAME` the name on the board. Without one the name comes from the client.
 - A call that takes longer than 10 seconds answers as an event stream with a sign of life every 10 seconds, so a proxy such as Cloudflare does not end it.

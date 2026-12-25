@@ -39,6 +39,9 @@ fn ServerConfig.web(c: ServerConfig) -> web.Config {
     out.allow_insecure_no_auth = c.allow_insecure_no_auth
     out.allowed_origins = c.allowed_origins.clone()
     out.public_url = c.public_url.clone()
+    for path in OAUTH_PATHS { out.public_paths.push(path.clone()) }
+    // It checks the token itself: a refusal here has to say where to sign in.
+    out.public_paths.push("/mcp")
     out
 }
 
@@ -48,6 +51,7 @@ pub struct AppState {
     pub config: ServerConfig
     pub store: model.Store
     pub collab: CollabState
+    logins: LoginState
     pub worker: DocWorkers
     /// Marks the server's own file writes, so the watcher does not echo them.
     pub guard: watcher.SelfWriteGuard
@@ -91,6 +95,7 @@ fn AppState.open(given: ServerConfig) -> AppState needs { std.sys.Env, std.sys.F
         store: model.Store.new(config.data_dir),
         config,
         collab: CollabState.new(),
+        logins: LoginState.new(),
         worker: DocWorkers.new(MAX_DOC_WORKERS),
         guard: move guard,
         workspace,
@@ -108,11 +113,12 @@ priv fn without_trailing_slashes(url: Option<str>) -> Option<str> {
 }
 
 fn AppState.release(move s: AppState) {
-    let AppState { collab, worker, guard, watching, stop, .. } = move s
+    let AppState { collab, logins, worker, guard, watching, stop, .. } = move s
     Vec.drain_with(move watching, { move w => watcher.WorkspaceWatcher.close(move w) })
     guard.release()
     worker.release()
     collab.release()
+    logins.release()
     stop.release()
 }
 

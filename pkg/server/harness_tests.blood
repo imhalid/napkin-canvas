@@ -50,6 +50,8 @@ enum Play {
     Client
     Mcp
     McpWait
+    SignIn
+    OpenSignIn
 }
 
 fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
@@ -82,6 +84,8 @@ fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails {
         .Client => play_client(h, s)?
         .Mcp => play_mcp(h)?
         .McpWait => play_mcp_wait(h)?
+        .SignIn => play_sign_in(h)?
+        .OpenSignIn => play_open_sign_in(h)?
     }
 }
 
