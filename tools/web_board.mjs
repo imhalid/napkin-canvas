@@ -103,7 +103,8 @@ async function open(port, w, h, mobile = false) {
       modifiers: o.mod || 0,
       windowsVirtualKeyCode: { Escape: 27, Enter: 13, Delete: 46 }[key] || key.toUpperCase().charCodeAt(0),
     };
-    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...e });
+    const text = key === "Enter" ? "\r" : undefined;
+    await send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...e });
     await send("Input.dispatchKeyEvent", { type: "keyUp", ...e });
   };
   p.type = (text) => send("Input.insertText", { text });
@@ -116,9 +117,17 @@ async function open(port, w, h, mobile = false) {
     p.ev(
       "(()=>{const m=new DOMMatrix(document.getElementById('stage').style.transform);return {x:m.e,y:m.f,z:m.a}})()",
     );
-  // The server knows a card a moment before the page has its answer, and a dialog closes with that answer.
+  // The server knows a card a moment before the page has its answer.
   p.shows = (id) => until(() => p.ev(`!!document.querySelector('[data-card-id="${id}"]')`));
-  p.closed = () => until(() => p.ev("document.getElementById('modal-backdrop').classList.contains('is-hidden')"));
+  p.hidden = (id) => p.ev(`document.getElementById('${id}').classList.contains('is-hidden')`);
+  p.typing = () => until(() => p.ev("!!document.activeElement?.classList.contains('text-editor')"));
+  // Where the middle of something in the page is.
+  p.spot = (selector) =>
+    p.ev(
+      `(()=>{const r=document.querySelector(${
+        JSON.stringify(selector)
+      }).getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()`,
+    );
   // Opening a slide moves the camera for a moment, longer on a busy machine: a place on the board is only good after it.
   p.still = async () => {
     for (let last = "";;) {
@@ -151,7 +160,8 @@ const parts = {
     await p.key("p");
     await p.ev("document.querySelector('[data-ink=red]').click()");
     let a = await p.at(80, 200);
-    await p.path(wave(a[0], a[1], 180, 20));
+    let b = await p.at(300, 230);
+    await p.path(wave(a[0], a[1], b[0] - a[0], b[1] - a[1], 60));
     const ink = await one("ink");
     check("pen saved", ink && ink.ink === "pen" && ink.color === "red" && ink.points.length > 40, JSON.stringify(ink));
     check("tool stays pen", (await p.tool()) === "pen");
@@ -236,9 +246,11 @@ const parts = {
     check("text cursor", await p.ev("getComputedStyle(document.getElementById('viewport')).cursor") === "text");
     const at = await p.at(60, 420);
     await p.click(...at);
-    await sleep(80);
-    await p.type("Merhaba dünya\nşöyle bir yazı");
+    await p.typing();
+    await p.type("Merhaba dünya");
     await p.key("Enter");
+    await p.type("şöyle bir yazı");
+    await p.key("Escape");
     const tx = await one("text");
     check(
       "text",
@@ -257,13 +269,12 @@ const parts = {
     );
     await sleep(300);
     await p.click(at[0] + 20, at[1] + 4, 2);
-    await sleep(80);
-    await p.ev("document.getElementById('input-text-value').select()");
+    await p.typing();
+    await p.ev("document.activeElement.select()");
     await p.type("Tek satır");
-    await p.key("Enter");
+    await p.key("Enter", { mod: CMD });
     const t2 = await one("text", (c) => c.text === "Tek satır");
     check("edited text keeps its size", t2 && Math.abs(t2.h - tx.h / 2) < 0.6 && t2.w < tx.w, JSON.stringify(t2));
-    await p.closed();
     await p.key("z", { mod: CMD });
     check("undo of a text edit", await one("text", (c) => c.text === tx.text && Math.abs(c.h - tx.h) < 0.1));
     await p.key("z", { mod: CMD | SHIFT });
@@ -277,7 +288,7 @@ const parts = {
     const before = (await cards()).length;
     await p.key("e");
     a = await p.at(150, 150);
-    const b = await p.at(150, 250);
+    b = await p.at(150, 250);
     await p.path(line(a, b));
     check(
       "erased the ink, not the slide",
@@ -307,7 +318,9 @@ const parts = {
         await p.ev(`!document.querySelector('[data-card-id="${ink.id}"]').classList.contains('is-hidden')`),
     );
     await p.key("Escape");
-    check("Escape again: select", (await p.tool()) === "select");
+    check("Escape again lets the card go", (await p.sel()).length === 0 && (await p.tool()) === "eraser");
+    await p.key("Escape");
+    check("and once more: select", (await p.tool()) === "select");
     // move by the outline, undo
     const e0 = (await cards("shape")).find((c) => c.id === el.id);
     const g = await p.at(e0.x, e0.y + e0.h / 2);
@@ -452,11 +465,11 @@ const parts = {
     };
     const fits = () =>
       p.ev(
-        "[...document.querySelectorAll('.hud-pill')].filter(e=>e.offsetWidth).map(e=>[e.id,Math.round(e.getBoundingClientRect().left),Math.round(e.getBoundingClientRect().right)]).filter(r=>r[1]<0||r[2]>innerWidth)",
+        "[...document.querySelectorAll('.hud')].filter(e=>e.offsetWidth).map(e=>[e.id,Math.round(e.getBoundingClientRect().left),Math.round(e.getBoundingClientRect().right)]).filter(r=>r[1]<0||r[2]>innerWidth)",
       );
     const overlap = () =>
       p.ev(
-        "(()=>{const e=[...document.querySelectorAll('.hud-pill')].filter(e=>e.offsetWidth).map(e=>[e.id,e.getBoundingClientRect()]);const o=[];for(let i=0;i<e.length;i++)for(let j=i+1;j<e.length;j++){const a=e[i][1],b=e[j][1];if(a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom)o.push(e[i][0]+'/'+e[j][0])}return o})()",
+        "(()=>{const e=[...document.querySelectorAll('.hud')].filter(e=>e.offsetWidth).map(e=>[e.id,e.getBoundingClientRect()]);const o=[];for(let i=0;i<e.length;i++)for(let j=i+1;j<e.length;j++){const a=e[i][1],b=e[j][1];if(a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom)o.push(e[i][0]+'/'+e[j][0])}return o})()",
       );
     check(
       "select: nothing off screen or overlapping",
@@ -503,19 +516,42 @@ const parts = {
     await tap("#tool-text");
     await p.touch("touchStart", [[120, 200]]);
     await p.touch("touchEnd", []);
-    check(
-      "text dialog on tap",
-      await until(() => p.ev("!document.getElementById('modal-text').classList.contains('is-hidden')")),
-    );
-    await sleep(400);
-    check("and it stays open", await p.ev("!document.getElementById('modal-text').classList.contains('is-hidden')"));
+    check("a tap with the Text tool opens the editor", await p.typing());
+    await p.still();
+    await p.type("Telefondan");
     await p.shot("phone-text");
-    await p.touch("touchStart", [[20, 60]]);
+    const texts = (await cards("text")).length;
+    await p.touch("touchStart", [[60, 650]]);
     await p.touch("touchEnd", []);
     check(
-      "a tap outside closes it",
-      await until(() => p.ev("document.getElementById('modal-text').classList.contains('is-hidden')")),
+      "a tap elsewhere keeps the text",
+      await until(async () =>
+        (await cards("text")).length === texts + 1 && (await cards("text")).at(-1).text === "Telefondan"
+      ),
     );
+    // A slide opened by touch lies above the sheet that tells about it.
+    await p.ev("document.getElementById('btn-zoom-fit').click()");
+    await sleep(100);
+    await p.still();
+    const ab = (await cards("artboard"))[0];
+    const mid0 = await p.at(ab.x + ab.w / 2, ab.y + ab.h / 2);
+    for (let i = 0; i < 2; i++) {
+      await p.touch("touchStart", [mid0]);
+      await p.touch("touchEnd", []);
+    }
+    check("two taps open a slide", await until(async () => !(await p.hidden("inspector"))));
+    await sleep(100);
+    await p.still();
+    const under = (await p.at(0, ab.y + ab.h))[1];
+    const sheet = await p.ev("document.getElementById('inspector').getBoundingClientRect().top");
+    check("the slide is above the sheet", under < sheet, `${under} ${sheet}`);
+    await until(() => p.ev("!!document.querySelector('.artboard-img')?.complete"));
+    await sleep(300);
+    const heading = await p.at(ab.x + ab.w * 0.2, ab.y + ab.h * 0.35);
+    await p.touch("touchStart", [heading]);
+    await p.touch("touchEnd", []);
+    check("a tap selects an element", await until(async () => !(await p.hidden("insp-body"))));
+    await p.shot("phone-slide");
     // A palm on the screen while a stylus draws.
     await p.go();
     await tap("#tool-pen");
@@ -543,6 +579,351 @@ const parts = {
       drawn && Math.abs(drawn.w * zoom - 200) < 12 && (await cards("ink")).length === before + 1,
       JSON.stringify([drawn?.w * zoom, (await cards("ink")).length - before]),
     );
+    check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
+  },
+  async cards() {
+    const p = await open(chromePort, 1440, 900);
+    await p.go();
+    const CMD = 4, SHIFT = 8;
+    const one = (kind, f = () => true) => until(async () => (await cards(kind)).find(f));
+    const card = async (id) => (await cards()).find((c) => c.id === id);
+    const edges = async () => (await api("board.get")).edges;
+    // notes and ideas are typed where they lie
+    await p.key("n");
+    await p.click(...(await p.at(200, 420)));
+    await p.typing();
+    await p.type("Merhaba @Claude\nikinci");
+    await p.shot("cards-typing");
+    await p.key("Escape");
+    const note = await one("note");
+    check(
+      "note",
+      note?.text === "Merhaba @Claude\nikinci" && [note.x, note.y, note.w, note.h].join() === "80,400,240,160",
+      JSON.stringify(note),
+    );
+    check("the note is selected", await until(async () => (await p.sel()).join() === `note:${note.id}`));
+    await p.key("i");
+    await p.click(...(await p.at(700, 420)));
+    await p.typing();
+    await p.type("Fikir");
+    await p.click(...(await p.at(1500, 600)));
+    const idea = await one("idea");
+    check("idea", idea?.text === "Fikir" && idea.w === 220, JSON.stringify(idea));
+    await p.shows(idea.id);
+    await sleep(100);
+    check("a click elsewhere ends the typing and selects nothing", (await p.sel()).length === 0);
+    await p.click(...(await p.at(200, 520)), 2);
+    await p.typing();
+    await p.type(" üçüncü");
+    await p.key("Escape", { mod: SHIFT });
+    await sleep(200);
+    check("Shift+Escape drops what was typed", (await card(note.id)).text === note.text);
+    // a long text makes the note taller
+    await p.key("Enter");
+    await p.typing();
+    await p.type("\nbir\niki\nüç\ndört\nbeş\naltı\nyedi\nsekiz");
+    await p.key("Escape");
+    check("the note grows with its text", await one("note", (c) => c.h > 200 && c.text.endsWith("sekiz")));
+    await p.key("z", { mod: CMD });
+    check("undo gives text and size back", await one("note", (c) => c.h === 160 && c.text === note.text));
+    // wires
+    await p.key("Escape");
+    await p.key("c");
+    await p.path(line(await p.at(200, 480), await p.at(700, 480)), { during: () => p.shot("cards-connect") });
+    const joined = async () => (await edges()).some((e) => e.from === note.id && e.to === idea.id);
+    check("connected", await until(joined));
+    await p.key("z", { mod: CMD });
+    check("undo of the wire", await until(async () => !(await joined())));
+    await p.key("z", { mod: CMD | SHIFT });
+    check("redo of the wire", await until(joined));
+    await p.key("v");
+    const first = (await cards("artboard"))[0];
+    await p.click(...(await p.at(200, 480)));
+    const c = await p.cam();
+    const port = await p.at(note.x + note.w, note.y + note.h / 2);
+    await p.path(line([port[0] + 14, port[1]], await p.at(first.x + first.w / 2, first.y + first.h / 2)));
+    check(
+      "a wire from the dot beside a card",
+      await until(async () => (await edges()).some((e) => e.from === note.id && e.to === first.id)),
+      JSON.stringify(c),
+    );
+    await p.key("z", { mod: CMD });
+    // area
+    await p.key("a");
+    await p.path(line(await p.at(40, 360), await p.at(900, 640)));
+    const area = await one("area");
+    check(
+      "area",
+      area?.title === "Area 1" && [area.w, area.h].join() === "860,280",
+      JSON.stringify(area),
+    );
+    await until(async () => (await p.sel()).join() === `area:${area.id}`);
+    await p.click(...(await p.spot(".area-tab")), 2);
+    await p.typing();
+    await p.type("Fikirler");
+    await p.key("Enter");
+    check("area renamed", await one("area", (c) => c.title === "Fikirler"));
+    const tab = await p.spot(".area-tab");
+    await p.path(line(tab, [tab[0] + 60, tab[1] + 30]));
+    check(
+      "an area takes along what lies in it",
+      await until(async () => {
+        const [a, n, i] = await Promise.all([card(area.id), card(note.id), card(idea.id)]);
+        return a.x > area.x + 40 && n.x - note.x === a.x - area.x && i.y - idea.y === a.y - area.y;
+      }),
+    );
+    await p.key("z", { mod: CMD });
+    check(
+      "one undo brings all back",
+      await until(async () => (await card(area.id)).x === area.x && (await card(note.id)).x === note.x),
+    );
+    await p.key("Escape");
+    // several cards
+    await p.path(line(await p.at(60, 380), await p.at(760, 620)), { during: () => p.shot("cards-marquee") });
+    check(
+      "a frame selects what it touches, an area only when it is inside",
+      (await p.sel()).sort().join() === [`note:${note.id}`, `idea:${idea.id}`].sort().join(),
+      JSON.stringify(await p.sel()),
+    );
+    for (let i = 0; i < 3; i++) await p.key("ArrowRight");
+    await p.key("ArrowDown", { mod: SHIFT });
+    const isAt = (dx, dy) => async () => {
+      const n = await card(note.id);
+      return n.x === note.x + dx && n.y === note.y + dy;
+    };
+    check("arrow keys move them", await until(isAt(3, 10)), JSON.stringify(await card(note.id)));
+    await p.key("z", { mod: CMD });
+    check("what was pressed in a row is one step", await until(isAt(0, 0)), JSON.stringify(await card(note.id)));
+    const [n1, i1] = [await p.at(200, 520), await p.at(700, 520)];
+    await p.path(line(n1, [n1[0] + 50, n1[1]]));
+    check("dragging one drags both", await until(async () => (await card(idea.id)).x > idea.x + 40));
+    await p.key("z", { mod: CMD });
+    await until(async () => (await card(idea.id)).x === idea.x);
+    await p.click(...i1);
+    check("a click on one of them leaves only it", (await p.sel()).join() === `idea:${idea.id}`);
+    // resize
+    await p.click(...n1);
+    await p.shot("cards-one");
+    await p.path(line(await p.at(note.x + 240, note.y + 160), await p.at(note.x + 320, note.y + 200)));
+    check(
+      "a corner resizes",
+      await until(async () => {
+        const n = await card(note.id);
+        return Math.abs(n.w - 320) < 3 && Math.abs(n.h - 200) < 3;
+      }),
+      JSON.stringify(await card(note.id)),
+    );
+    await p.key("Escape");
+    await p.click(...(await p.at(first.x + 40, first.y + 40)));
+    await p.path(line(await p.at(first.x, first.y), await p.at(first.x + 80, first.y + 10)));
+    check(
+      "a slide keeps its shape, and the far corner its place",
+      await until(async () => {
+        const c = await card(first.id);
+        return c.w < first.w - 5 && Math.abs(c.w / c.h - first.w / first.h) < 0.02 &&
+          Math.abs(c.x + c.w - first.x - first.w) <= 1;
+      }),
+      JSON.stringify(await card(first.id)),
+    );
+    await p.key("z", { mod: CMD });
+    check("undo of the size", await until(async () => (await card(first.id)).w === first.w));
+    // a drag that is given up
+    const grab = await p.at(700, 520);
+    await p.key("Escape");
+    await p.path(line(grab, [grab[0] + 80, grab[1]]), { hold: true });
+    await p.key("Escape");
+    await p.m("mouseReleased", grab[0] + 80, grab[1]);
+    await sleep(150);
+    check("Escape drops a drag", (await card(idea.id)).x === idea.x);
+    check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
+  },
+  async slide() {
+    const p = await open(chromePort, 1440, 900);
+    await p.go();
+    const CMD = 4, SHIFT = 8;
+    const ab = (await cards("artboard"))[1];
+    const read = async () => (await api("file.read", { path: ab.htmlPath })).content;
+    const inspect = async () => (await api("artboard.inspect", { cardId: ab.id, limit: 400, styles: true })).elements;
+    const src0 = await read();
+    const isBack = () => until(async () => (await read()) === src0);
+    const els = await inspect();
+    const h = els.find((e) => /^h\d$/.test(e.tag));
+    const now = async () => (await inspect()).find((e) => e.selector === h.selector);
+    const [vw, vh] = ab.viewport || [1920, 1080];
+    const on = (e, fx = 0.2, fy = 0.5) =>
+      p.at(ab.x + ((e.rect.x + e.rect.w * fx) / vw) * ab.w, ab.y + ((e.rect.y + e.rect.h * fy) / vh) * ab.h);
+    const undo = async () => {
+      await p.key("z", { mod: CMD });
+      const ok = await isBack();
+      await sleep(250); // the page looks at the file again after each change
+      return ok;
+    };
+    await p.click(...(await p.at(ab.x + ab.w / 2, ab.y + ab.h / 2)));
+    await p.key("Enter");
+    check("Enter opens the slide", await until(async () => !(await p.hidden("inspector"))));
+    await p.key("2", { mod: SHIFT, code: "Digit2" });
+    await sleep(500);
+    await p.still();
+    await p.click(...(await on(h)));
+    check(
+      "a click selects",
+      await until(async () => (await p.ev("document.getElementById('insp-tag').textContent")) === h.tag),
+    );
+    await p.m("mouseMoved", ...(await on(els.find((e) => e.tag === "p"), 0.5)));
+    await sleep(60);
+    await p.shot("slide-measure");
+    // drag
+    const a = await on(h);
+    await p.path(line(a, [a[0] + 60, a[1] + 30]), { during: () => p.shot("slide-drag") });
+    check("dragged", await until(async () => (await now()).rect.x > h.rect.x + 30));
+    const moved = await read();
+    const before = src0.split("\n");
+    check("only that line of the file changed", moved.split("\n").filter((l, i) => l !== before[i]).length === 1);
+    check("undo gives the file back as it was", await undo());
+    await p.key("z", { mod: CMD | SHIFT });
+    check("redo", await until(async () => (await read()) === moved));
+    await undo();
+    // keys and buttons
+    for (let i = 0; i < 5; i++) await p.key("ArrowRight");
+    check("arrow keys", await until(async () => Math.round((await now()).rect.x - h.rect.x) === 5));
+    check("undo of the arrow keys", await undo());
+    await p.key("i", { mod: CMD });
+    check("Cmd+I", await until(async () => (await now()).styles["font-style"] === "italic"));
+    await p.ev("for (let i = 0; i < 2; i++) document.getElementById('btn-insp-font-inc').click()");
+    const px = parseFloat(h.styles["font-size"]);
+    check("A+ twice", await until(async () => parseFloat((await now()).styles["font-size"]) === px + 4));
+    for (let i = 0; i < 3; i++) await p.key("z", { mod: CMD });
+    check("three undos in a row", await isBack());
+    await sleep(300);
+    // text
+    await p.click(...(await on(h)), 2);
+    await p.typing();
+    await p.shot("slide-typing");
+    await p.ev("document.activeElement.select()");
+    await p.type("Yeni başlık");
+    await p.key("Enter", { mod: CMD });
+    check("text written", await until(async () => (await read()).includes("Yeni başlık")));
+    check("text undone", await undo());
+    // Somebody else's change to another place stays.
+    await p.key("i", { mod: CMD });
+    await until(async () => (await now()).styles["font-style"] === "italic");
+    await sleep(300);
+    const other = els.find((e) => e.tag === "p" && e.editableText);
+    await api("artboard.patch", { cardId: ab.id, selector: other.selector, text: "Baska birinin metni" });
+    await sleep(400);
+    await p.key("z", { mod: CMD });
+    check(
+      "undo leaves what somebody else changed",
+      await until(async () => (await now()).styles["font-style"] === "normal") &&
+        (await read()).includes("Baska birinin metni"),
+    );
+    await api("file.write", { path: ab.htmlPath, content: src0 });
+    await sleep(500);
+    // resize
+    const corner = await on(h, 1, 1);
+    await p.path(line(corner, [corner[0] - 40, corner[1] + 20]));
+    check(
+      "a corner resizes",
+      await until(async () => {
+        const r = (await now()).rect;
+        return r.w < h.rect.w - 20 && r.h > h.rect.h + 10;
+      }),
+      JSON.stringify([h.rect, (await now()).rect]),
+    );
+    check("undo of the size", await undo());
+    await p.key("h", { mod: CMD | SHIFT });
+    check("hidden", await until(async () => (await read()) !== src0));
+    check("shown again", await undo());
+    await p.click(...(await on(h)));
+    await p.key("Delete");
+    check("deleted", await until(async () => !(await read()).includes(`<${h.tag}`)));
+    check("undo of deleting", await undo());
+    // a note for an agent
+    await p.click(...(await on(h)));
+    await p.key("m");
+    await p.typing();
+    await p.type("daha kısa");
+    await p.still();
+    await p.shot("slide-pin");
+    await p.key("Escape");
+    const pin = await until(async () => (await cards("note")).find((c) => c.pin));
+    check("pinned note", pin?.text === "@agent daha kısa" && pin.pin.selector === h.selector, JSON.stringify(pin));
+    check(
+      "beside the slide",
+      pin && (pin.y + pin.h <= ab.y || pin.x >= ab.x + ab.w || pin.y >= ab.y + ab.h || pin.x + pin.w <= ab.x),
+    );
+    await p.key("Escape");
+    check("Escape lets the element go", !(await p.hidden("inspector")) && await p.hidden("insp-body"));
+    await p.key("Escape");
+    check("Escape again leaves the slide", await p.hidden("inspector"));
+    check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
+  },
+  async boards() {
+    const p = await open(chromePort, 1440, 900);
+    await p.go();
+    const CMD = 4, SHIFT = 8;
+    const name = () => p.ev("document.getElementById('board-name').textContent");
+    await p.key("a", { mod: CMD });
+    check("select all", (await p.sel()).length === 4);
+    await p.key("Delete");
+    check("delete them", await until(async () => !(await cards()).length));
+    await p.key("z", { mod: CMD });
+    check("undo", await until(async () => (await cards()).length === 4 && (await p.sel()).length === 4));
+    // PDF
+    await p.key("e", { mod: CMD });
+    check("Cmd+E: the PDF menu", !(await p.hidden("pdf-menu")) && await p.hidden("pdf-scope"));
+    await p.key("Escape");
+    check("Escape closes only the menu", await p.hidden("pdf-menu") && (await p.sel()).length === 4);
+    await p.key("Escape");
+    const ab = (await cards("artboard"))[0];
+    await p.click(...(await p.at(ab.x + 50, ab.y + 50)));
+    await p.click(...(await p.spot("#btn-pdf")));
+    await p.shot("boards-pdf");
+    await p.ev(
+      "HTMLAnchorElement.prototype.click = function () { window.saved = this.download }; document.querySelector('[data-scope=selected]').click(); document.querySelector('[data-pdf=share]').click()",
+    );
+    check("exports the selected slide", (await until(() => p.ev("window.saved"))) === "default-slide-share.pdf");
+    // zoom
+    await p.key("0", { mod: SHIFT, code: "Digit0" });
+    await sleep(60);
+    await p.still();
+    check("Shift+0: 100 %", (await p.cam()).z === 1);
+    await p.key("=", { code: "Equal" });
+    check("zoom in", (await p.cam()).z === 1.25);
+    // On a Turkish keyboard the minus is where others have the equals sign.
+    await p.key("-", { code: "Equal" });
+    check("zoom out", Math.abs((await p.cam()).z - 1) < 0.001, JSON.stringify(await p.cam()));
+    await p.key("1", { mod: SHIFT, code: "Digit1" });
+    await sleep(60);
+    await p.still();
+    const [mx, my] = await p.spot("#minimap-canvas");
+    const c0 = await p.cam();
+    await p.path(line([mx, my], [mx + 50, my + 20], 5));
+    const c1 = await p.cam();
+    check("the map moves the board", c1.x < c0.x - 100 && c1.y < c0.y - 40 && c1.z === c0.z, JSON.stringify([c0, c1]));
+    // another board
+    await p.click(...(await p.spot("#btn-boards")));
+    await p.ev(
+      "[...document.querySelectorAll('#boards-menu button')].find((b) => b.textContent === 'New board…').click()",
+    );
+    await sleep(60);
+    await p.type("ikinci-pano");
+    await p.key("Enter");
+    check("a new board", await until(async () => (await name()) === "ikinci-pano"));
+    await p.key("o", { mod: CMD });
+    await until(() => p.ev("document.querySelectorAll('.home-picture img').length === 4"));
+    await sleep(200);
+    await p.shot("boards-home");
+    await p.type("def");
+    check("filter by name", (await p.ev("document.querySelectorAll('.home-card').length")) === 1);
+    await p.key("Enter");
+    check("Enter opens it", await until(async () => (await name()) === "default" && await p.hidden("home")));
+    check("with its slides", await until(() => p.ev("document.querySelectorAll('.card-artboard').length === 4")));
+    await p.click(...(await p.spot("#btn-boards")));
+    await until(() => p.ev("document.querySelector('#boards-menu a')?.textContent.startsWith('ikinci-pano')"));
+    await p.shot("boards-menu");
+    await p.click(...(await p.spot("#boards-menu a")));
+    check("the menu opens the other one", await until(async () => (await name()) === "ikinci-pano"));
     check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
   },
 };

@@ -69,7 +69,7 @@ Artboards are drawn, never executed: no JavaScript runs, and nothing is loaded f
 
 The shortcuts also work on a Russian (ЙЦУКЕН) keyboard layout.
 
-In the browser the tool bar has Select, Hand, Note, Text, Pen, Marker, Eraser and Shape, with the same keys, colours and figures. On a touch screen one finger or a stylus draws, and two fingers move and zoom the board. Undo and redo cover what you add, move, recolour, retype and delete on the board, not edits inside an artboard. Dragging a corner to change a size works in the Mac app only.
+In the browser the board has the same tool bar, map, menus and shortcuts, and so has editing an artboard. On a touch screen one finger or a stylus draws, and two fingers move and zoom the board. A narrow window leaves out the map. Boards are created and opened by name there: what concerns folders on your Mac (opening one, showing it in Finder) is in the app only.
 
 Agents read what you put on the board as data: `board_get` returns every note, text, shape and stroke with its position, colour and points. `artboard_shot` draws only the HTML file, so a mark over a slide is not in the agent's screenshot. To point an agent at one element, pin a note to it with `M` while you edit the artboard.
 
