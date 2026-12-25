@@ -48,29 +48,37 @@
   const STORAGE_THEME = "napkin_canvas_theme";
   const STORAGE_AGENT = "napkin_canvas_agent_name";
   const STORAGE_UNSAVED = "napkin_canvas_unsaved_";
+  const STORAGE_OPENED = "napkin_canvas_opened";
   // Requests that only read, or that change nothing on disk: a failure here is not a lost save.
   const READ_OPS = new Set([
     "board.get",
     "artboard.inspect",
     "artboard.tree",
     "projects.list",
+    "file.read",
     "selection.set",
     "selection.get",
   ]);
   const SAVE_RETRY_MS = 15000;
   const RENDER_RETRY_MS = 5000;
-  const MIN_ZOOM = 0.08;
-  const MAX_ZOOM = 4.0;
+  const MIN_ZOOM = 0.04;
+  const MAX_ZOOM = 8;
+  const ZOOM_STEP = 1.25;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   // Drawing on the board. The numbers are the Mac app's (pkg/app/input.blood, pkg/app/hit.blood).
-  const DRAW_TOOLS = new Set(["pen", "marker", "eraser", "shape", "text"]);
+  const DRAW_TOOLS = new Set(["pen", "marker", "eraser", "shape"]);
+  const PLACE_TOOLS = new Set(["note", "idea", "text"]); // a click puts a card there
+  const TYPED_KINDS = new Set(["note", "idea", "text", "area"]);
   const OPEN_FIGURES = new Set(["line", "arrow"]);
   const TOOL_KEYS = [
     ["v", "select"],
     ["h", "hand"],
+    ["a", "area"],
     ["n", "note"],
+    ["i", "idea"],
     ["t", "text"],
+    ["c", "connect"],
     ["p", "pen"],
     ["m", "marker"],
     ["e", "eraser"],
@@ -86,10 +94,39 @@
   const TEXT_LINE = 1.38;
   const UNDO_LIMIT = 100;
   const NEW_CARD = "new-"; // ids of cards that have none from the server yet
+  const GRIP_REACH = 6; // screen px around a corner or edge that resizes
+  const PORT_GAP = 14; // screen px from a card to the dot that starts a wire
+  const WIRE_GAP = 6;
+  const NOTE_FOOTER = 26; // the line at the bottom of a note
+  const MIN_CARD_SIZE = {
+    area: [60, 40],
+    shape: [12, 12],
+    text: [4, 8],
+    note: [140, 48],
+    idea: [140, 48],
+    artboard: [80, 45],
+    image: [80, 45],
+  };
+  const MOD_KEY = /Mac|iP(hone|ad|od)/.test(navigator.platform) ? "⌘" : "Ctrl+";
 
   // =========================================================================
   // Application State
   // =========================================================================
+
+  function noEdit() {
+    return {
+      cardId: null,
+      inspect: null,
+      hoverEl: null,
+      selectedEl: null,
+      typing: null, // { el, area }: the element whose text is typed
+      nudge: null, // { dx, dy, timer }: moved with the arrow keys and not yet written
+      pending: 0, // changes on their way to the file
+      asked: 0, // counts the calls of refreshActiveInspect
+      overflowOpen: false,
+      netFailOpen: false,
+    };
+  }
 
   const state = {
     auth: {
@@ -109,7 +146,7 @@
     claims: [],
     selection: { cardIds: [], activeArtboardId: null, element: null },
     selectedIds: new Set(),
-    tool: "select", // "select" | "hand" | "note" | one of DRAW_TOOLS
+    tool: "select",
     inkColor: "ink", // pen, shape and text
     markerColor: "yellow",
     figure: "rect",
@@ -117,26 +154,24 @@
     camera: { x: 64, y: 64, z: 0.45 },
     cameraAnim: null,
     hasFittedProject: false,
-    edit: {
-      cardId: null,
-      inspect: null,
-      hoverEl: null,
-      selectedEl: null,
-      overflowOpen: false,
-      netFailOpen: false,
-      busy: false,
-    },
-    modal: null, // { type: "project" | "slide" | "text", ... }
+    edit: noEdit(),
+    modal: null, // "project" | "slide"
+    menu: null, // "boards" | "pdf"
+    home: { selected: 0, pictures: new Map() }, // pictures: board -> its first artboards
+    pdfSelectedOnly: false,
     sse: null,
     sseReconnectTimer: null,
     zoomBucketTimer: null,
-    hoverRaf: 0,
-    pendingHoverPoint: null,
+    hoverCardId: null,
+    hoverCursor: null, // over a handle
+    map: null, // how the map lies over the board
+    mapDrag: null,
+    mapRaf: 0,
     toastTimer: null,
     toastCardId: null,
     activePointers: new Map(),
     gesture: null,
-    lastTap: { time: 0, x: 0, y: 0, cardId: null },
+    lastTap: { time: 0, x: 0, y: 0, key: null },
     undoStack: [],
     redoStack: [],
     deletingIds: new Set(),
@@ -144,6 +179,11 @@
     adding: new Map(), // id -> { id, add, card, until }: drawings on their way to the server
     addCount: 0,
     boardQueue: Promise.resolve(), // additions, deletions and undo reach the server in order
+    textEdit: null, // the card that is typed into
+    typedCard: null, // a new card that only this screen has until its text is typed
+    nudge: null, // cards moved with the arrow keys and not yet saved
+    saving: new Map(), // id -> what is on its way to the server
+    sources: new Map(), // id -> { revision, text } of an artboard's file, to take changes back
     cardDom: new Map(),
     cursorDom: new Map(),
     // Save health. `unsaved` holds card positions that are on screen but not on disk.
@@ -178,9 +218,12 @@
     layerDraft: document.getElementById("layer-draft"),
     layerEdit: document.getElementById("layer-edit"),
     layerCursors: document.getElementById("layer-cursors"),
+    overlaySvg: document.getElementById("overlay-svg"),
+    overlayChips: document.getElementById("overlay-chips"),
 
-    projectSelect: document.getElementById("project-select"),
-    btnNewProject: document.getElementById("btn-new-project"),
+    btnBoards: document.getElementById("btn-boards"),
+    boardName: document.getElementById("board-name"),
+    boardsMenu: document.getElementById("boards-menu"),
     artboardCount: document.getElementById("artboard-count"),
     modePill: document.getElementById("mode-pill"),
     connStatus: document.getElementById("conn-status"),
@@ -189,13 +232,14 @@
     agentAvatars: document.getElementById("agent-avatars"),
     liveCountPill: document.getElementById("live-count-pill"),
     liveCountText: document.getElementById("live-count-text"),
-    presenceSep: document.getElementById("presence-sep"),
     btnNewSlide: document.getElementById("btn-new-slide"),
     btnPdf: document.getElementById("btn-pdf"),
+    pdfMenu: document.getElementById("pdf-menu"),
+    pdfScope: document.getElementById("pdf-scope"),
     btnTheme: document.getElementById("btn-theme"),
     iconSun: document.getElementById("icon-sun"),
     iconMoon: document.getElementById("icon-moon"),
-    btnSignout: document.getElementById("btn-signout"),
+    themeName: document.getElementById("theme-name"),
 
     toast: document.getElementById("toast"),
     toastDot: document.getElementById("toast-dot"),
@@ -217,6 +261,8 @@
     btnZoomReset: document.getElementById("btn-zoom-reset"),
     btnZoomIn: document.getElementById("btn-zoom-in"),
     btnZoomFit: document.getElementById("btn-zoom-fit"),
+    minimap: document.getElementById("minimap"),
+    minimapCanvas: document.getElementById("minimap-canvas"),
 
     inspector: document.getElementById("inspector"),
     inspCardCode: document.getElementById("insp-card-code"),
@@ -228,7 +274,6 @@
     diagOverflowsList: document.getElementById("diag-overflows-list"),
     diagNetList: document.getElementById("diag-net-list"),
     inspEmpty: document.getElementById("insp-empty"),
-    btnInspDuplicateEmpty: document.getElementById("btn-insp-duplicate-empty"),
     inspBody: document.getElementById("insp-body"),
     inspTag: document.getElementById("insp-tag"),
     inspLabel: document.getElementById("insp-label"),
@@ -249,6 +294,7 @@
     btnInspFontInc: document.getElementById("btn-insp-font-inc"),
     btnInspHide: document.getElementById("btn-insp-hide"),
     btnInspDuplicate: document.getElementById("btn-insp-duplicate"),
+    btnInspCopy: document.getElementById("btn-insp-copy"),
     btnInspPin: document.getElementById("btn-insp-pin"),
 
     modalBackdrop: document.getElementById("modal-backdrop"),
@@ -264,23 +310,14 @@
     inputSlidePath: document.getElementById("input-slide-path"),
     errorSlide: document.getElementById("error-slide"),
 
-    modalPdf: document.getElementById("modal-pdf"),
-    formPdf: document.getElementById("form-pdf"),
-    pdfScopeField: document.getElementById("pdf-scope-field"),
-    inputPdfScope: document.getElementById("input-pdf-scope"),
-    pdfExportStatus: document.getElementById("pdf-export-status"),
-    errorPdf: document.getElementById("error-pdf"),
-    btnPdfSubmit: document.getElementById("btn-pdf-submit"),
-
-    modalText: document.getElementById("modal-text"),
-    modalTextTitle: document.getElementById("modal-text-title"),
-    modalTextContext: document.getElementById("modal-text-context"),
-    modalTextLabel: document.getElementById("modal-text-label"),
-    modalTextHint: document.getElementById("modal-text-hint"),
-    formText: document.getElementById("form-text"),
-    inputTextValue: document.getElementById("input-text-value"),
-    errorText: document.getElementById("error-text"),
-    btnTextSubmit: document.getElementById("btn-text-submit"),
+    home: document.getElementById("home"),
+    homeBack: document.getElementById("home-back"),
+    homeBackName: document.getElementById("home-back-name"),
+    homeFilter: document.getElementById("home-filter"),
+    homeTheme: document.getElementById("home-theme"),
+    homeNew: document.getElementById("home-new"),
+    homeCards: document.getElementById("home-cards"),
+    homeConnect: document.getElementById("home-connect"),
   };
 
   // =========================================================================
@@ -447,9 +484,9 @@
     return 2;
   }
 
-  function artboardRenderUrl(card, bucket) {
+  function artboardRenderUrl(card, bucket, project = state.project) {
     const rev = card.revision || "0";
-    return `/render/${encodeURIComponent(state.project)}/${encodeURIComponent(card.id)}?rev=${encodeURIComponent(rev)}&scale=${bucket}`;
+    return `/render/${encodeURIComponent(project)}/${encodeURIComponent(card.id)}?rev=${encodeURIComponent(rev)}&scale=${bucket}`;
   }
 
   function formatElShort(el) {
@@ -475,23 +512,26 @@
     return pin;
   }
 
-  function renderMentionText(container, text) {
+  function renderMentionText(container, card) {
     container.textContent = "";
-    const str = String(text || "");
+    const str = String(card.text || "");
+    const answered = (card.answered || []).map((name) => name.toLowerCase());
     const re = /(^|[\s(])(@[A-Za-z0-9._-]+)/g;
     let lastIndex = 0;
     let match;
     while ((match = re.exec(str)) !== null) {
       const lead = match[1];
       const mention = match[2];
+      const name = mention.slice(1);
       const start = match.index + lead.length;
       if (start > lastIndex) {
         container.appendChild(document.createTextNode(str.slice(lastIndex, start)));
       }
-      const chip = document.createElement("span");
-      chip.className = "mention-chip";
-      chip.style.setProperty("--mention-color", agentColorOf(mention.slice(1)));
-      chip.textContent = mention;
+      const chip = make("span", "mention-chip", mention);
+      const toAnyone = name.toLowerCase() === "agent";
+      const color = toAnyone && !card.picked ? "var(--accent)" : agentColorOf(toAnyone ? card.picked : name);
+      chip.style.setProperty("--mention-color", color);
+      chip.classList.toggle("is-answered", answered.includes(name.toLowerCase()));
       container.appendChild(chip);
       lastIndex = start + mention.length;
     }
@@ -512,12 +552,20 @@
     } catch (_) {
       // ignore storage errors
     }
-    dom.iconSun.classList.toggle("is-hidden", state.theme !== "dark");
-    dom.iconMoon.classList.toggle("is-hidden", state.theme === "dark");
+    const isDark = state.theme === "dark";
+    dom.iconMoon.classList.toggle("is-hidden", !isDark);
+    dom.iconSun.classList.toggle("is-hidden", isDark);
+    dom.themeName.textContent = isDark ? "Dark" : "Light";
+    dom.homeTheme.textContent = dom.themeName.textContent;
+    scheduleMap();
     // Re-render drawings whose default Ink swatch flips with theme
     if (state.cards.some(isDrawing)) {
       renderBoard();
     }
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === "dark" ? "light" : "dark");
   }
 
   function showToast(text, opts = {}) {
@@ -642,12 +690,15 @@
     const proj = projectOverride !== undefined ? projectOverride : state.project;
     const qs = proj ? `?project=${encodeURIComponent(proj)}` : "";
     const writes = !READ_OPS.has(op);
+    const text = JSON.stringify(body || {});
     try {
       const res = await fetch(`/api/${op}${qs}`, {
         method: "POST",
         credentials: "same-origin",
         headers: buildHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(body || {}),
+        body: text,
+        // The last change still arrives when the page is closed right after it.
+        keepalive: writes && text.length < 30000,
       });
       const data = await parseResponse(res);
       if (writes) noteSaveSucceeded();
@@ -753,15 +804,20 @@
   // Lays unsaved changes over a board that just came from the server, so a reload or a live
   // update never silently puts a card back where the disk still has it, or drops a new drawing.
   function applyUnsavedTo(cards) {
-    if (state.unsaved.size === 0 && state.adding.size === 0) return;
     const byId = new Map(cards.map((card) => [card.id, card]));
+    for (const [id, patch] of state.saving) {
+      if (byId.has(id)) Object.assign(byId.get(id), patch);
+    }
+    if (state.typedCard) cards.push(state.typedCard);
     for (const [id, entry] of Array.from(state.adding.entries())) {
       if (entry.card && (byId.has(entry.card.id) || Date.now() > entry.until)) {
         state.adding.delete(id);
       } else if (entry.card) {
         cards.push(entry.card); // this snapshot is older than the answer to our request
-      } else if (!findTwin(cards, entry.add)) {
-        cards.push(localCard(entry));
+      } else {
+        const twin = findTwin(cards, entry.add);
+        if (!twin) cards.push(localCard(entry));
+        else if (state.selectedIds.delete(id)) state.selectedIds.add(twin.id);
       }
     }
     let dropped = false;
@@ -791,8 +847,16 @@
     const held = state.unsaved.get(id);
     const merged = Object.assign({}, held ? held.patch : null, patch);
     const entry = { id, patch: merged, at: Date.now() };
-    return apiPost("card.update", Object.assign({ id }, merged))
+    const project = state.project;
+    const sent = Object.assign({}, state.saving.get(id), merged);
+    state.saving.set(id, sent);
+    const isOver = () => {
+      if (state.saving.get(id) === sent) state.saving.delete(id);
+      return state.project !== project;
+    };
+    return apiPost("card.update", Object.assign({ id }, merged), project)
       .then(() => {
+        if (isOver()) return;
         if (state.unsaved.get(id) === entry || state.unsaved.get(id) === held) {
           state.unsaved.delete(id);
           persistUnsaved();
@@ -801,12 +865,16 @@
         renderSaveHealth();
       })
       .catch((err) => {
+        if (isOver()) {
+          if (!wasRefused(err)) storeUnsavedFor(project, entry);
+          return;
+        }
         if (err instanceof ApiError && err.status < 500) {
           // The server answered and said no (card deleted, bad value): nothing to retry.
           state.unsaved.delete(id);
           persistUnsaved();
           renderSaveHealth();
-          showToast(err.message || "Could not move card", { color: "var(--danger)" });
+          showToast(err.message || "Could not change the card", { color: "var(--danger)" });
           return;
         }
         state.unsaved.set(id, entry);
@@ -1038,8 +1106,6 @@
       }
     }
 
-    dom.btnSignout.classList.toggle("is-hidden", !state.auth.authRequired);
-
     if (state.auth.authRequired && !state.auth.authenticated) {
       showAuthScreen();
       return;
@@ -1116,37 +1182,12 @@
         state.projects = [{ name: state.auth.defaultProject || "default", isDefault: true }];
       }
     }
-    renderProjectSelect();
   }
 
-  function renderProjectSelect() {
-    dom.projectSelect.textContent = "";
-    const list = state.projects.length
-      ? state.projects
-      : [{ name: state.project || "default", isDefault: true }];
-    let hasCurrent = false;
-    for (const p of list) {
-      const opt = document.createElement("option");
-      opt.value = p.name;
-      opt.textContent = p.name;
-      if (p.name === state.project) {
-        opt.selected = true;
-        hasCurrent = true;
-      }
-      dom.projectSelect.appendChild(opt);
-    }
-    if (!hasCurrent && state.project) {
-      const opt = document.createElement("option");
-      opt.value = state.project;
-      opt.textContent = state.project;
-      opt.selected = true;
-      dom.projectSelect.appendChild(opt);
-    }
-  }
-
-  function updatePdfLink() {
-    if (!dom.btnPdf) return;
-    dom.btnPdf.title = `Export ${state.project} as vector PDF`;
+  function renderBoardName() {
+    dom.boardName.textContent = state.project;
+    dom.btnBoards.title = `Boards. This one is ${state.project}`;
+    document.title = `${state.project} · Napkin Canvas`;
   }
 
   async function bootWorkspace() {
@@ -1162,6 +1203,8 @@
 
   async function switchProject(projectName, opts = {}) {
     if (!projectName) return;
+    closeTyping();
+    flushCardNudge();
     exitArtboardEdit({ silent: true });
     const sameProject = state.project === projectName && state.cardDom.size > 0;
     state.selectedIds.clear();
@@ -1170,13 +1213,15 @@
       state.undoStack = [];
       state.redoStack = [];
       state.adding.clear();
+      state.saving.clear();
+      state.sources.clear();
       state.erasingIds.clear();
     }
     state.deletingIds.clear();
     state.project = projectName;
     state.hasFittedProject = sameProject && state.hasFittedProject;
-    renderProjectSelect();
-    updatePdfLink();
+    renderBoardName();
+    noteOpened(projectName);
 
     try {
       const url = new URL(window.location.href);
@@ -1312,6 +1357,7 @@
       for (const id of Array.from(state.selectedIds)) {
         if (!validIds.has(id)) state.selectedIds.delete(id);
       }
+      if (!validIds.has(state.hoverCardId)) state.hoverCardId = null;
 
       renderBoard();
       if (!state.hasFittedProject && state.cards.length > 0) {
@@ -1324,7 +1370,7 @@
         if (!nextCard) {
           exitArtboardEdit({ silent: true });
         } else if (nextCard.revision && nextCard.revision !== prevRev) {
-          refreshActiveInspect(state.edit.selectedEl && state.edit.selectedEl.selector);
+          refreshActiveInspect();
         }
       }
     });
@@ -1349,9 +1395,7 @@
           }
         }
       }
-      if (state.edit.cardId === cardId) {
-        refreshActiveInspect(state.edit.selectedEl && state.edit.selectedEl.selector);
-      }
+      if (state.edit.cardId === cardId) refreshActiveInspect();
     });
 
     es.addEventListener("presence", (evt) => {
@@ -1363,6 +1407,7 @@
       state.claims = Array.isArray(payload.claims) ? payload.claims : [];
       renderPresence();
       updateCardsPresenceChrome();
+      if (state.edit.cardId) renderOverlay();
     });
 
     es.addEventListener("selection", (evt) => {
@@ -1401,11 +1446,9 @@
   function applyCamera() {
     const { x, y, z } = state.camera;
     const invZ = 1 / z;
-    const titleScale = clamp(invZ, 0.75, 2.35);
     dom.stage.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${z})`;
     dom.stage.style.setProperty("--inv-z", String(invZ));
-    dom.stage.style.setProperty("--title-scale", String(titleScale));
-    dom.stage.style.setProperty("--title-max-w-pct", `${(100 / titleScale).toFixed(4)}%`);
+    dom.stage.style.setProperty("--tab-scale", String(clamp(0.8 * invZ, 1, 6)));
 
     // Adaptive dot-grid spacing: keep screen dot spacing cleanly between 16px and 38px
     let step = 32;
@@ -1424,6 +1467,8 @@
     dom.btnZoomReset.textContent = `${Math.round(z * 100)}%`;
 
     scheduleArtboardScaleRefresh();
+    renderOverlay();
+    scheduleMap();
   }
 
   function scheduleArtboardScaleRefresh() {
@@ -1485,6 +1530,11 @@
     applyCamera();
   }
 
+  function zoomBy(factor) {
+    const rect = dom.viewport.getBoundingClientRect();
+    zoomAroundScreenPoint(factor, rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+  }
+
   function resetZoomTo100() {
     const rect = dom.viewport.getBoundingClientRect();
     const cx = rect.width * 0.5;
@@ -1494,8 +1544,10 @@
     animateCameraTo({ x: cx - wx, y: cy - wy, z: 1.0 }, 200);
   }
 
-  function computeFitCamera(cards, padTop = 92, padBottom = 88, padSide = 72) {
+  function computeFitCamera(cards, maxZoom = 1) {
     const rect = dom.viewport.getBoundingClientRect();
+    const [padTop, padBottom, padSide] = rect.width < 720 ? [72, 130, 20] : [96, 96, 96];
+    const covered = state.edit.cardId && rect.width >= 720 ? 200 : 0; // by the inspector
     const vw = Math.max(200, rect.width);
     const vh = Math.max(200, rect.height);
     if (!cards.length) {
@@ -1513,12 +1565,12 @@
     }
     const bw = Math.max(100, maxX - minX);
     const bh = Math.max(100, maxY - minY);
-    const availW = Math.max(120, vw - padSide * 2);
+    const availW = Math.max(120, vw - padSide * 2 - covered);
     const availH = Math.max(120, vh - padTop - padBottom);
-    const z = clamp(Math.min(availW / bw, availH / bh), MIN_ZOOM, 1.35);
+    const z = clamp(Math.min(availW / bw, availH / bh), MIN_ZOOM, maxZoom);
     const cx = (minX + maxX) * 0.5;
     const cy = (minY + maxY) * 0.5;
-    const centerScreenX = vw * 0.5;
+    const centerScreenX = (vw - covered) * 0.5;
     const centerScreenY = padTop + availH * 0.5;
     return {
       x: centerScreenX - cx * z,
@@ -1538,14 +1590,21 @@
     }
   }
 
+  function fitSelection() {
+    const cards = state.cards.filter((card) => state.selectedIds.has(card.id));
+    if (cards.length > 0) animateCameraTo(computeFitCamera(cards, 4), 280);
+  }
+
   function focusCard(cardId, opts = {}) {
     const card = getCard(cardId);
     if (!card) return;
     const rect = dom.viewport.getBoundingClientRect();
     const inspectorW =
-      opts.accountForInspector && window.innerWidth > 720 ? 324 : 0;
+      opts.accountForInspector && window.innerWidth > 720 ? 290 : 0;
     const availW = Math.max(160, rect.width - inspectorW - 110);
-    const availH = Math.max(160, rect.height - 170);
+    // On a phone the inspector is a sheet over the lower part.
+    const sheetH = opts.accountForInspector && window.innerWidth <= 720 ? rect.height * 0.42 : 0;
+    const availH = Math.max(160, rect.height - sheetH - 170);
     const z = clamp(
       Math.min(availW / Math.max(card.w, 120), availH / Math.max(card.h, 120)),
       0.25,
@@ -1554,7 +1613,7 @@
     const cx = card.x + card.w * 0.5;
     const cy = card.y + card.h * 0.5;
     const targetX = (rect.width - inspectorW) * 0.5 - cx * z;
-    const targetY = rect.height * 0.5 - cy * z;
+    const targetY = (rect.height - sheetH) * 0.5 - cy * z;
     animateCameraTo({ x: targetX, y: targetY, z }, 280);
   }
 
@@ -1602,6 +1661,7 @@
       delete img.dataset.failedUrl;
       frame.classList.remove("is-loading");
       clearArtboardError(frame);
+      settleGhost(card.id);
     };
     const failed = () => {
       if (img.dataset.pendingUrl !== nextUrl) return;
@@ -1611,6 +1671,7 @@
       img.dataset.failedAt = String(Date.now());
       frame.classList.remove("is-loading");
       showArtboardError(img, frame, card.id, nextUrl);
+      settleGhost(card.id);
     };
 
     if (!img.dataset.currentUrl) {
@@ -1705,8 +1766,6 @@
 
   function renderBoard() {
     const seen = new Set();
-    const draggingCardId =
-      state.gesture && state.gesture.type === "cardDrag" ? state.gesture.cardId : null;
     let artboardTotal = 0;
 
     for (const card of state.cards) {
@@ -1725,12 +1784,7 @@
         }
       }
 
-      const drawX = draggingCardId === card.id ? state.gesture.curX : card.x;
-      const drawY = draggingCardId === card.id ? state.gesture.curY : card.y;
-      el.style.transform = `translate3d(${drawX}px, ${drawY}px, 0)`;
-      el.style.width = `${Math.max(card.w || 160, 1)}px`;
-      el.style.height = `${Math.max(card.h || 80, 1)}px`;
-
+      placeCard(el, cardLiveRect(card));
       el.classList.toggle("is-hidden", state.erasingIds.has(card.id));
 
       updateCardContent(el, card);
@@ -1742,6 +1796,7 @@
         state.cardDom.delete(id);
       }
     }
+    if (state.textEdit && !seen.has(state.textEdit.id)) closeCardText();
 
     dom.artboardCount.textContent =
       artboardTotal === 1 ? "1 artboard" : `${artboardTotal} artboards`;
@@ -1750,6 +1805,12 @@
     updateCardsPresenceChrome();
     renderEdges();
     renderEditOverlay();
+  }
+
+  function placeCard(el, r) {
+    el.style.transform = `translate3d(${r.x}px, ${r.y}px, 0)`;
+    el.style.width = `${Math.max(r.w || 160, 1)}px`;
+    el.style.height = `${Math.max(r.h || 80, 1)}px`;
   }
 
   function createCardElement(card) {
@@ -1774,7 +1835,7 @@
       const claimBadge = document.createElement("span");
       claimBadge.className = "claim-badge is-hidden";
 
-      strip.append(code, title, dots, claimBadge);
+      strip.append(title, code, dots, claimBadge);
 
       const frame = document.createElement("div");
       frame.className = "artboard-frame is-loading";
@@ -1787,25 +1848,20 @@
 
       el.append(strip, frame);
     } else if (card.kind === "note" || card.kind === "idea") {
-      const header = document.createElement("div");
-      header.className = "note-header is-hidden";
-      const code = document.createElement("span");
-      code.className = "code-pill is-hidden";
-      const title = document.createElement("span");
-      title.className = "note-title";
-      header.append(code, title);
-
-      const body = document.createElement("div");
-      body.className = "note-body";
-
-      const footer = document.createElement("div");
-      footer.className = "note-footer is-hidden";
-
-      el.append(header, body, footer);
+      const body = make("div", "note-body");
+      body.dir = "auto";
+      const footer = make("div", "note-footer");
+      footer.append(make("span", "note-dot"), make("span", "note-by"), make("span", "note-code"));
+      el.append(make("div", "note-pin is-hidden"), make("div", "note-title is-hidden"), body, footer);
     } else if (card.kind === "area") {
       const tab = document.createElement("div");
       tab.className = "area-tab";
-      el.appendChild(tab);
+      const frame = document.createElementNS(SVG_NS, "svg");
+      frame.setAttribute("class", "area-frame");
+      const line = document.createElementNS(SVG_NS, "rect");
+      line.setAttribute("rx", "14");
+      frame.appendChild(line);
+      el.append(frame, tab);
     } else if (card.kind === "image") {
       const strip = document.createElement("div");
       strip.className = "card-title-strip";
@@ -1813,7 +1869,7 @@
       code.className = "code-pill is-hidden";
       const title = document.createElement("span");
       title.className = "card-title-text";
-      strip.append(code, title);
+      strip.append(title, code);
 
       const img = document.createElement("img");
       img.className = "card-image-el";
@@ -1841,6 +1897,7 @@
   }
 
   function updateCardContent(el, card) {
+    if (isTypedInto(card)) return;
     if (card.kind === "artboard") {
       const codeEl = el.querySelector(".code-pill");
       const titleEl = el.querySelector(".card-title-text");
@@ -1859,53 +1916,33 @@
       img.alt = label;
       updateArtboardImage(img, frame, card, false);
     } else if (card.kind === "note" || card.kind === "idea") {
+      const by = card.updatedBy || "";
       const sig = JSON.stringify([
-        card.code || "",
-        card.title || "",
-        card.text || "",
-        card.pin ? [card.pin.tag, card.pin.line] : null,
-        card.picked || "",
-        card.answered || [],
+        card.code,
+        card.title,
+        card.text,
+        by,
+        Boolean(card.pin),
+        card.picked,
+        card.answered,
+        card.h > 70,
+        state.agents.map((agent) => agent.color),
       ]);
       if (el.dataset.sig === sig) return;
       el.dataset.sig = sig;
-
-      const header = el.querySelector(".note-header");
-      const codeEl = header.querySelector(".code-pill");
-      const titleEl = header.querySelector(".note-title");
-      const body = el.querySelector(".note-body");
-      const footer = el.querySelector(".note-footer");
-
-      if (card.code || card.title) {
-        header.classList.remove("is-hidden");
-        codeEl.textContent = card.code || "";
-        codeEl.classList.toggle("is-hidden", !card.code);
-        titleEl.textContent = card.title || "";
-      } else {
-        header.classList.add("is-hidden");
-      }
-
-      renderMentionText(body, card.text || "");
-
-      footer.textContent = "";
-      if (card.pin) {
-        const pinPill = document.createElement("span");
-        pinPill.className = "note-meta-pill";
-        pinPill.textContent = `pin · ${card.pin.tag || "el"}${card.pin.line ? ` L${card.pin.line}` : ""}`;
-        footer.appendChild(pinPill);
-      }
-      if (card.answered && card.answered.length > 0) {
-        const ansPill = document.createElement("span");
-        ansPill.className = "note-meta-pill is-done";
-        ansPill.textContent = `done · ${card.answered.join(", ")}`;
-        footer.appendChild(ansPill);
-      } else if (card.picked) {
-        const pickPill = document.createElement("span");
-        pickPill.className = "note-meta-pill";
-        pickPill.textContent = `picked · ${card.picked}`;
-        footer.appendChild(pickPill);
-      }
-      footer.classList.toggle("is-hidden", footer.childNodes.length === 0);
+      const title = el.querySelector(".note-title");
+      title.textContent = card.title || "";
+      title.classList.toggle("is-hidden", !card.title);
+      renderMentionText(el.querySelector(".note-body"), card);
+      el.classList.toggle("has-footer", card.h > 70);
+      const dot = el.querySelector(".note-dot");
+      dot.classList.toggle("is-hidden", !by);
+      dot.style.setProperty("--dot-color", agentColorOf(by));
+      el.querySelector(".note-by").textContent = by;
+      el.querySelector(".note-code").textContent = card.code || "";
+      const pin = el.querySelector(".note-pin");
+      pin.classList.toggle("is-hidden", !card.pin);
+      if (card.pin) pin.title = `Pinned to ${card.pin.tag || "an element"}${card.pin.line ? `, line ${card.pin.line}` : ""}`;
     } else if (card.kind === "area") {
       const tab = el.querySelector(".area-tab");
       tab.textContent = card.title || card.text || "Area";
@@ -2078,9 +2115,11 @@
       if (!el) continue;
       el.classList.toggle("is-selected", state.selectedIds.has(card.id) && !editId);
       el.classList.toggle("is-active-edit", editId === card.id);
-      el.classList.toggle("is-dimmed", Boolean(editId && editId !== card.id));
+      el.classList.toggle("is-dimmed", Boolean(editId && editId !== card.id && !isTypedInto(card)));
     }
     renderToolOptions();
+    renderOverlay();
+    scheduleMap();
   }
 
   function updateCardsPresenceChrome() {
@@ -2151,46 +2190,11 @@
     }
   }
 
+  // Where a card is now, with the drag or the typing that is still going on.
   function cardLiveRect(card) {
-    if (state.gesture && state.gesture.type === "cardDrag" && state.gesture.cardId === card.id) {
-      return { x: state.gesture.curX, y: state.gesture.curY, w: card.w, h: card.h };
-    }
-    return { x: card.x, y: card.y, w: card.w, h: card.h };
-  }
-
-  function edgeEndpoints(a, b) {
-    const acx = a.x + a.w * 0.5;
-    const acy = a.y + a.h * 0.5;
-    const bcx = b.x + b.w * 0.5;
-    const bcy = b.y + b.h * 0.5;
-    const dx = bcx - acx;
-    const dy = bcy - acy;
-
-    let x1, y1, x2, y2, c1x, c1y, c2x, c2y;
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      const sign = dx >= 0 ? 1 : -1;
-      x1 = sign > 0 ? a.x + a.w : a.x;
-      y1 = acy;
-      x2 = sign > 0 ? b.x : b.x + b.w;
-      y2 = bcy;
-      const bend = clamp(Math.abs(x2 - x1) * 0.45, 36, 180);
-      c1x = x1 + sign * bend;
-      c1y = y1;
-      c2x = x2 - sign * bend;
-      c2y = y2;
-    } else {
-      const sign = dy >= 0 ? 1 : -1;
-      x1 = acx;
-      y1 = sign > 0 ? a.y + a.h : a.y;
-      x2 = bcx;
-      y2 = sign > 0 ? b.y : b.y + b.h;
-      const bend = clamp(Math.abs(y2 - y1) * 0.45, 36, 180);
-      c1x = x1;
-      c1y = y1 + sign * bend;
-      c2x = x2;
-      c2y = y2 - sign * bend;
-    }
-    return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    const g = state.gesture;
+    const live = (g && g.rects && g.rects.get(card.id)) || (isTypedInto(card) && state.textEdit.live);
+    return live || { x: card.x, y: card.y, w: card.w, h: card.h };
   }
 
   function pinWorldPoint(pin) {
@@ -2211,15 +2215,23 @@
     const byId = new Map();
     for (const c of state.cards) byId.set(c.id, cardLiveRect(c));
 
+    // Wires that leave one card fan out, from the highest target down.
+    const fans = new Map();
     for (const edge of state.edges) {
-      const a = byId.get(edge.from);
-      const b = byId.get(edge.to);
-      if (!a || !b) continue;
-      const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("class", "edge-path");
-      path.setAttribute("d", edgeEndpoints(a, b));
-      path.setAttribute("marker-end", "url(#edge-arrow)");
-      dom.edgesGroup.appendChild(path);
+      if (!byId.has(edge.from) || !byId.has(edge.to)) continue;
+      if (!fans.has(edge.from)) fans.set(edge.from, []);
+      fans.get(edge.from).push(edge.to);
+    }
+    const isHot = (id) => state.selectedIds.has(id) || state.hoverCardId === id;
+    for (const [from, targets] of fans) {
+      const middle = (id) => centerOf(byId.get(id)).y;
+      targets.sort((a, b) => middle(a) - middle(b));
+      targets.forEach((to, i) => {
+        const path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("class", isHot(from) || isHot(to) ? "edge-path is-hot" : "edge-path");
+        path.setAttribute("d", wirePath(byId.get(from), byId.get(to), i - (targets.length - 1) / 2, targets.length));
+        dom.edgesGroup.appendChild(path);
+      });
     }
 
     // Pin leader line when a pinned note is selected
@@ -2259,8 +2271,7 @@
     const agents = state.agents;
     const count = agents.length;
 
-    dom.liveCountPill.classList.toggle("is-hidden", count === 0);
-    dom.presenceSep.classList.toggle("is-hidden", count === 0);
+    dom.liveCountPill.classList.toggle("is-live", count > 0);
     dom.liveCountText.textContent = `${count} live`;
 
     for (const ag of agents) {
@@ -2359,7 +2370,7 @@
 
   function syncSelectionToServer() {
     const payload = {
-      cardIds: Array.from(state.selectedIds),
+      cardIds: Array.from(state.selectedIds).filter((id) => !isNewCard(id)),
     };
     if (state.edit.cardId) {
       payload.activeArtboardId = state.edit.cardId;
@@ -2403,15 +2414,8 @@
     const card = getCard(cardId);
     if (!card || card.kind !== "artboard") return;
 
-    state.edit = {
-      cardId,
-      inspect: null,
-      hoverEl: null,
-      selectedEl: null,
-      overflowOpen: false,
-      netFailOpen: false,
-      busy: true,
-    };
+    state.edit = Object.assign(noEdit(), { cardId });
+    state.hoverCardId = null;
     state.selectedIds.clear();
     state.selectedIds.add(cardId);
 
@@ -2433,25 +2437,20 @@
       screenW < 260 ||
       screenX + screenW < 80 ||
       screenX > rect.width - 80 ||
+      window.innerWidth <= 720 ||
       screenY > rect.height - 80
     ) {
       focusCard(cardId, { accountForInspector: true });
     }
 
-    await refreshActiveInspect(null);
+    await refreshActiveInspect();
   }
 
   function exitArtboardEdit(opts = {}) {
     if (!state.edit.cardId) return;
-    state.edit = {
-      cardId: null,
-      inspect: null,
-      hoverEl: null,
-      selectedEl: null,
-      overflowOpen: false,
-      netFailOpen: false,
-      busy: false,
-    };
+    closeElementText();
+    flushNudge();
+    state.edit = noEdit();
     dom.modePill.textContent = "Board";
     dom.modePill.classList.remove("is-edit");
     dom.inspector.classList.add("is-hidden");
@@ -2463,20 +2462,18 @@
     }
   }
 
-  async function refreshActiveInspect(keepSelector) {
-    const cardId = state.edit.cardId;
+  async function refreshActiveInspect() {
+    const { cardId } = state.edit;
     if (!cardId) return;
-    state.edit.busy = true;
+    const asked = (state.edit.asked += 1);
     try {
       const data = await apiPost("artboard.inspect", { cardId, limit: 400, styles: true });
-      if (state.edit.cardId !== cardId) return;
+      // Only the newest answer counts.
+      if (state.edit.cardId !== cardId || state.edit.asked !== asked) return;
       state.edit.inspect = data;
-      if (keepSelector && Array.isArray(data.elements)) {
-        state.edit.selectedEl =
-          data.elements.find((el) => el.selector === keepSelector) || null;
-      } else if (state.edit.selectedEl && Array.isArray(data.elements)) {
-        const sel = state.edit.selectedEl.selector;
-        state.edit.selectedEl = data.elements.find((el) => el.selector === sel) || null;
+      const sel = state.edit.selectedEl;
+      if (sel && state.edit.pending === 0) {
+        state.edit.selectedEl = (data.elements || []).find((el) => el.selector === sel.selector) || null;
       }
       state.edit.hoverEl = null;
       renderInspector();
@@ -2484,10 +2481,6 @@
     } catch (err) {
       if (state.edit.cardId === cardId) {
         showToast(err.message || "Failed to inspect artboard", { color: "var(--danger)" });
-      }
-    } finally {
-      if (state.edit.cardId === cardId) {
-        state.edit.busy = false;
       }
     }
   }
@@ -2552,46 +2545,10 @@
   }
 
   function renderEditOverlay() {
-    dom.layerEdit.textContent = "";
+    for (const dot of dom.layerEdit.querySelectorAll(".pin-dot")) dot.remove();
+    renderOverlay();
     const cardId = state.edit.cardId;
     if (!cardId) return;
-    const card = getCard(cardId);
-    if (!card) return;
-    const vp = (state.edit.inspect && state.edit.inspect.viewport) || card.viewport || [1920, 1080];
-
-    // Hover outline + badge
-    const hov = state.edit.hoverEl;
-    if (hov && hov.rect && (!state.edit.selectedEl || hov.selector !== state.edit.selectedEl.selector)) {
-      const box = artboardRectToWorldBox(card, vp, hov.rect);
-      const div = document.createElement("div");
-      div.className = "edit-box edit-box-hover";
-      div.style.transform = `translate3d(${box.x}px, ${box.y}px, 0)`;
-      div.style.width = `${Math.max(box.w, 2)}px`;
-      div.style.height = `${Math.max(box.h, 2)}px`;
-
-      const badge = document.createElement("div");
-      badge.className = "edit-badge edit-badge-hover";
-      badge.textContent = `${formatElShort(hov)} · ${Math.round(hov.rect.w)}×${Math.round(hov.rect.h)}`;
-      div.appendChild(badge);
-      dom.layerEdit.appendChild(div);
-    }
-
-    // Selected element outline + badge
-    const sel = state.edit.selectedEl;
-    if (sel && sel.rect) {
-      const box = artboardRectToWorldBox(card, vp, sel.rect);
-      const div = document.createElement("div");
-      div.className = "edit-box edit-box-selected";
-      div.style.transform = `translate3d(${box.x}px, ${box.y}px, 0)`;
-      div.style.width = `${Math.max(box.w, 2)}px`;
-      div.style.height = `${Math.max(box.h, 2)}px`;
-
-      const badge = document.createElement("div");
-      badge.className = "edit-badge edit-badge-selected";
-      badge.textContent = `${formatElShort(sel)}${sel.line ? ` · L${sel.line}` : ""}`;
-      div.appendChild(badge);
-      dom.layerEdit.appendChild(div);
-    }
 
     // ElementPin markers for notes pinned to this artboard
     for (const c of state.cards) {
@@ -2666,12 +2623,7 @@
           item.addEventListener("click", () => {
             if (inspect && Array.isArray(inspect.elements)) {
               const found = inspect.elements.find((e) => e.selector === ov.selector);
-              if (found) {
-                state.edit.selectedEl = found;
-                renderEditOverlay();
-                renderInspector();
-                syncSelectionToServer();
-              }
+              if (found) selectElement(found);
             }
           });
           dom.diagOverflowsList.appendChild(item);
@@ -2757,60 +2709,7 @@
     dom.inspBgSwatch.classList.toggle("is-hidden", !safeBg);
     if (safeBg) dom.inspBgSwatch.style.backgroundColor = safeBg;
 
-    dom.btnInspEditText.disabled = !el.editableText && !el.text;
-  }
-
-  async function patchSelectedElement(patchFields, successToast) {
-    const cardId = state.edit.cardId;
-    const el = state.edit.selectedEl;
-    const inspect = state.edit.inspect;
-    if (!cardId || !el) return;
-
-    const body = Object.assign(
-      {
-        cardId,
-        selector: el.selector,
-      },
-      patchFields
-    );
-    if (inspect && inspect.revision) {
-      body.revision = inspect.revision;
-    }
-
-    try {
-      const out = await apiPost("artboard.patch", body);
-      const card = getCard(cardId);
-      if (card && out.revision) {
-        card.revision = out.revision;
-        const node = state.cardDom.get(cardId);
-        if (node) {
-          const img = node.querySelector(".artboard-img");
-          const frame = node.querySelector(".artboard-frame");
-          if (img && frame) updateArtboardImage(img, frame, card, true);
-        }
-      }
-      if (out.warning) {
-        showToast(out.warning, { color: "var(--warn)" });
-      } else if (successToast) {
-        showToast(successToast);
-      }
-      await refreshActiveInspect(patchFields.visible === false ? null : el.selector);
-    } catch (err) {
-      showToast(err.message || "Patch failed", { color: "var(--danger)" });
-    }
-  }
-
-  async function adjustSelectedFontSize(deltaPx) {
-    const el = state.edit.selectedEl;
-    if (!el) return;
-    const raw = (el.styles && el.styles["font-size"]) || "16px";
-    const parsed = parseFloat(raw);
-    const current = Number.isFinite(parsed) && parsed > 0 ? parsed : 16;
-    const next = Math.max(8, Math.round(current + deltaPx));
-    await patchSelectedElement(
-      { style: { "font-size": `${next}px` } },
-      `Font size ${next}px`
-    );
+    dom.btnInspEditText.disabled = !el.editableText;
   }
 
   async function duplicateActiveArtboard() {
@@ -2831,230 +2730,35 @@
   }
 
   // =========================================================================
-  // Modals (New Project, New Slide, Text/Note/Pin Editor)
+  // Dialogs: a new board, a new artboard
   // =========================================================================
 
-  function openModal(type, config = {}) {
-    state.modal = Object.assign({ type }, config);
+  function openModal(type) {
+    closeTyping();
+    state.modal = type;
     dom.modalBackdrop.classList.remove("is-hidden");
     dom.modalProject.classList.toggle("is-hidden", type !== "project");
     dom.modalSlide.classList.toggle("is-hidden", type !== "slide");
-    dom.modalText.classList.toggle("is-hidden", type !== "text");
-    if (dom.modalPdf) dom.modalPdf.classList.toggle("is-hidden", type !== "pdf");
-
-    if (type === "project") {
-      dom.inputProjectName.value = "";
-      dom.errorProject.classList.add("is-hidden");
-      setTimeout(() => dom.inputProjectName.focus(), 20);
-    } else if (type === "slide") {
-      dom.inputSlideTitle.value = "";
-      dom.inputSlidePath.value = "";
-      dom.errorSlide.classList.add("is-hidden");
-      setTimeout(() => dom.inputSlideTitle.focus(), 20);
-    } else if (type === "pdf") {
-      dom.errorPdf.classList.add("is-hidden");
-      dom.pdfExportStatus.classList.add("is-hidden");
-      dom.btnPdfSubmit.disabled = false;
-      dom.btnPdfSubmit.textContent = "Export PDF";
-      const artboards = (state.cards || []).filter((c) => c.kind === "artboard");
-      const selArtboards = state.edit.cardId
-        ? [getCard(state.edit.cardId)].filter((c) => c && c.kind === "artboard")
-        : Array.from(state.selectedIds)
-            .map((id) => getCard(id))
-            .filter((c) => c && c.kind === "artboard");
-      if (artboards.length > 1 && selArtboards.length >= 1 && selArtboards.length < artboards.length) {
-        dom.pdfScopeField.classList.remove("is-hidden");
-        dom.inputPdfScope.options[0].textContent = `All artboards (${artboards.length})`;
-        dom.inputPdfScope.options[1].textContent =
-          selArtboards.length === 1
-            ? `Selected artboard (${selArtboards[0].code || selArtboards[0].title || "1"})`
-            : `Selected artboards (${selArtboards.length})`;
-        dom.inputPdfScope.value = "all";
-        state.modal.selectedArtboardIds = selArtboards.map((c) => c.id);
-      } else {
-        dom.pdfScopeField.classList.add("is-hidden");
-        dom.inputPdfScope.value = "all";
-        state.modal.selectedArtboardIds = [];
-      }
-      setTimeout(() => dom.btnPdfSubmit.focus(), 20);
-    } else if (type === "text") {
-      dom.modalTextTitle.textContent = config.title || "Edit Text";
-      dom.modalTextLabel.textContent = config.label || "Text";
-      dom.btnTextSubmit.textContent = config.submitLabel || "Save";
-      dom.modalTextHint.textContent =
-        config.hint || "Press Enter to save, Shift+Enter for newline.";
-      if (config.context) {
-        dom.modalTextContext.textContent = config.context;
-        dom.modalTextContext.classList.remove("is-hidden");
-      } else {
-        dom.modalTextContext.textContent = "";
-        dom.modalTextContext.classList.add("is-hidden");
-      }
-      dom.inputTextValue.value = config.initialValue || "";
-      dom.inputTextValue.placeholder = config.placeholder || "Write here...";
-      dom.errorText.classList.add("is-hidden");
-      setTimeout(() => {
-        dom.inputTextValue.focus();
-        const len = dom.inputTextValue.value.length;
-        if (config.cursorAtEnd) {
-          dom.inputTextValue.setSelectionRange(len, len);
-        } else {
-          dom.inputTextValue.select();
-        }
-      }, 20);
-    }
+    const field = type === "project" ? dom.inputProjectName : dom.inputSlideTitle;
+    dom.inputProjectName.value = "";
+    dom.inputSlideTitle.value = "";
+    dom.inputSlidePath.value = "";
+    dom.errorProject.classList.add("is-hidden");
+    dom.errorSlide.classList.add("is-hidden");
+    setTimeout(() => field.focus(), 20);
   }
 
   function closeModal() {
     state.modal = null;
     dom.modalBackdrop.classList.add("is-hidden");
-    dom.modalProject.classList.add("is-hidden");
-    dom.modalSlide.classList.add("is-hidden");
-    dom.modalText.classList.add("is-hidden");
-    if (dom.modalPdf) dom.modalPdf.classList.add("is-hidden");
-    focusViewport();
+    if (homeIsOpen()) dom.homeFilter.focus();
+    else focusViewport();
   }
 
   function formatPdfBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  }
-
-  const PDF_MODE_LABELS = {
-    original: "Original",
-    lossless: "Lossless",
-    share: "Share",
-  };
-
-  async function onPdfFormSubmit(e) {
-    e.preventDefault();
-    const checked = dom.formPdf.querySelector('input[name="pdf-compression"]:checked');
-    const compression = checked ? checked.value : "original";
-    const scope = dom.inputPdfScope ? dom.inputPdfScope.value : "all";
-    const selectedIds =
-      scope === "selected" && state.modal && Array.isArray(state.modal.selectedArtboardIds)
-        ? state.modal.selectedArtboardIds
-        : [];
-    const enc = encodeURIComponent(state.project);
-    const suffix = compression === "original" ? "" : `-${compression}`;
-    const filename =
-      selectedIds.length === 1
-        ? `${state.project}-slide${suffix}.pdf`
-        : `${state.project}-deck${suffix}.pdf`;
-    const params = new URLSearchParams({ compression });
-    if (selectedIds.length > 0) params.set("cardIds", selectedIds.join(","));
-    const url = `/export/${enc}/${encodeURIComponent(filename)}?${params.toString()}`;
-
-    dom.errorPdf.classList.add("is-hidden");
-    dom.btnPdfSubmit.disabled = true;
-    dom.btnPdfSubmit.textContent = "Exporting…";
-    try {
-      const res = await fetch(url, { credentials: "same-origin" });
-      if (!res.ok) {
-        let msg = `Export failed (HTTP ${res.status})`;
-        try {
-          const data = await res.json();
-          if (data && data.error) msg = data.error;
-        } catch (_) {}
-        throw new Error(msg);
-      }
-      const blob = await res.blob();
-      const pages = Number(res.headers.get("X-Canvas-Pdf-Pages") || "0");
-      const sizeText = formatPdfBytes(blob.size);
-      const label = PDF_MODE_LABELS[compression] || compression;
-      const objUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-
-      const pageText = pages > 0 ? `${pages} ${pages === 1 ? "page" : "pages"} · ` : "";
-      const summary = `Exported ${filename} (${pageText}${label}, ${sizeText})`;
-      dom.pdfExportStatus.textContent = summary;
-      dom.pdfExportStatus.classList.remove("is-hidden");
-      showToast(summary);
-    } catch (err) {
-      dom.errorPdf.textContent = err.message || "PDF export failed";
-      dom.errorPdf.classList.remove("is-hidden");
-      showToast(err.message || "PDF export failed", { color: "var(--danger)" });
-    } finally {
-      dom.btnPdfSubmit.disabled = false;
-      dom.btnPdfSubmit.textContent = "Export PDF";
-    }
-  }
-
-  function openEditElementTextModal() {
-    const el = state.edit.selectedEl;
-    if (!el) return;
-    openModal("text", {
-      mode: "elementText",
-      title: "Edit Element Text",
-      label: "Element text",
-      context: `${el.selector}${el.line ? ` · L${el.line}` : ""}`,
-      initialValue: el.text || "",
-      submitLabel: "Update Text",
-      hint: "Press Enter to patch HTML, Shift+Enter for newline.",
-    });
-  }
-
-  function openPinAgentModal() {
-    const card = getCard(state.edit.cardId);
-    const el = state.edit.selectedEl;
-    if (!card || !el) return;
-    openModal("text", {
-      mode: "pinAgent",
-      title: "Pin @agent Note",
-      label: "Instruction for agent",
-      context: `Pinned to ${el.selector} on ${cardLabel(card)}`,
-      initialValue: "@agent ",
-      placeholder: "@agent make this headline bolder",
-      submitLabel: "Pin Note",
-      hint: "Press Enter to pin note and notify waiting agents.",
-      cursorAtEnd: true,
-    });
-  }
-
-  function openCreateNoteModal(wx, wy) {
-    openModal("text", {
-      mode: "createNote",
-      title: "New Note",
-      label: "Note text (supports @agent mentions)",
-      initialValue: "",
-      placeholder: "Write a note or @agent instruction...",
-      submitLabel: "Add Note",
-      x: Math.round(wx),
-      y: Math.round(wy),
-      cursorAtEnd: true,
-    });
-  }
-
-  function openCreateTextModal(wx, wy) {
-    openModal("text", {
-      mode: "createText",
-      title: "New Text",
-      label: "Text on the board",
-      initialValue: "",
-      submitLabel: "Add Text",
-      x: wx,
-      y: wy,
-      cursorAtEnd: true,
-    });
-  }
-
-  function openEditNoteModal(card) {
-    openModal("text", {
-      mode: "editNote",
-      title: card.kind === "idea" ? "Edit Idea" : card.kind === "text" ? "Edit Text" : "Edit Note",
-      label: "Text",
-      initialValue: card.text || "",
-      submitLabel: "Save",
-      cardId: card.id,
-      cursorAtEnd: true,
-    });
   }
 
   async function onProjectFormSubmit(e) {
@@ -3069,11 +2773,12 @@
     try {
       await apiPost("projects.create", { name }, "");
       closeModal();
+      closeHome();
       await loadProjects();
       await switchProject(name, { fit: true });
-      showToast(`Created project ${name}`);
+      showToast(`Created the board ${name}`);
     } catch (err) {
-      dom.errorProject.textContent = err.message || "Could not create project.";
+      dom.errorProject.textContent = err.message || "Could not create the board.";
       dom.errorProject.classList.remove("is-hidden");
     }
   }
@@ -3109,84 +2814,17 @@
     }
   }
 
-  async function onTextFormSubmit(e) {
-    e.preventDefault();
-    if (!state.modal || state.modal.type !== "text") return;
-    const mode = state.modal.mode;
-    const val = dom.inputTextValue.value;
-    const trimmed = val.trim();
-
-    if (mode !== "elementText" && !trimmed) {
-      dom.errorText.textContent = "Please enter some text.";
-      dom.errorText.classList.remove("is-hidden");
-      return;
-    }
-
-    dom.errorText.classList.add("is-hidden");
-    try {
-      if (mode === "elementText") {
-        closeModal();
-        await patchSelectedElement({ text: val }, "Updated text");
-      } else if (mode === "pinAgent") {
-        const card = getCard(state.edit.cardId);
-        const el = state.edit.selectedEl;
-        if (!card || !el) {
-          closeModal();
-          return;
-        }
-        const pin = buildElementPin(card, state.edit.inspect, el);
-        await apiPost("card.add", {
-          kind: "note",
-          text: trimmed,
-          after: card.id,
-          pin,
-        });
-        closeModal();
-        showToast("Pinned @agent note");
-      } else if (mode === "createNote") {
-        const { x, y } = state.modal;
-        const card = await apiPost("card.add", {
-          kind: "note",
-          text: trimmed,
-          x,
-          y,
-        });
-        pushStep({ type: "add", entry: { id: card.id, card } });
-        closeModal();
-        setTool("select");
-        showToast("Added note");
-      } else if (mode === "createText") {
-        const { x, y } = state.modal;
-        closeModal();
-        setTool("select");
-        addCard(textInput(val.trimEnd(), x, y), { select: true });
-      } else if (mode === "editNote") {
-        const card = getCard(state.modal.cardId);
-        if (!card) throw new Error("This card was deleted in the meantime.");
-        const patch =
-          card.kind === "text"
-            ? Object.assign({ text: val.trimEnd() }, textBox(val.trimEnd(), textCardSize(card)))
-            : { text: trimmed };
-        const before = pick(card, Object.keys(patch));
-        await apiPost("card.update", Object.assign({ id: card.id }, patch));
-        pushStep({ type: "patch", before: [{ id: card.id, patch: before }], after: [{ id: card.id, patch }] });
-        closeModal();
-        showToast(card.kind === "text" ? "Saved text" : "Saved note");
-      }
-    } catch (err) {
-      dom.errorText.textContent = err.message || "Operation failed.";
-      dom.errorText.classList.remove("is-hidden");
-    }
-  }
-
   // =========================================================================
   // Tools & Actions
   // =========================================================================
 
   function setTool(tool) {
-    cancelDraft();
+    closeTyping();
+    cancelGesture();
     if (tool !== "select" && tool !== "hand") exitArtboardEdit();
     state.tool = tool;
+    state.hoverCursor = null;
+    setHoveredCard(null);
     for (const btn of dom.toolButtons) {
       const on = btn.dataset.tool === tool;
       btn.classList.toggle("is-active", on);
@@ -3197,22 +2835,17 @@
   }
 
   function updateViewportCursor() {
-    dom.viewport.classList.remove(
-      "cursor-grab",
-      "cursor-grabbing",
-      "cursor-crosshair",
-      "cursor-text",
-      "cursor-eraser"
-    );
-    if (state.gesture && state.gesture.type === "pan") {
-      dom.viewport.classList.add("cursor-grabbing");
-    } else if (state.spaceDown || state.tool === "hand") {
-      dom.viewport.classList.add("cursor-grab");
-    } else if (state.tool === "text" || state.tool === "eraser") {
-      dom.viewport.classList.add(`cursor-${state.tool}`);
-    } else if (state.tool !== "select") {
-      dom.viewport.classList.add("cursor-crosshair");
-    }
+    const g = state.gesture;
+    let cursor = state.hoverCursor || "";
+    if (g && (g.type === "pan" || (g.trail && g.moved))) cursor = "grabbing";
+    else if (g && (g.type === "cardResize" || g.type === "elResize")) cursor = edgeCursor(g.edge);
+    else if (g && g.type === "connect") cursor = "crosshair";
+    else if (g && g.moved && (g.type === "cardDrag" || g.type === "elDrag")) cursor = "move";
+    else if (state.spaceDown || state.tool === "hand") cursor = "grab";
+    else if (state.tool === "text" || state.tool === "eraser") cursor = state.tool;
+    else if (state.tool !== "select") cursor = "crosshair";
+    if (cursor) dom.viewport.dataset.cursor = cursor;
+    else delete dom.viewport.dataset.cursor;
   }
 
   // The strip above the tools: colours, and the figure for the Shape tool. With the Select tool it
@@ -3224,7 +2857,7 @@
       const colors = new Set(selectedDrawings().map((card) => card.color || "ink"));
       visible = colors.size > 0;
       if (colors.size === 1) [picked] = colors;
-    } else if (DRAW_TOOLS.has(state.tool) && state.tool !== "eraser") {
+    } else if (state.tool === "text" || (DRAW_TOOLS.has(state.tool) && state.tool !== "eraser")) {
       visible = true;
       picked = state.tool === "marker" ? state.markerColor : state.inkColor;
     }
@@ -3294,11 +2927,13 @@
   // can still be clicked; only where nothing else is does the box around a drawing count too.
   function cardAt(e) {
     const p = screenToWorld(e.clientX, e.clientY);
-    const el = e.target && e.target.closest ? e.target.closest(".card") : null;
+    // Not the target of the event: while a button is down that is always the board.
+    const at = document.elementFromPoint(e.clientX, e.clientY);
+    const el = at && at.closest("#viewport .card");
     const under = el ? getCard(el.dataset.cardId) : null;
     if (state.edit.cardId) return under;
     const slack = Math.max(DRAWING_SLACK, (e.pointerType === "touch" ? 12 : 4) / state.camera.z);
-    const drawings = state.cards.filter((card) => isDrawing(card) && !isNewCard(card.id)).reverse();
+    const drawings = state.cards.filter((card) => isDrawing(card)).reverse();
     return (
       drawings.find((card) => !isBackdrop(card) && isTouched(card, p, slack)) ||
       under ||
@@ -3673,6 +3308,7 @@
 
   function dropLocalCard(id) {
     state.cards = state.cards.filter((card) => card.id !== id);
+    state.selectedIds.delete(id);
     renderBoard();
   }
 
@@ -3685,8 +3321,9 @@
     };
     const step = { type: "add", entry };
     pushStep(step);
+    if (select) state.selectedIds = new Set([entry.id]);
     showNewCard(entry);
-    enqueue((project) => sendNewCard(entry, step, project, select));
+    enqueue((project) => sendNewCard(entry, step, project));
   }
 
   function showNewCard(entry) {
@@ -3695,15 +3332,12 @@
     renderBoard();
   }
 
-  async function sendNewCard(entry, step, project, select) {
+  async function sendNewCard(entry, step, project) {
     try {
       const card = await apiPost("card.add", entry.add, project);
       entry.card = card;
       if (state.project !== project) return;
       adoptCard(entry, card);
-      if (select && state.tool === "select" && !state.edit.cardId && !state.gesture) {
-        selectOnly(card.id, true);
-      }
     } catch (err) {
       const refused = wasRefused(err);
       if (state.project !== project) {
@@ -3745,8 +3379,10 @@
         state.cardDom.set(card.id, node);
       }
     }
+    if (state.selectedIds.delete(entry.id)) state.selectedIds.add(card.id);
     renderBoard();
     renderSaveHealth();
+    if (state.selectedIds.has(card.id)) syncSelectionToServer();
   }
 
   // =========================================================================
@@ -3781,7 +3417,6 @@
     state.edges = state.edges.filter((edge) => !goneIds.has(edge.from) && !goneIds.has(edge.to));
     for (const id of goneIds) state.selectedIds.delete(id);
     if (state.toastCardId && goneIds.has(state.toastCardId)) state.toastCardId = null;
-    if (state.lastTap.cardId && goneIds.has(state.lastTap.cardId)) state.lastTap.cardId = null;
     renderBoard();
     syncSelectionToServer();
   }
@@ -3816,15 +3451,14 @@
     renderBoard();
   }
 
-  async function deleteSelectedCards() {
-    if (state.edit.cardId || state.selectedIds.size === 0) return;
-    const cards = state.cards.filter(
-      (card) =>
-        state.selectedIds.has(card.id) && !state.deletingIds.has(card.id) && !isNewCard(card.id)
-    );
-    if (!cards.length) return;
+  function deleteSelectedCards() {
+    deleteCardIds(Array.from(state.selectedIds));
+  }
 
-    const ids = cards.map((c) => c.id);
+  function deleteCardIds(wanted) {
+    flushCardNudge();
+    const ids = wanted.filter((id) => getCard(id) && !state.deletingIds.has(id) && !isNewCard(id));
+    if (ids.length === 0) return;
     const step = { type: "delete", ids, cards: [], edges: [] };
     for (const id of ids) state.deletingIds.add(id);
     pushStep(step);
@@ -3863,9 +3497,20 @@
   }
 
   function runStep(from, to, run, failure) {
-    if (state.edit.cardId || isDraft(state.gesture)) return;
-    const step = from.pop();
-    if (!step) return;
+    if (isDraft(state.gesture)) return;
+    closeTyping();
+    flushCardNudge();
+    flushNudge();
+    const { cardId } = state.edit;
+    // In an artboard, only what was changed in it.
+    const at = cardId
+      ? from.findLastIndex((step) => step.type === "source" && step.cardId === cardId)
+      : from.length - 1;
+    if (at < 0) {
+      if (cardId) showToast(`Nothing to ${run === undoStep ? "undo" : "redo"} in this artboard`);
+      return;
+    }
+    const [step] = from.splice(at, 1);
     to.push(step);
     enqueue(async (project) => {
       if (state.project !== project) return;
@@ -3873,9 +3518,9 @@
         await run(step, project);
       } catch (err) {
         if (state.project !== project) return;
-        // It did not happen, so it stays where it was.
         dropStep(step);
-        (run === undoStep ? state.undoStack : state.redoStack).push(step);
+        // It did not happen, so it stays where it was, unless it never can.
+        if (!err.isGone) (run === undoStep ? state.undoStack : state.redoStack).push(step);
         showToast(err.message || failure, { color: "var(--danger)" });
       }
     });
@@ -3884,6 +3529,10 @@
   async function undoStep(step, project) {
     if (step.type === "patch") {
       applyPatches(step.before);
+    } else if (step.type === "source") {
+      await stepSource(step, project, "Undo");
+    } else if (step.type === "link") {
+      await removeEdge(step, project);
     } else if (step.type === "delete") {
       if (step.cards.length === 0) return; // the deletion itself was refused
       await restoreCards(step, project);
@@ -3907,18 +3556,1668 @@
   async function redoStep(step, project) {
     if (step.type === "patch") {
       applyPatches(step.after);
+    } else if (step.type === "source") {
+      await stepSource(step, project, "Redo");
+    } else if (step.type === "link") {
+      await addEdge(step, project);
     } else if (step.type === "delete") {
       await deleteCards(step, project);
     } else if (step.entry.card) {
       await restoreCards(step, project);
     } else {
       showNewCard(step.entry);
-      await sendNewCard(step.entry, step, project, false);
+      await sendNewCard(step.entry, step, project);
     }
   }
 
   // =========================================================================
-  // Unified Pointer, Wheel, Pinch & Keyboard Handlers
+  // Moving, resizing and joining cards
+  // =========================================================================
+
+  function isConnectable(card) {
+    return card.kind !== "ink" && card.kind !== "area" && !isNewCard(card.id);
+  }
+
+  function canResize(card, screen) {
+    return card.kind !== "ink" && !isNewCard(card.id) && screen.w >= 24 && screen.h >= 16;
+  }
+
+  function loneCard() {
+    if (state.tool !== "select" || state.edit.cardId || state.selectedIds.size !== 1) return null;
+    return getCard(Array.from(state.selectedIds)[0]);
+  }
+
+  // Which edge or corner of box `r` is within reach of `p`: "nw", "e", … or null.
+  function edgeAt(r, p, reach, corners) {
+    if (p.x < r.x - reach || p.x > r.x + r.w + reach || p.y < r.y - reach || p.y > r.y + r.h + reach) return null;
+    const near = (a, b) => Math.abs(a - b) <= reach;
+    const ns = near(p.y, r.y) ? "n" : near(p.y, r.y + r.h) ? "s" : "";
+    const ew = near(p.x, r.x) ? "w" : near(p.x, r.x + r.w) ? "e" : "";
+    if (corners && (!ns || !ew)) return null;
+    return ns + ew || null;
+  }
+
+  function gripAt(e) {
+    const card = loneCard();
+    if (!card) return null;
+    const r = worldToScreen(card);
+    if (!canResize(card, r)) return null;
+    return edgeAt(r, viewportPoint(e), e.pointerType === "touch" ? 14 : GRIP_REACH, card.kind === "text");
+  }
+
+  function isOnPort(e) {
+    const card = loneCard();
+    if (!card || !isConnectable(card)) return false;
+    const r = worldToScreen(card);
+    const p = viewportPoint(e);
+    return Math.hypot(p.x - (r.x + r.w + PORT_GAP), p.y - (r.y + r.h / 2)) <= (e.pointerType === "touch" ? 16 : 9);
+  }
+
+  function edgeCursor(edge) {
+    return { n: "ns", s: "ns", e: "ew", w: "ew", nw: "nwse", se: "nwse", ne: "nesw", sw: "nesw" }[edge] + "-resize";
+  }
+
+  // `r` with its edge or corner moved by dx, dy; the opposite side stays where it is.
+  function resizedBox(r, edge, dx, dy, keepShape, [minW, minH]) {
+    let w = r.w + (edge.includes("e") ? dx : edge.includes("w") ? -dx : 0);
+    let h = r.h + (edge.includes("s") ? dy : edge.includes("n") ? -dy : 0);
+    if (keepShape && r.w > 0 && r.h > 0) {
+      const k = Math.max(
+        edge.length === 2 ? Math.max(w / r.w, h / r.h) : /[ew]/.test(edge) ? w / r.w : h / r.h,
+        minW / r.w,
+        minH / r.h
+      );
+      [w, h] = [r.w * k, r.h * k];
+    } else {
+      [w, h] = [Math.max(w, minW), Math.max(h, minH)];
+    }
+    return { x: edge.includes("w") ? r.x + r.w - w : r.x, y: edge.includes("n") ? r.y + r.h - h : r.y, w, h };
+  }
+
+  function resizedCard(g, e) {
+    const card = getCard(g.cardId);
+    const keep = e.shiftKey || ["artboard", "image", "text"].includes(card.kind);
+    const dx = (e.clientX - g.startX) / state.camera.z;
+    const dy = (e.clientY - g.startY) / state.camera.z;
+    const box = resizedBox(g.orig, g.edge, dx, dy, keep, MIN_CARD_SIZE[card.kind] || [12, 12]);
+    // The height of a text says how big its letters are: whole pixels would be too coarse for it.
+    const steps = card.kind === "text" ? 100 : 1;
+    for (const key of ["x", "y", "w", "h"]) box[key] = Math.round(box[key] * steps) / steps;
+    if (Array.isArray(card.points) && card.points.length) {
+      const [kx, ky] = [box.w / g.orig.w, box.h / g.orig.h];
+      box.points = card.points.map((v, i) => n1(v * (i % 2 ? ky : kx)));
+    }
+    return box;
+  }
+
+  // The selected cards, and what lies in the selected areas.
+  function cardsToMove() {
+    const ids = new Set(state.selectedIds);
+    for (const area of state.cards) {
+      if (area.kind !== "area" || !state.selectedIds.has(area.id)) continue;
+      for (const card of state.cards) {
+        if (boxContains(area, { x: card.x + card.w / 2, y: card.y + card.h / 2 })) ids.add(card.id);
+      }
+    }
+    return state.cards.filter((card) => ids.has(card.id) && !isNewCard(card.id));
+  }
+
+  function beginCardDrag(e, cardId, wasSelected) {
+    const orig = new Map(cardsToMove().map((card) => [card.id, { x: card.x, y: card.y, w: card.w, h: card.h }]));
+    state.gesture = {
+      type: "cardDrag",
+      cardId,
+      wasSelected,
+      additive: e.shiftKey || e.metaKey || e.ctrlKey,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig,
+      rects: new Map(orig),
+      isTouch: e.pointerType === "touch",
+      moved: false,
+    };
+  }
+
+  function moveCardDrag(g, e) {
+    const dx = (e.clientX - g.startX) / state.camera.z;
+    const dy = (e.clientY - g.startY) / state.camera.z;
+    for (const [id, r] of g.orig) g.rects.set(id, { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h });
+    showLiveCards(g);
+  }
+
+  function showLiveCards(g) {
+    if (g.raf) return;
+    g.raf = requestAnimationFrame(() => {
+      g.raf = 0;
+      if (state.gesture !== g) return;
+      for (const [id, r] of g.rects) {
+        const node = state.cardDom.get(id);
+        if (!node) continue;
+        placeCard(node, r);
+        if (g.type === "cardResize") updateCardContent(node, Object.assign({}, getCard(id), r));
+      }
+      renderEdges();
+      renderOverlay();
+      scheduleMap();
+    });
+  }
+
+  // Ends a drag or a resize: the new places become one step and go to the server.
+  function commitRects(g) {
+    const before = [];
+    const after = [];
+    for (const [id, now] of g.rects) {
+      const card = getCard(id);
+      if (!card) continue;
+      const patch = Object.assign({}, now);
+      if (g.type === "cardDrag") {
+        delete patch.w;
+        delete patch.h;
+        patch.x = Math.round(patch.x);
+        patch.y = Math.round(patch.y);
+      }
+      before.push({ id, patch: pick(card, Object.keys(patch)) });
+      after.push({ id, patch });
+    }
+    pushStep({ type: "patch", before, after });
+    applyPatches(after);
+  }
+
+  function moveMarquee(g, e) {
+    g.to = screenToWorld(e.clientX, e.clientY);
+    const box = boxOf(g.from, g.to);
+    state.selectedIds = new Set(g.base);
+    for (const card of state.cards) {
+      const touched =
+        card.x < box.x + box.w && card.x + card.w > box.x && card.y < box.y + box.h && card.y + card.h > box.y;
+      const inside =
+        card.x >= box.x && card.x + card.w <= box.x + box.w && card.y >= box.y && card.y + card.h <= box.y + box.h;
+      if (card.kind === "area" ? inside : touched) state.selectedIds.add(card.id);
+    }
+    updateCardsSelectionAndModeClasses();
+    renderEdges();
+  }
+
+  // Arrow keys. What is pressed within a second is one step.
+  function nudgeCards(dx, dy) {
+    const cards = cardsToMove();
+    if (state.nudge && state.nudge.rows.length !== cards.length) flushCardNudge();
+    if (cards.length === 0) return;
+    const now = Date.now();
+    const last = state.undoStack[state.undoStack.length - 1];
+    const ids = cards.map((card) => card.id).join();
+    const goesOn = last && last.nudge && last.nudge.ids === ids && now - last.nudge.at < 1000;
+    const before = goesOn ? last.before : cards.map((card) => ({ id: card.id, patch: { x: card.x, y: card.y } }));
+    for (const card of cards) {
+      card.x = Math.round(card.x + dx);
+      card.y = Math.round(card.y + dy);
+    }
+    const after = cards.map((card) => ({ id: card.id, patch: { x: card.x, y: card.y } }));
+    const step = { type: "patch", before, after, nudge: { ids, at: now } };
+    if (goesOn) state.undoStack.pop();
+    pushStep(step);
+    renderBoard();
+    for (const { id, patch } of after) state.saving.set(id, Object.assign({}, state.saving.get(id), patch));
+    if (state.nudge) clearTimeout(state.nudge.timer);
+    state.nudge = { rows: after, timer: setTimeout(flushCardNudge, 200) };
+  }
+
+  function flushCardNudge() {
+    if (!state.nudge) return;
+    const { rows, timer } = state.nudge;
+    clearTimeout(timer);
+    state.nudge = null;
+    applyPatches(rows);
+  }
+
+  // ---- wires
+
+  function centerOf(r) {
+    return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+  }
+
+  // The way of a wire between two cards, as model.wire in pkg/model/geometry.blood finds it: from the
+  // right side of one into the left side of the other, or down from under the first.
+  function wirePath(a, b, lane, lanes) {
+    const gap = WIRE_GAP;
+    const end = { x: b.x - gap, y: b.y + b.h / 2 };
+    const head = `M${n1(end.x - 8)} ${n1(end.y - 4)}L${n1(end.x)} ${n1(end.y)}L${n1(end.x - 8)} ${n1(end.y + 4)}`;
+    const start = { x: a.x + a.w + gap, y: a.y + a.h / 2 };
+    const run = end.x - start.x;
+    if (run >= 24) {
+      const fall = end.y - start.y;
+      const side = Math.sign(fall);
+      const x = (start.x + end.x) / 2 - side * lane * Math.min(14, (run - 24) / Math.max(lanes, 1));
+      const turn = Math.min(12, Math.abs(fall) / 2, x - start.x, end.x - x);
+      return (
+        `M${n1(start.x)} ${n1(start.y)}L${n1(x - turn)} ${n1(start.y)}` +
+        `Q${n1(x)} ${n1(start.y)} ${n1(x)} ${n1(start.y + side * turn)}L${n1(x)} ${n1(end.y - side * turn)}` +
+        `Q${n1(x)} ${n1(end.y)} ${n1(x + turn)} ${n1(end.y)}L${n1(end.x)} ${n1(end.y)}${head}`
+      );
+    }
+    const x = a.x + 36;
+    const turn = 14;
+    if (b.y < a.y + a.h + 24 || end.x < x + turn + 12) return straightWire(a, b);
+    return `M${n1(x)} ${n1(a.y + a.h + gap)}L${n1(x)} ${n1(end.y - turn)}Q${n1(x)} ${n1(end.y)} ${n1(x + turn)} ${n1(end.y)}L${n1(end.x)} ${n1(end.y)}${head}`;
+  }
+
+  // Where the way from the middle of `r` to `p` leaves the card, and how far along that is.
+  function leaveCard(r, p) {
+    const c = centerOf(r);
+    const [dx, dy] = [p.x - c.x, p.y - c.y];
+    const t = Math.min(
+      dx ? (r.w / 2 + WIRE_GAP) / Math.abs(dx) : Infinity,
+      dy ? (r.h / 2 + WIRE_GAP) / Math.abs(dy) : Infinity
+    );
+    if (!Number.isFinite(t)) return { x: c.x, y: c.y, reach: 0 };
+    return { x: c.x + dx * t, y: c.y + dy * t, reach: t * Math.hypot(dx, dy) };
+  }
+
+  // Straight from card `a` to card `b`, or to the point `b`. Empty when there is no room for an arrow.
+  function straightWire(a, b) {
+    const target = b.w === undefined ? b : centerOf(b);
+    const from = leaveCard(a, target);
+    const to = b.w === undefined ? { x: b.x, y: b.y, reach: 0 } : leaveCard(b, centerOf(a));
+    const c = centerOf(a);
+    if (from.reach + to.reach >= Math.hypot(target.x - c.x, target.y - c.y) - 4) return "";
+    const angle = Math.atan2(to.y - from.y, to.x - from.x);
+    const wing = (turn) => `${n1(to.x - 9 * Math.cos(turn))} ${n1(to.y - 9 * Math.sin(turn))}`;
+    return `M${n1(from.x)} ${n1(from.y)}L${n1(to.x)} ${n1(to.y)}M${wing(angle + 0.42)}L${n1(to.x)} ${n1(to.y)}L${wing(angle - 0.42)}`;
+  }
+
+  function draftWire(g) {
+    const from = getCard(g.cardId);
+    if (!from) return "";
+    const p = worldToScreen({ x: g.to.x, y: g.to.y, w: 0, h: 0 });
+    const d = straightWire(worldToScreen(from), { x: p.x, y: p.y });
+    return `<path class="ov-draft" d="${d}"/><circle class="ov-dot" cx="${n1(p.x)}" cy="${n1(p.y)}" r="4"/>`;
+  }
+
+  function moveConnect(g, e) {
+    g.to = screenToWorld(e.clientX, e.clientY);
+    const card = cardAt(e);
+    const target = card && card.id !== g.cardId && isConnectable(card) ? card.id : null;
+    if (target !== g.targetId) {
+      for (const id of [g.targetId, target]) {
+        const node = id && state.cardDom.get(id);
+        if (node) node.classList.toggle("is-target", id === target);
+      }
+      g.targetId = target;
+    }
+    renderOverlay();
+  }
+
+  function clearTarget(g) {
+    const node = g.targetId && state.cardDom.get(g.targetId);
+    if (node) node.classList.remove("is-target");
+  }
+
+  function connectCards(from, to) {
+    if (state.edges.some((edge) => edge.from === from && edge.to === to)) return;
+    const step = { type: "link", edge: { id: `${NEW_CARD}${from}-${to}`, from, to } };
+    pushStep(step);
+    enqueue(async (project) => {
+      try {
+        await addEdge(step, project);
+      } catch (err) {
+        dropStep(step);
+        renderEdges();
+        showToast(err.message || "Could not connect the cards", { color: "var(--danger)" });
+      }
+    });
+    state.edges.push(step.edge);
+    renderEdges();
+  }
+
+  async function addEdge(step, project) {
+    const draft = step.edge;
+    try {
+      const { from, to } = draft;
+      step.edge = await apiPost("connect", { from, to }, project);
+    } finally {
+      if (state.project === project) state.edges = state.edges.filter((edge) => edge !== draft && edge.id !== step.edge.id);
+    }
+    if (state.project !== project) return;
+    state.edges.push(step.edge);
+    renderEdges();
+  }
+
+  async function removeEdge(step, project) {
+    await apiPost("disconnect", { id: step.edge.id }, project);
+    if (state.project !== project) return;
+    state.edges = state.edges.filter((edge) => edge.id !== step.edge.id);
+    renderEdges();
+  }
+
+  // =========================================================================
+  // Typing into a card, where it is
+  // =========================================================================
+
+  function isTyping() {
+    return Boolean(state.textEdit || state.edit.typing);
+  }
+
+  // Ends whatever is being typed; what was typed is kept.
+  function closeTyping(keep = true) {
+    closeCardText(keep);
+    closeElementText(keep);
+  }
+
+  function isTypedInto(card) {
+    return Boolean(state.textEdit) && state.textEdit.id === card.id;
+  }
+
+  function textField(value, label, close) {
+    const area = document.createElement("textarea");
+    area.className = "text-editor";
+    area.rows = 1;
+    area.value = value;
+    area.dir = "auto";
+    area.setAttribute("aria-label", label);
+    area.addEventListener("pointerdown", (e) => e.stopPropagation());
+    area.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      e.stopPropagation();
+      if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) {
+        e.preventDefault();
+        close(!(e.key === "Escape" && e.shiftKey));
+        focusViewport();
+      }
+    });
+    // Going to another window and back goes on where it was.
+    area.addEventListener("blur", () => document.hasFocus() && close(true));
+    return area;
+  }
+
+  // Puts a card on the board that is only on this screen until something is typed.
+  function placeTypedCard(input) {
+    closeTyping();
+    const card = Object.assign({}, input, { id: `${NEW_CARD}typed` });
+    state.typedCard = card;
+    state.cards.push(card);
+    renderBoard();
+    openCardText(card, { input });
+  }
+
+  // The caret goes where the text was clicked, or after its last letter.
+  function placeCaret(area, at) {
+    const spot = at && document.caretPositionFromPoint && document.caretPositionFromPoint(at.x, at.y);
+    const end = spot && spot.offsetNode === area ? spot.offset : area.value.length;
+    area.setSelectionRange(end, end);
+  }
+
+  function openCardText(card, { input = null, at = null } = {}) {
+    if (!input) closeTyping();
+    const el = state.cardDom.get(card.id);
+    if (!el) return;
+    const holder = el.querySelector({ area: ".area-tab", text: ".text-body" }[card.kind] || ".note-body");
+    const area = textField(card.kind === "area" ? card.title || "" : card.text || "", "Text of the card", closeCardText);
+    state.textEdit = {
+      id: card.id,
+      input,
+      area,
+      size: { w: card.w, h: card.h },
+      letters: card.kind === "text" ? textCardSize(card) : 0,
+    };
+    holder.textContent = "";
+    holder.appendChild(area);
+    if (card.kind === "area") {
+      area.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" || e.isComposing) return;
+        e.preventDefault();
+        closeCardText(true);
+        focusViewport();
+      });
+    }
+    area.addEventListener("input", fitCardToText);
+    fitCardToText();
+    area.focus({ preventScroll: true });
+    if (card.kind === "area") area.select();
+    else placeCaret(area, at);
+    if (!state.edit.cardId) selectOnly(card.id, !input);
+    else updateCardsSelectionAndModeClasses();
+    // On a phone the keyboard takes the lower half.
+    if (window.innerWidth < 720) reveal(cardLiveRect(card), 0.45);
+  }
+
+  // How big the card must be for what is typed.
+  function typedSize(card, t, text) {
+    if (card.kind === "text") return textBox(text, t.letters);
+    if (card.kind === "area") return t.size;
+    const el = state.cardDom.get(card.id);
+    const body = el.querySelector(".note-body");
+    return { w: card.w, h: Math.max(t.size.h, Math.ceil(body.offsetTop + t.area.offsetHeight + NOTE_FOOTER)) };
+  }
+
+  function fitCardToText() {
+    const t = state.textEdit;
+    const card = t && getCard(t.id);
+    if (!card) return;
+    if (card.kind === "area") {
+      t.area.style.width = `${Math.max(textBox(t.area.value, 14).w * 1.1, 60)}px`;
+      return;
+    }
+    if (card.kind === "text") {
+      const box = textBox(t.area.value, t.letters);
+      t.area.style.width = `${box.w + t.letters}px`;
+      t.area.style.height = `${box.h}px`;
+    } else {
+      t.area.style.height = "auto";
+      t.area.style.height = `${t.area.scrollHeight}px`;
+    }
+    t.live = Object.assign({ x: card.x, y: card.y }, typedSize(card, t, t.area.value));
+    placeCard(state.cardDom.get(card.id), t.live);
+    renderEdges();
+    renderOverlay();
+  }
+
+  function onlyTags(text) {
+    return !text.replace(/@[A-Za-z0-9._-]+/g, "").trim();
+  }
+
+  function closeCardText(keep = true) {
+    const t = state.textEdit;
+    if (!t) return;
+    const card = getCard(t.id);
+    const text = t.area.value.trimEnd();
+    const size = card && keep ? typedSize(card, t, text) : t.size;
+    state.textEdit = null; // before the field goes: that ends in a blur, which comes here again
+    state.typedCard = null;
+    t.area.remove();
+    const node = state.cardDom.get(t.id);
+    if (node) delete node.dataset.sig;
+    if (t.input) {
+      state.cards = state.cards.filter((c) => c.id !== t.id);
+      state.selectedIds.delete(t.id);
+      const typed = keep ? text : "";
+      // A text without letters cannot be seen, and a pinned note with nothing but a tag asks for nothing.
+      if ((t.input.kind === "text" && !typed) || (t.input.pin && onlyTags(typed))) {
+        renderBoard();
+        return;
+      }
+      addCard(Object.assign({}, t.input, size, typed ? { text: typed } : { text: undefined }), {
+        select: !state.edit.cardId,
+      });
+      if (t.input.pin) showToast("Pinned. Agents that wait for tags have it now.");
+      return;
+    }
+    if (!card) {
+      showToast("That card was deleted while you typed", { color: "var(--warn)" });
+      return;
+    }
+    const field = card.kind === "area" ? "title" : "text";
+    const was = (card[field] || "").trimEnd();
+    if (!keep || text === was || (card.kind === "area" && !text)) {
+      renderBoard();
+      return;
+    }
+    if ((card.kind === "text" && !text) || (card.pin && onlyTags(text))) {
+      renderBoard();
+      deleteCardIds([card.id]);
+      return;
+    }
+    const patch = card.kind === "area" ? { title: text } : Object.assign({ text }, size);
+    const step = {
+      type: "patch",
+      before: [{ id: card.id, patch: Object.assign({ [field]: "" }, pick(card, Object.keys(patch).filter((k) => card[k] !== undefined))) }],
+      after: [{ id: card.id, patch }],
+    };
+    pushStep(step);
+    applyPatches(step.after);
+  }
+
+  // Where a new note goes that belongs to `rect` of artboard `host`: beside the artboard, as near to
+  // it as there is room.
+  function spotBeside(host, rect, w, h) {
+    const gap = 40;
+    const taken = state.cards.filter((card) => card.kind !== "area" && card.id !== host.id);
+    const isFree = (at) =>
+      !taken.some(
+        (c) => at.x < c.x + c.w + 16 && at.x + w + 16 > c.x && at.y < c.y + c.h + 30 && at.y + h + 30 > c.y
+      );
+    const mid = centerOf(rect);
+    const y = clamp(mid.y - h / 2, host.y, Math.max(host.y + host.h - h, host.y));
+    const x = clamp(mid.x - w / 2, host.x, Math.max(host.x + host.w - w, host.x));
+    const sides = [
+      { x: host.x + host.w + gap, y },
+      { x: host.x - gap - w, y },
+      { x, y: host.y + host.h + gap },
+      { x, y: host.y - gap - h - 24 },
+    ].filter(isFree);
+    const away = (at) => Math.hypot(at.x + w / 2 - mid.x, at.y + h / 2 - mid.y);
+    if (sides.length > 0) return sides.sort((a, b) => away(a) - away(b))[0];
+    const down = { x: host.x + host.w + gap, y };
+    while (!isFree(down)) down.y += 40;
+    return down;
+  }
+
+  // Moves the camera as little as shows `r`, and zooms out when it is too big.
+  function reveal(r, share = 1) {
+    const view = dom.viewport.getBoundingClientRect();
+    const [left, top, right] = [24, 76, view.width - 24];
+    const bottom = share < 1 ? view.height * share : view.height - 90;
+    const z = Math.min(state.camera.z, (right - left) / r.w, (bottom - top) / r.h);
+    const k = z / state.camera.z;
+    let x = view.width / 2 - (view.width / 2 - state.camera.x) * k;
+    let y = view.height / 2 - (view.height / 2 - state.camera.y) * k;
+    x += Math.max(left - (r.x * z + x), 0) + Math.min(right - ((r.x + r.w) * z + x), 0);
+    y += Math.max(top - (r.y * z + y), 0) + Math.min(bottom - ((r.y + r.h) * z + y), 0);
+    animateCameraTo({ x, y, z }, 220);
+  }
+
+  // =========================================================================
+  // Changing an element of an artboard
+  // =========================================================================
+
+  function editedPage() {
+    const card = getCard(state.edit.cardId);
+    if (!card) return null;
+    const [w, h] = (state.edit.inspect && state.edit.inspect.viewport) || card.viewport || [1920, 1080];
+    return { card, w: Math.max(w, 1), h: Math.max(h, 1) };
+  }
+
+  function pointInArtboard(e) {
+    const { card, w, h } = editedPage();
+    const world = screenToWorld(e.clientX, e.clientY);
+    return { x: ((world.x - card.x) / Math.max(card.w, 1)) * w, y: ((world.y - card.y) / Math.max(card.h, 1)) * h };
+  }
+
+  function elementOnScreen(rect) {
+    const { card, w, h } = editedPage();
+    return worldToScreen(artboardRectToWorldBox(card, [w, h], rect));
+  }
+
+  // The box of the selected element, with the drag or the arrow keys that are still going on.
+  function liveElementRect() {
+    const el = state.edit.selectedEl;
+    const g = state.gesture;
+    if (g && g.type === "elResize") return g.rect;
+    const by = g && g.type === "elDrag" ? g : state.edit.nudge;
+    return by ? { x: el.rect.x + by.dx, y: el.rect.y + by.dy, w: el.rect.w, h: el.rect.h } : el.rect;
+  }
+
+  function isSameElement(a, b) {
+    return Boolean(a && b) && a.selector === b.selector;
+  }
+
+  function elementOverlay() {
+    const page = editedPage();
+    if (!page) return "";
+    const { hoverEl, selectedEl } = state.edit;
+    const ab = elementOnScreen({ x: 0, y: 0, w: page.w, h: page.h });
+    const hovered = hoverEl && !isSameElement(hoverEl, selectedEl) && !state.gesture ? hoverEl : null;
+    let svg = svgRect("ov-page", ab, 1);
+    if (hovered) {
+      const r = elementOnScreen(hovered.rect);
+      svg += svgRect("ov-element-hover", r);
+      elementChip(`${formatElShort(hovered)} · ${Math.round(hovered.rect.w)}×${Math.round(hovered.rect.h)}`, r, ab, false);
+    }
+    if (!selectedEl || state.edit.typing) return svg;
+    const rect = liveElementRect();
+    const r = elementOnScreen(rect);
+    svg += hovered ? measures(rect, hovered.rect) : spacing(rect, page);
+    svg += agentRings(selectedEl, r) + svgRect("ov-element", r) + svgHandles("ov-element-handle", r, true);
+    elementChip(`${formatElShort(selectedEl)}${selectedEl.line ? ` · L${selectedEl.line}` : ""}`, r, ab, true);
+    return svg;
+  }
+
+  function elementChip(text, r, ab, below) {
+    const chip = addChip("", text, 0, 0);
+    const view = dom.viewport.getBoundingClientRect();
+    const x = Math.max(Math.min(Math.max(r.x, ab.x), view.width - chip.offsetWidth - 4), 4);
+    let y = below ? r.y + r.h + 7 : r.y - 22;
+    if (!below && y < ab.y) y = r.y + 4;
+    if (below && y + 18 > view.height) y = r.y + r.h - 22;
+    chip.style.transform = `translate(${n1(x)}px, ${n1(y)}px)`;
+  }
+
+  // A distance between two points of the artboard, in its own pixels.
+  function guide(x0, y0, x1, y1, css) {
+    const a = elementOnScreen({ x: x0, y: y0, w: 0, h: 0 });
+    const b = elementOnScreen({ x: x1, y: y1, w: 0, h: 0 });
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (css <= 0.5 || len < 6) return "";
+    const level = Math.abs(b.y - a.y) < Math.abs(b.x - a.x);
+    const tick = (p) => (level ? `M${n1(p.x)} ${n1(p.y - 4)}v8` : `M${n1(p.x - 4)} ${n1(p.y)}h8`);
+    if (len >= 28) {
+      addChip("chip-guide", String(n1(css)), (a.x + b.x) / 2, (a.y + b.y) / 2, "translate(-50%, -50%)");
+    }
+    return `<path class="ov-guide" d="M${n1(a.x)} ${n1(a.y)}L${n1(b.x)} ${n1(b.y)}${tick(a)}${tick(b)}"/>`;
+  }
+
+  // How far the element is from the edges of its artboard.
+  function spacing(r, page) {
+    const { x, y } = centerOf(r);
+    return (
+      guide(0, y, r.x, y, r.x) +
+      guide(r.x + r.w, y, page.w, y, page.w - r.x - r.w) +
+      guide(x, 0, x, r.y, r.y) +
+      guide(x, r.y + r.h, x, page.h, page.h - r.y - r.h)
+    );
+  }
+
+  // How far the selected element is from the one under the pointer, or from its edges when inside it.
+  function measures(s, h) {
+    const [sr, sb, hr, hb] = [s.x + s.w, s.y + s.h, h.x + h.w, h.y + h.h];
+    const middle = (from, to, otherwise) => (to > from ? (from + to) / 2 : otherwise);
+    const y = middle(Math.max(s.y, h.y), Math.min(sb, hb), s.y + s.h / 2);
+    const x = middle(Math.max(s.x, h.x), Math.min(sr, hr), s.x + s.w / 2);
+    let svg = "";
+    if (h.x >= sr) svg += guide(sr, y, h.x, y, h.x - sr);
+    else if (hr <= s.x) svg += guide(hr, y, s.x, y, s.x - hr);
+    if (h.y >= sb) svg += guide(x, sb, x, h.y, h.y - sb);
+    else if (hb <= s.y) svg += guide(x, hb, x, s.y, s.y - hb);
+    if (h.x <= s.x && h.y <= s.y && hr >= sr && hb >= sb) {
+      const c = centerOf(s);
+      svg += guide(h.x, c.y, s.x, c.y, s.x - h.x) + guide(sr, c.y, hr, c.y, hr - sr);
+      svg += guide(c.x, h.y, c.x, s.y, s.y - h.y) + guide(c.x, sb, c.x, hb, hb - sb);
+    }
+    return svg;
+  }
+
+  // Dashed rings around an element that agents are working on.
+  function agentRings(el, r) {
+    return state.agents
+      .filter((agent) => agent.cardId === state.edit.cardId && agent.elementSelector === el.selector)
+      .slice(0, 3)
+      .map((agent, i) => {
+        const color = safeCssColor(agentColorOf(agent.name)) || "#3b82f6";
+        const reach = 4 + i * 3;
+        const chip = addChip("chip-guide", agent.name, r.x + r.w + reach, r.y - reach, "translate(-100%, -100%)");
+        chip.style.background = color;
+        return svgRect("ov-agent", r, reach).replace("/>", ` style="--agent-color: ${color}"/>`);
+      })
+      .join("");
+  }
+
+  function selectElement(el) {
+    flushNudge();
+    state.edit.selectedEl = el;
+    state.edit.hoverEl = null;
+    renderOverlay();
+    renderInspector();
+    syncSelectionToServer();
+  }
+
+  // ---- the pointer
+
+  // The handle of the selected element that a pointer is on.
+  function elementGripAt(e) {
+    const el = state.edit.selectedEl;
+    if (!el || !editedPage()) return null;
+    const reach = e.pointerType === "touch" ? 14 : GRIP_REACH + 1;
+    const edge = edgeAt(elementOnScreen(el.rect), viewportPoint(e), reach, false);
+    return edge && hasHandle(el, edge) ? edge : null;
+  }
+
+  function pressArtboard(e) {
+    const at = pointInArtboard(e);
+    const isTouch = e.pointerType === "touch";
+    const sel = state.edit.selectedEl;
+    const common = {
+      startX: e.clientX,
+      startY: e.clientY,
+      camStartX: state.camera.x,
+      camStartY: state.camera.y,
+      isTouch,
+      moved: false,
+    };
+    const edge = elementGripAt(e);
+    if (edge) {
+      flushNudge();
+      state.gesture = Object.assign(common, { type: "elResize", edge, orig: sel.rect, rect: sel.rect });
+      return;
+    }
+    const hit = hitTestActiveArtboard(e.clientX, e.clientY);
+    const isPage = hit && (hit.tag === "html" || hit.tag === "body");
+    const onSelected = isSameElement(hit, sel);
+    // A finger moves only what was selected before: otherwise it could not move the board any more.
+    if (!hit || isPage || (isTouch && !onSelected)) {
+      state.gesture = Object.assign(common, { type: "editTap", hit });
+      return;
+    }
+    if (!onSelected) selectElement(hit);
+    else flushNudge();
+    dropGhost();
+    state.gesture = Object.assign(common, { type: "elDrag", hit, start: at, dx: 0, dy: 0 });
+  }
+
+  function hasHandle(el, edge) {
+    if (edge.length === 2) return true;
+    const r = elementOnScreen(el.rect);
+    return r.h >= 40 && (edge === "e" || edge === "w" || r.w >= 56);
+  }
+
+  function moveElement(g, e) {
+    const at = pointInArtboard(e);
+    if (g.type === "elResize") {
+      const { card, w } = editedPage();
+      const k = w / Math.max(card.w, 1) / state.camera.z;
+      const box = resizedBox(g.orig, g.edge, (e.clientX - g.startX) * k, (e.clientY - g.startY) * k, e.shiftKey, [1, 1]);
+      g.rect = { x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.w), h: Math.round(box.h) };
+    } else {
+      g.dx = Math.round(at.x - g.start.x);
+      g.dy = Math.round(at.y - g.start.y);
+      if (e.shiftKey) {
+        if (Math.abs(g.dx) >= Math.abs(g.dy)) g.dy = 0;
+        else g.dx = 0;
+      }
+      showGhost(g.dx, g.dy);
+    }
+    renderOverlay();
+  }
+
+  function dropElement(g) {
+    const el = state.edit.selectedEl;
+    if (!el) return;
+    const fields = {};
+    if (g.type === "elResize") {
+      const { orig, rect, edge } = g;
+      const byShape = edge.length === 1 && Math.round(orig.w) !== rect.w && Math.round(orig.h) !== rect.h;
+      const w = /[ew]/.test(edge) || byShape ? rect.w : null;
+      const h = /[ns]/.test(edge) || byShape ? rect.h : null;
+      fields.resize = [w, h];
+      const by = [edge.includes("w") ? Math.round(rect.x - orig.x) : 0, edge.includes("n") ? Math.round(rect.y - orig.y) : 0];
+      if (by[0] || by[1]) fields.nudge = by;
+      state.edit.selectedEl = Object.assign({}, el, { rect });
+    } else {
+      if (!g.dx && !g.dy) return dropGhost();
+      fields.nudge = [g.dx, g.dy];
+      state.edit.selectedEl = Object.assign({}, el, { rect: { x: el.rect.x + g.dx, y: el.rect.y + g.dy, w: el.rect.w, h: el.rect.h } });
+    }
+    renderOverlay();
+    patchElement(fields);
+  }
+
+  // The part of the artboard's picture that shows the element goes along with the pointer.
+  function showGhost(dx, dy) {
+    const { card, w, h } = editedPage();
+    const node = state.cardDom.get(card.id);
+    const img = node && node.querySelector(".artboard-img");
+    if (!img || !img.currentSrc) return;
+    let ghost = dom.layerEdit.querySelector(".element-ghost");
+    const box = artboardRectToWorldBox(card, [w, h], state.edit.selectedEl.rect);
+    if (!ghost) {
+      ghost = make("div", "element-ghost");
+      ghost.style.width = `${box.w}px`;
+      ghost.style.height = `${box.h}px`;
+      ghost.style.backgroundImage = `url("${img.currentSrc}")`;
+      ghost.style.backgroundSize = `${card.w}px ${card.h}px`;
+      ghost.style.backgroundPosition = `${card.x - box.x}px ${card.y - box.y}px`;
+      dom.layerEdit.appendChild(ghost);
+    }
+    ghost.style.transform = `translate(${box.x + (dx * card.w) / w}px, ${box.y + (dy * card.h) / h}px)`;
+  }
+
+  function dropGhost() {
+    const ghost = dom.layerEdit.querySelector(".element-ghost");
+    if (ghost) ghost.remove();
+  }
+
+  // The new picture of the artboard is there, and the element in its place in it.
+  function settleGhost(cardId) {
+    const g = state.gesture;
+    if (state.edit.cardId === cardId && !(g && g.type === "elDrag")) dropGhost();
+  }
+
+  // ---- the keyboard
+
+  // Arrow keys: the frame moves at once, the file once they rest.
+  function nudgeElement(dx, dy) {
+    if (!state.edit.selectedEl) return;
+    const by = state.edit.nudge || { dx: 0, dy: 0 };
+    clearTimeout(by.timer);
+    state.edit.nudge = { dx: by.dx + dx, dy: by.dy + dy, timer: setTimeout(flushNudge, 260) };
+    renderOverlay();
+  }
+
+  function flushNudge() {
+    const { nudge, selectedEl } = state.edit;
+    if (!nudge) return;
+    clearTimeout(nudge.timer);
+    state.edit.nudge = null;
+    if (!selectedEl || (!nudge.dx && !nudge.dy)) return;
+    const { x, y, w, h } = selectedEl.rect;
+    patchElement({ nudge: [nudge.dx, nudge.dy] });
+    state.edit.selectedEl = Object.assign({}, selectedEl, { rect: { x: x + nudge.dx, y: y + nudge.dy, w, h } });
+  }
+
+  function toggleStyle(name) {
+    const el = state.edit.selectedEl;
+    const now = (el && el.styles && el.styles[name]) || "";
+    if (name === "font-weight") setStyle(name, parseInt(now, 10) >= 600 || now === "bold" ? "400" : "700");
+    else setStyle(name, now === "italic" ? "normal" : "italic");
+  }
+
+  function stepFont(larger) {
+    const el = state.edit.selectedEl;
+    const size = parseFloat(el && el.styles && el.styles["font-size"]) || 16;
+    setStyle("font-size", `${Math.max(Math.round(size + (larger ? 2 : -2)), 6)}px`);
+  }
+
+  function setStyle(name, value) {
+    const el = state.edit.selectedEl;
+    if (!el) return;
+    patchElement({ style: { [name]: value } });
+    // The next press counts from here, even before the file is written.
+    state.edit.selectedEl = Object.assign({}, el, { styles: Object.assign({}, el.styles, { [name]: value }) });
+    renderInspector();
+  }
+
+  function hideElement() {
+    patchElement({ visible: false }, "Hidden. Undo shows it again.");
+  }
+
+  function deleteElement() {
+    const el = state.edit.selectedEl;
+    if (!el || el.tag === "html" || el.tag === "body") return;
+    patchElement({ delete: true }, "Deleted from the page");
+    selectElement(null);
+  }
+
+  function copyElementRef() {
+    const el = state.edit.selectedEl;
+    if (!el) return;
+    const file = basename((state.edit.inspect && state.edit.inspect.file) || editedPage().card.htmlPath);
+    const what = `${file}:${el.line || 0} (${el.selector})`;
+    copyText(what, `Copied ${what}`);
+  }
+
+  function pinNote() {
+    const el = state.edit.selectedEl;
+    const page = editedPage();
+    if (!el || !page) return;
+    flushNudge();
+    const box = artboardRectToWorldBox(page.card, [page.w, page.h], el.rect);
+    const size = { w: 240, h: 160 };
+    const at = spotBeside(page.card, box, size.w, size.h);
+    placeTypedCard({
+      kind: "note",
+      text: "@agent ",
+      x: Math.round(at.x),
+      y: Math.round(at.y),
+      w: size.w,
+      h: size.h,
+      exact: true,
+      after: page.card.id,
+      pin: buildElementPin(page.card, state.edit.inspect, el),
+    });
+    reveal(Object.assign({}, at, size));
+    showToast(`Pinned to ${el.tag}${el.line ? `, line ${el.line}` : ""}. Type what to change, then click away.`);
+  }
+
+  // ---- typing
+
+  // What is behind the element, as far as the page's styles say.
+  function backgroundBehind(el) {
+    const around = (state.edit.inspect.elements || [])
+      .filter((o) => o.byteSpan && el.byteSpan && o.byteSpan.start <= el.byteSpan.start && o.byteSpan.end >= el.byteSpan.end)
+      .sort((a, b) => b.byteSpan.start - a.byteSpan.start);
+    for (const o of around) {
+      const color = safeCssColor(o.styles && o.styles["background-color"]);
+      if (color && !/^rgba\(.*, 0(\.\d+)?\)$/.test(color)) return color;
+    }
+    return "rgb(255, 255, 255)";
+  }
+
+  function brightness(color) {
+    const [r, g, b] = (String(color).match(/[\d.]+/g) || [0, 0, 0]).map(Number);
+    return (r * 0.299 + g * 0.587 + b * 0.114) / 255;
+  }
+
+  function openElementText(at) {
+    const el = state.edit.selectedEl;
+    const page = editedPage();
+    if (!el || !page) return;
+    if (!el.editableText) {
+      showToast("This element has no text of its own that could be edited here");
+      return;
+    }
+    flushNudge();
+    closeCardText();
+    const styles = el.styles || {};
+    const box = artboardRectToWorldBox(page.card, [page.w, page.h], el.rect);
+    const area = textField(el.text || "", "Text of the element", closeElementText);
+    area.classList.add("element-editor");
+    const css = area.style;
+    css.transform = `translate(${box.x}px, ${box.y}px) scale(${page.card.w / page.w}, ${page.card.h / page.h})`;
+    for (const name of ["font-family", "font-size", "font-weight", "font-style", "line-height", "letter-spacing", "text-align", "padding"]) {
+      if (styles[name]) css.setProperty(name, styles[name]);
+    }
+    const ink = safeCssColor(styles.color) || "rgb(0, 0, 0)";
+    let ground = backgroundBehind(el);
+    // Over a photo or a gradient the styles do not say what is behind the letters.
+    if (Math.abs(brightness(ink) - brightness(ground)) < 0.3) ground = brightness(ink) > 0.5 ? "rgb(24, 25, 28)" : "rgb(255, 255, 255)";
+    css.color = ink;
+    css.caretColor = ink;
+    css.background = ground;
+    css.outline = `${(2 / state.camera.z) * (page.w / page.card.w)}px solid var(--accent)`;
+    const isBlock = !/^inline|^flex|^grid/.test(styles.display || "block") && el.tag !== "span";
+    if (isBlock) {
+      css.width = `${Math.ceil(el.rect.w) + 1}px`;
+    } else {
+      css.setProperty("field-sizing", "content");
+      css.width = "auto";
+      css.minWidth = `${Math.ceil(el.rect.w) + 1}px`;
+      css.maxWidth = `${Math.max(page.w - el.rect.x, el.rect.w + 1)}px`;
+    }
+    const fit = () => {
+      css.height = "auto";
+      css.height = `${Math.max(area.scrollHeight, el.rect.h)}px`;
+    };
+    area.addEventListener("input", fit);
+    state.edit.typing = { el, area };
+    dom.layerEdit.appendChild(area);
+    fit();
+    area.focus({ preventScroll: true });
+    placeCaret(area, at);
+    renderOverlay();
+  }
+
+  function closeElementText(keep = true) {
+    const t = state.edit.typing;
+    if (!t) return;
+    state.edit.typing = null;
+    const text = t.area.value;
+    t.area.remove();
+    renderOverlay();
+    if (keep && text !== (t.el.text || "")) patchElement({ text });
+  }
+
+  // ---- the file
+
+  async function readSource(card, project) {
+    const file = await apiPost("file.read", { path: card.htmlPath }, project);
+    const source = { revision: file.revision, text: file.content };
+    state.sources.set(card.id, source);
+    return source;
+  }
+
+  // Changes the selected element in the file, one change after the other, and remembers how to take
+  // each back.
+  function patchElement(fields, done) {
+    const { edit } = state;
+    const { cardId, selectedEl: el } = edit;
+    if (!cardId || !el) return;
+    const step = { type: "source", cardId, change: null };
+    pushStep(step);
+    edit.pending += 1;
+    enqueue(async (project) => {
+      const card = getCard(cardId);
+      if (!card) return dropStep(step);
+      const seen = state.edit === edit && edit.inspect ? edit.inspect.revision : card.revision;
+      try {
+        let before = state.sources.get(cardId);
+        // A page that cannot be read as text can still be changed, only not taken back.
+        if (!before || before.revision !== seen) before = await readSource(card, project).catch(() => null);
+        const body = Object.assign({ cardId, selector: el.selector }, fields);
+        if (seen) body.revision = seen;
+        const out = await apiPost("artboard.patch", body, project);
+        if (out.changed && state.project === project) showRevision(card, out.revision);
+        else dropGhost();
+        const after = before && out.changed && (await readSource(card, project).catch(() => null));
+        if (after && after.revision === out.revision && before.revision === out.previousRevision) {
+          step.change = changeBetween(before.text, after.text, after.revision);
+        } else {
+          dropStep(step);
+          if (out.changed) done = "Changed. This one cannot be undone: the file was changed again at the same moment";
+        }
+        if (state.project !== project) return;
+        if (out.warning) showToast(out.warning, { color: "var(--warn)" });
+        else if (done) showToast(done);
+      } catch (err) {
+        dropStep(step);
+        dropGhost();
+        if (state.project === project) {
+          showToast(`Not changed: ${err.message || "no answer from the server"}`, { color: "var(--danger)" });
+        }
+      } finally {
+        edit.pending -= 1;
+      }
+      if (state.edit === edit) await refreshActiveInspect();
+    });
+  }
+
+  function showRevision(card, revision) {
+    card.revision = revision;
+    const node = state.cardDom.get(card.id);
+    if (node) updateArtboardImage(node.querySelector(".artboard-img"), node.querySelector(".artboard-frame"), card, false);
+  }
+
+  // One change of a text that can be taken back after others wrote to the file: only its own letters
+  // go back, and only where they are certain to be. As SourceChange in pkg/src/change.blood.
+  function changeBetween(before, after, revision) {
+    const isWord = (code) => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code >= 128 || "-_.#%".includes(String.fromCharCode(code));
+    const shorter = Math.min(before.length, after.length);
+    let head = 0;
+    while (head < shorter && before.charCodeAt(head) === after.charCodeAt(head)) head += 1;
+    let tail = 0;
+    while (tail < shorter - head && before.charCodeAt(before.length - 1 - tail) === after.charCodeAt(after.length - 1 - tail)) tail += 1;
+    // Whole words: when someone makes 440px of the 44px written here, that is no longer this change.
+    while (head > 0) {
+      head -= 1;
+      if (!isWord(after.charCodeAt(head))) break;
+    }
+    while (tail > 0) {
+      tail -= 1;
+      if (!isWord(after.charCodeAt(after.length - 1 - tail))) break;
+    }
+    const end = after.length - tail;
+    const text = after.slice(head, end);
+    let left = "";
+    for (let far = 32; far <= 4096; far *= 2) {
+      left = after.slice(Math.max(head - far, 0), head);
+      if (far >= head || onlyPlace(after, left + text) >= 0) break;
+    }
+    let right = "";
+    for (let far = 32; far <= 4096; far *= 2) {
+      right = after.slice(end, end + far);
+      if (far >= tail || onlyPlace(after, text + right) >= 0) break;
+    }
+    return { at: head, old: before.slice(head, before.length - tail), text, left, right, revision };
+  }
+
+  // `now` with the change taken back, or null when what it wrote is not there any more as it was.
+  function takeBack(change, now) {
+    let at = change.at;
+    if (now.revision !== change.revision) {
+      const byLeft = change.left.length >= 32 ? onlyPlace(now.text, change.left + change.text) : -1;
+      const byRight = change.right.length >= 32 ? onlyPlace(now.text, change.text + change.right) : -1;
+      const afterLeft = byLeft >= 0 ? byLeft + change.left.length : -1;
+      if (afterLeft >= 0 && byRight >= 0 && afterLeft !== byRight) return null;
+      at = afterLeft >= 0 ? afterLeft : byRight;
+      if (at < 0) return null;
+    }
+    return now.text.slice(0, at) + change.old + now.text.slice(at + change.text.length);
+  }
+
+  function onlyPlace(text, part) {
+    if (!part) return -1;
+    const at = text.indexOf(part);
+    return at >= 0 && text.indexOf(part, at + 1) < 0 ? at : -1;
+  }
+
+  async function stepSource(step, project, verb) {
+    if (!step.change) return; // it was refused, and has said so
+    const card = getCard(step.cardId);
+    const now = card && (await readSource(card, project));
+    const text = card ? takeBack(step.change, now) : null;
+    if (text === null) {
+      const err = new Error(card ? `${verb}: that place in the file was changed since` : `${verb}: the artboard is gone`);
+      err.isGone = true;
+      throw err;
+    }
+    const out = await apiPost("file.write", { path: card.htmlPath, content: text }, project);
+    step.change = changeBetween(now.text, text, out.revision);
+    state.sources.set(card.id, { revision: out.revision, text });
+    if (state.project !== project) return;
+    showRevision(card, out.revision);
+    if (state.edit.cardId === card.id) await refreshActiveInspect();
+    showToast(`${verb} in ${card.code || cardLabel(card)}`);
+  }
+
+  // =========================================================================
+  // Around the board: what is drawn in screen pixels, the map, the menus
+  // =========================================================================
+
+  function worldToScreen(r) {
+    const { x, y, z } = state.camera;
+    return { x: r.x * z + x, y: r.y * z + y, w: r.w * z, h: r.h * z };
+  }
+
+  // The pointer in the pixels of the viewport.
+  function viewportPoint(e) {
+    const rect = dom.viewport.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  const n1 = (v) => Math.round(v * 10) / 10;
+
+  function svgRect(cls, r, out = 0, radius = 0) {
+    const w = Math.max(r.w + out * 2, 0);
+    const h = Math.max(r.h + out * 2, 0);
+    return `<rect class="${cls}" x="${n1(r.x - out)}" y="${n1(r.y - out)}" width="${n1(w)}" height="${n1(h)}" rx="${n1(radius)}"/>`;
+  }
+
+  function svgHandles(cls, r, sides) {
+    const spots = [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]];
+    if (sides && r.w >= 56 && r.h >= 40) spots.push([r.x + r.w / 2, r.y], [r.x + r.w / 2, r.y + r.h]);
+    if (sides && r.h >= 40) spots.push([r.x, r.y + r.h / 2], [r.x + r.w, r.y + r.h / 2]);
+    return spots.map(([x, y]) => svgRect(cls, { x: x - 4, y: y - 4, w: 8, h: 8 }, 0, 2)).join("");
+  }
+
+  function addChip(cls, text, x, y, anchor = "") {
+    const chip = document.createElement("div");
+    chip.className = `chip ${cls}`;
+    chip.textContent = text;
+    chip.style.transform = `translate(${n1(x)}px, ${n1(y)}px) ${anchor}`;
+    dom.overlayChips.appendChild(chip);
+    return chip;
+  }
+
+  function cardRadius(card) {
+    return ({ note: 10, area: 14, image: 8, idea: 4 }[card.kind] || 2) * state.camera.z;
+  }
+
+  function renderOverlay() {
+    dom.overlayChips.textContent = "";
+    const g = state.gesture;
+    let svg = state.edit.cardId ? elementOverlay() : cardOverlay();
+    if (g && g.type === "marquee") svg += svgRect("ov-marquee", worldToScreen(boxOf(g.from, g.to)));
+    if (g && g.type === "area" && g.moved) svg += svgRect("ov-area", worldToScreen(boxOf(g.from, g.to)), 0, 14);
+    if (g && g.type === "connect") svg += draftWire(g);
+    dom.overlaySvg.innerHTML = svg;
+  }
+
+  function boxOf(a, b) {
+    return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+  }
+
+  function boundsOf(rects) {
+    const x = Math.min(...rects.map((r) => r.x));
+    const y = Math.min(...rects.map((r) => r.y));
+    return {
+      x,
+      y,
+      w: Math.max(...rects.map((r) => r.x + r.w)) - x,
+      h: Math.max(...rects.map((r) => r.y + r.h)) - y,
+    };
+  }
+
+  function cardOverlay() {
+    let svg = "";
+    const hovered = state.hoverCardId && !state.selectedIds.has(state.hoverCardId) && getCard(state.hoverCardId);
+    if (hovered) svg += svgRect("ov-hover", worldToScreen(cardLiveRect(hovered)), 1, cardRadius(hovered));
+    const cards = state.cards.filter((card) => state.selectedIds.has(card.id));
+    for (const card of cards) {
+      svg += svgRect("ov-selected", worldToScreen(cardLiveRect(card)), 1, cardRadius(card));
+    }
+    if (cards.length > 1) return svg + svgRect("ov-group", worldToScreen(boundsOf(cards.map(cardLiveRect))), 6);
+    if (cards.length === 1 && !isTyping()) {
+      const r = worldToScreen(cardLiveRect(cards[0]));
+      if (canResize(cards[0], r)) svg += svgHandles("ov-handle", r, false);
+      if (isConnectable(cards[0])) {
+        svg += `<circle class="ov-port" cx="${n1(r.x + r.w + PORT_GAP)}" cy="${n1(r.y + r.h / 2)}" r="5"/>`;
+      }
+    }
+    return svg;
+  }
+
+  // ---- map
+
+  function visibleWorldRect() {
+    const { x, y, z } = state.camera;
+    const rect = dom.viewport.getBoundingClientRect();
+    return { x: -x / z, y: -y / z, w: rect.width / z, h: rect.height / z };
+  }
+
+  function mapProjection(width, height) {
+    const all = boundsOf(state.cards.map(cardLiveRect).concat(visibleWorldRect()));
+    const pad = Math.max(all.w, all.h) * 0.04;
+    const [w, h] = [all.w + pad * 2, all.h + pad * 2];
+    const k = Math.min((width - 16) / w, (height - 16) / h);
+    return { k, x: width / 2 - (all.x + all.w / 2) * k, y: height / 2 - (all.y + all.h / 2) * k };
+  }
+
+  function scheduleMap() {
+    if (state.mapRaf || dom.app.classList.contains("no-map")) return;
+    state.mapRaf = requestAnimationFrame(() => {
+      state.mapRaf = 0;
+      drawMap();
+    });
+  }
+
+  function drawMap() {
+    const canvas = dom.minimapCanvas;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    // The map holds still while it is dragged on: it would run away under the pointer.
+    const map = state.mapDrag || mapProjection(width, height);
+    state.map = map;
+    const c = canvas.getContext("2d");
+    c.scale(dpr, dpr);
+    const css = getComputedStyle(document.documentElement);
+    const color = (name) => css.getPropertyValue(name).trim();
+    const fill = (card, name, alpha) => {
+      const r = cardLiveRect(card);
+      c.globalAlpha = alpha;
+      c.fillStyle = color(name);
+      c.fillRect(r.x * map.k + map.x, r.y * map.k + map.y, Math.max(r.w * map.k, 1), Math.max(r.h * map.k, 1));
+    };
+    const looks = [
+      ["area", "--area-border", 0.18],
+      ["artboard", "--text-muted", 0.55],
+      ["image", "--text-muted", 0.35],
+      ["note", "--text-muted", 0.4],
+      ["idea", "--idea-border", 1],
+    ];
+    for (const [kind, name, alpha] of looks) {
+      for (const card of state.cards) {
+        if (card.kind !== kind) continue;
+        const on = kind === "artboard" && state.selectedIds.has(card.id);
+        fill(card, on ? "--selection" : name, on ? 1 : alpha);
+      }
+    }
+    const seen = visibleWorldRect();
+    const box = [seen.x * map.k + map.x, seen.y * map.k + map.y, seen.w * map.k, seen.h * map.k];
+    c.globalAlpha = 0.08;
+    c.fillStyle = color("--accent");
+    c.fillRect(...box);
+    c.globalAlpha = 1;
+    c.strokeStyle = color("--accent");
+    c.lineWidth = 1.5;
+    c.strokeRect(...box);
+  }
+
+  function onMapPointer(e) {
+    if (e.type === "pointerdown") {
+      e.preventDefault();
+      cancelCameraAnim();
+      dom.minimap.setPointerCapture(e.pointerId);
+      state.mapDrag = state.map;
+    }
+    const map = state.mapDrag;
+    if (!map) return;
+    if (e.type === "pointerup" || e.type === "pointercancel") {
+      state.mapDrag = null;
+      scheduleMap();
+      return;
+    }
+    const at = dom.minimapCanvas.getBoundingClientRect();
+    const rect = dom.viewport.getBoundingClientRect();
+    state.camera.x = rect.width / 2 - ((e.clientX - at.left - map.x) / map.k) * state.camera.z;
+    state.camera.y = rect.height / 2 - ((e.clientY - at.top - map.y) / map.k) * state.camera.z;
+    applyCamera();
+  }
+
+  // Whether there is room for the map, and for the zoom beside the tools.
+  function layoutHud() {
+    const crowded = window.innerWidth < 920;
+    dom.app.classList.toggle("is-crowded", crowded);
+    dom.app.classList.toggle("no-map", crowded || window.innerHeight < 520);
+    applyCamera();
+  }
+
+  // ---- menus
+
+  function openMenu(name) {
+    const was = state.menu;
+    closeMenu();
+    if (was === name) return;
+    state.menu = name;
+    if (name === "boards") {
+      renderBoardsMenu();
+      loadProjects().then(() => state.menu === "boards" && renderBoardsMenu());
+    } else {
+      renderPdfMenu();
+    }
+    dom[`${name}Menu`].classList.remove("is-hidden");
+    dom[name === "boards" ? "btnBoards" : "btnPdf"].setAttribute("aria-expanded", "true");
+  }
+
+  function closeMenu() {
+    if (!state.menu) return false;
+    state.menu = null;
+    for (const menu of [dom.boardsMenu, dom.pdfMenu]) menu.classList.add("is-hidden");
+    for (const btn of [dom.btnBoards, dom.btnPdf]) btn.setAttribute("aria-expanded", "false");
+    return true;
+  }
+
+  function make(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined) el.textContent = text;
+    if (tag === "button") el.type = "button";
+    return el;
+  }
+
+  function onPress(el, run) {
+    el.addEventListener("click", (e) => {
+      closeMenu();
+      run(e);
+    });
+    return el;
+  }
+
+  function boardLink(name) {
+    const url = new URL(window.location.href);
+    url.search = "";
+    url.hash = "";
+    url.searchParams.set("project", name);
+    return url.toString();
+  }
+
+  // A link, so that a new tab, a copied address and the like work as with any other link.
+  function linkToBoard(el, name) {
+    el.href = boardLink(name);
+    el.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      openBoard(name);
+    });
+    return el;
+  }
+
+  function openBoard(name) {
+    closeMenu();
+    closeHome();
+    if (name !== state.project) switchProject(name, { fit: true });
+  }
+
+  function artboardWords(n) {
+    return n === 1 ? "1 artboard" : `${n} artboards`;
+  }
+
+  function mcpAddress() {
+    return `${(state.auth.publicUrl || window.location.origin).replace(/\/+$/, "")}/mcp`;
+  }
+
+  function connectMessage() {
+    const signIn = state.auth.authRequired
+      ? " It asks you to sign in: open the page it names and I will confirm there. If you cannot, ask me for the access token and send it as a bearer token."
+      : "";
+    return `Connect to Napkin Canvas with this MCP server: ${mcpAddress()}
+
+Napkin Canvas is the board I look at your designs on. Add that address to your own MCP settings as a remote (HTTP) server named napkin.${signIn} If it only loads after a restart, tell me. Then call its agent_join tool and follow the instructions the server gives you.
+
+The board I have open is the project "${state.project}": name it on every call. Look at a screenshot of your work before you tell me it is done.`;
+  }
+
+  async function copyText(text, done) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(done);
+    } catch (_) {
+      window.prompt("Copy this:", text);
+    }
+  }
+
+  function renderBoardsMenu() {
+    const menu = dom.boardsMenu;
+    menu.textContent = "";
+    const home = onPress(make("button", "menu-row"), openHome);
+    home.append(make("span", "menu-row-title", "‹  All boards"), make("span", "menu-row-side", `${MOD_KEY}O`));
+    const buttons = make("div", "popover-buttons");
+    buttons.append(
+      onPress(make("button", "menu-btn", "Copy link"), () => copyText(boardLink(state.project), "Copied the link to this board")),
+      onPress(make("button", "menu-btn", "Copy for an agent"), () => copyText(connectMessage(), "Copied. Paste it into your agent's chat."))
+    );
+    menu.append(
+      home,
+      make("div", "popover-label", "THIS BOARD IS SAVED ON"),
+      make("div", "", window.location.host),
+      make("div", "popover-note", `Agents connect to ${mcpAddress()}`),
+      buttons,
+      make("div", "popover-rule"),
+      make("div", "popover-label", "OTHER BOARDS")
+    );
+    const others = sortedBoards().filter((p) => p.name !== state.project);
+    for (const board of others.slice(0, 6)) {
+      const row = linkToBoard(make("a", "menu-row"), board.name);
+      row.append(
+        make("span", "menu-row-title", board.name),
+        make("span", "menu-row-side", artboardWords(board.artboardCount || 0))
+      );
+      menu.appendChild(row);
+    }
+    if (others.length > 6) menu.appendChild(make("div", "popover-note", `${others.length - 6} more in All boards.`));
+    if (others.length === 0) menu.appendChild(make("div", "popover-note", "Other boards will be listed here."));
+    const more = make("div", "popover-buttons");
+    more.appendChild(onPress(make("button", "menu-btn", "New board…"), () => openModal("project")));
+    if (state.auth.authRequired) more.appendChild(onPress(make("button", "menu-btn", "Sign out"), onSignOut));
+    menu.appendChild(more);
+  }
+
+  function pickedArtboards() {
+    const ids = state.edit.cardId ? [state.edit.cardId] : Array.from(state.selectedIds);
+    return ids.map(getCard).filter((card) => card && card.kind === "artboard");
+  }
+
+  function renderPdfMenu() {
+    const total = state.cards.filter((card) => card.kind === "artboard").length;
+    const picked = pickedArtboards().length;
+    const scoped = total > 1 && picked >= 1 && picked < total;
+    if (!scoped) state.pdfSelectedOnly = false;
+    dom.pdfScope.classList.toggle("is-hidden", !scoped);
+    for (const btn of dom.pdfScope.children) {
+      const selected = btn.dataset.scope === "selected";
+      btn.textContent = selected ? `Selected (${picked})` : `All (${total})`;
+      btn.classList.toggle("is-active", selected === Boolean(state.pdfSelectedOnly));
+      btn.setAttribute("aria-pressed", String(selected === Boolean(state.pdfSelectedOnly)));
+    }
+  }
+
+  async function exportPdf(compression) {
+    const ids = state.pdfSelectedOnly ? pickedArtboards().map((card) => card.id) : [];
+    closeMenu();
+    const suffix = compression === "original" ? "" : `-${compression}`;
+    const filename = `${state.project}-${ids.length === 1 ? "slide" : "deck"}${suffix}.pdf`;
+    const params = new URLSearchParams({ compression });
+    if (ids.length > 0) params.set("cardIds", ids.join(","));
+    dom.btnPdf.disabled = true;
+    showToast("Exporting the PDF…", { duration: 120000 });
+    try {
+      const res = await fetch(
+        `/export/${encodeURIComponent(state.project)}/${encodeURIComponent(filename)}?${params}`,
+        { credentials: "same-origin" }
+      );
+      if (!res.ok) await parseResponse(res);
+      const blob = await res.blob();
+      const pages = Number(res.headers.get("X-Canvas-Pdf-Pages") || "0");
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      const pageText = pages > 0 ? `${pages} ${pages === 1 ? "page" : "pages"}, ` : "";
+      showToast(`Exported ${filename} (${pageText}${formatPdfBytes(blob.size)})`);
+    } catch (err) {
+      showToast(`PDF export failed: ${err.message || "no answer from the server"}`, { color: "var(--danger)" });
+    } finally {
+      dom.btnPdf.disabled = false;
+    }
+  }
+
+  // =========================================================================
+  // All boards
+  // =========================================================================
+
+  function openedTimes() {
+    try {
+      return safeJsonParse(localStorage.getItem(STORAGE_OPENED) || "{}") || {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function noteOpened(name) {
+    try {
+      localStorage.setItem(STORAGE_OPENED, JSON.stringify(Object.assign(openedTimes(), { [name]: Date.now() })));
+    } catch (_) {
+      // storage unavailable: the boards are listed by name then
+    }
+  }
+
+  // The board opened last comes first.
+  function sortedBoards() {
+    const opened = openedTimes();
+    return state.projects
+      .slice()
+      .sort((a, b) => (opened[b.name] || 0) - (opened[a.name] || 0) || a.name.localeCompare(b.name));
+  }
+
+  function openedWords(name) {
+    const at = openedTimes()[name];
+    if (!at) return "";
+    const day = (t) => new Date(t).setHours(0, 0, 0, 0);
+    const days = Math.round((day(Date.now()) - day(at)) / 86400000);
+    if (days <= 0) return " · opened today";
+    if (days === 1) return " · opened yesterday";
+    return days < 30 ? ` · opened ${days} days ago` : ` · opened ${new Date(at).toLocaleDateString()}`;
+  }
+
+  async function openHome() {
+    closeTyping();
+    closeMenu();
+    state.home = { selected: 0, pictures: state.home ? state.home.pictures : new Map() };
+    dom.home.classList.remove("is-hidden");
+    dom.homeFilter.value = "";
+    dom.homeBackName.textContent = `Back to ${state.project}`;
+    renderHome();
+    dom.homeFilter.focus();
+    await loadProjects();
+    if (!homeIsOpen()) return;
+    renderHome();
+    await Promise.all(state.projects.map(loadHomePicture));
+  }
+
+  function homeIsOpen() {
+    return !dom.home.classList.contains("is-hidden");
+  }
+
+  function closeHome() {
+    if (!homeIsOpen()) return;
+    dom.home.classList.add("is-hidden");
+    focusViewport();
+  }
+
+  async function loadHomePicture(board) {
+    try {
+      const data = await apiPost("board.get", {}, board.name);
+      const artboards = (data.cards || [])
+        .filter((card) => card.kind === "artboard")
+        .sort((a, b) => (a.order || 0) - (b.order || 0))
+        .slice(0, 6);
+      state.home.pictures.set(board.name, artboards);
+    } catch (_) {
+      return; // the card stays without a picture
+    }
+    for (const el of dom.homeCards.querySelectorAll(".home-card")) {
+      if (el.dataset.name === board.name) fillHomePicture(el.querySelector(".home-picture"), board.name);
+    }
+  }
+
+  // All artboards of one height, in one row or two, whichever shows them larger.
+  function arrangePictures(aspects) {
+    const [width, height, gap] = [100 * 1.6, 100, 4];
+    const [roomW, roomH] = [width - 20, height - 20];
+    const rowsOf = (columns) => {
+      const rows = [];
+      for (let i = 0; i < aspects.length; i += columns) rows.push(aspects.slice(i, i + columns));
+      return rows;
+    };
+    const heightOf = (columns) => {
+      const rows = rowsOf(columns);
+      return Math.min(
+        (roomH - gap * (rows.length - 1)) / rows.length,
+        ...rows.map((row) => (roomW - gap * (row.length - 1)) / row.reduce((sum, a) => sum + a, 0))
+      );
+    };
+    const two = Math.ceil(aspects.length / 2);
+    const columns = heightOf(two) > heightOf(aspects.length) * 1.15 ? two : aspects.length;
+    const each = heightOf(columns);
+    const rows = rowsOf(columns);
+    const widest = Math.max(...rows.map((row) => row.reduce((sum, a) => sum + a * each + gap, -gap)));
+    const top = (height - each * rows.length - gap * (rows.length - 1)) / 2;
+    return rows.flatMap((row, i) => {
+      let x = (width - widest) / 2;
+      return row.map((aspect) => {
+        const at = { left: (x / width) * 100, top: top + i * (each + gap), width: ((aspect * each) / width) * 100, height: each };
+        x += aspect * each + gap;
+        return at;
+      });
+    });
+  }
+
+  function fillHomePicture(box, name) {
+    const artboards = state.home.pictures.get(name);
+    for (const old of box.querySelectorAll("img, .home-blank")) old.remove();
+    if (!artboards) return;
+    if (artboards.length === 0) {
+      box.appendChild(make("div", "home-blank", "No artboards yet"));
+      return;
+    }
+    const aspects = artboards.map((card) => {
+      const [w, h] = card.viewport || [1920, 1080];
+      return w / Math.min(h, w * 1.6);
+    });
+    arrangePictures(aspects).forEach((at, i) => {
+      const img = make("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.draggable = false;
+      img.src = artboardRenderUrl(artboards[i], 0.5, name);
+      for (const key of ["left", "top", "width", "height"]) img.style[key] = `${at[key].toFixed(2)}%`;
+      box.appendChild(img);
+    });
+  }
+
+  function shownBoards() {
+    const wanted = dom.homeFilter.value.trim().toLowerCase();
+    return sortedBoards().filter((board) => board.name.toLowerCase().includes(wanted));
+  }
+
+  function renderHome() {
+    const boards = shownBoards();
+    state.home.selected = clamp(state.home.selected, 0, Math.max(boards.length - 1, 0));
+    dom.homeCards.textContent = "";
+    boards.forEach((board, i) => {
+      const card = linkToBoard(make("a", "home-card"), board.name);
+      card.dataset.name = board.name;
+      card.classList.toggle("is-selected", i === state.home.selected);
+      const picture = make("div", "home-picture");
+      if (board.name === state.project) picture.appendChild(make("span", "home-open", "Open now"));
+      const text = make("div", "home-card-text");
+      text.append(
+        make("div", "home-card-name", board.name),
+        make("div", "home-card-detail", artboardWords(board.artboardCount || 0) + openedWords(board.name))
+      );
+      card.append(picture, text);
+      dom.homeCards.appendChild(card);
+      fillHomePicture(picture, board.name);
+    });
+    if (boards.length === 0) {
+      dom.homeCards.appendChild(make("div", "home-none", `No board is called “${dom.homeFilter.value.trim()}”. Esc shows every board again.`));
+    }
+  }
+
+  function onHomeKey(e) {
+    const cards = Array.from(dom.homeCards.querySelectorAll(".home-card"));
+    const columns = Math.max(cards.filter((c) => c.offsetTop === (cards[0] && cards[0].offsetTop)).length, 1);
+    const steps = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns };
+    if (e.key === "Escape") {
+      if (dom.homeFilter.value) {
+        dom.homeFilter.value = "";
+        renderHome();
+      } else {
+        closeHome();
+      }
+    } else if (steps[e.key]) {
+      const next = state.home.selected + steps[e.key];
+      if (next >= 0 && next < cards.length) state.home.selected = next;
+      cards.forEach((card, i) => card.classList.toggle("is-selected", i === state.home.selected));
+      if (cards[state.home.selected]) cards[state.home.selected].scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter" && cards[state.home.selected] && e.target === dom.homeFilter) {
+      const name = cards[state.home.selected].dataset.name;
+      if (e.metaKey || e.ctrlKey) window.open(boardLink(name), "_blank", "noopener");
+      else openBoard(name);
+    } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && matchesShortcutKey(e, "l", "KeyL")) {
+      toggleTheme();
+    } else {
+      return;
+    }
+    e.preventDefault();
+  }
+
+  // =========================================================================
+  // Pointer, wheel and keyboard
   // =========================================================================
 
   function pinchMetrics() {
@@ -3937,6 +5236,7 @@
   function onViewportPointerDown(e) {
     if (e.button === 2) return; // Ignore right-click
     cancelCameraAnim();
+    closeMenu();
 
     if (DRAW_TOOLS.has(state.tool) && !state.spaceDown) {
       // A palm resting on the screen neither ends a stylus stroke nor starts one of its own.
@@ -3947,143 +5247,117 @@
       }
     }
 
-    state.activePointers.set(e.pointerId, {
-      x: e.clientX,
-      y: e.clientY,
-      pointerType: e.pointerType,
-    });
+    state.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pointerType: e.pointerType });
     try {
       dom.viewport.setPointerCapture(e.pointerId);
     } catch (_) {
       // ignore if capture unavailable
     }
 
-    // Two-finger pinch zoom & pan (iPad / iPhone / touch)
+    // Two fingers: zoom and pan
     if (state.activePointers.size === 2) {
       const m = pinchMetrics();
-      if (m) {
-        // Revert any in-progress single-finger card drag visually
-        if (state.gesture && state.gesture.type === "cardDrag") {
-          state.gesture = null;
-          renderBoard();
-        }
-        endDraftForPinch();
-        state.gesture = {
-          type: "pinch",
-          lastDist: m.dist,
-          lastMidX: m.midX,
-          lastMidY: m.midY,
-        };
-      }
+      endDraftForPinch();
+      cancelGesture();
+      state.gesture = { type: "pinch", lastDist: m.dist, lastMidX: m.midX, lastMidY: m.midY };
       return;
     }
-
     if (state.activePointers.size > 2) return;
 
+    closeTyping();
+    flushCardNudge();
     // Focus viewport and clear stale HUD focus so keyboard shortcuts work cleanly
     focusViewport();
+    startGesture(e);
+    updateViewportCursor();
+  }
 
-    const card = cardAt(e);
-    const cardId = card ? card.id : null;
+  function startGesture(e) {
     const isTouch = e.pointerType === "touch";
-
-    // Middle-mouse drag, Space+drag, or Hand tool -> Pan
-    if (e.button === 1 || state.spaceDown || state.tool === "hand") {
-      state.gesture = {
-        type: "pan",
-        startX: e.clientX,
-        startY: e.clientY,
-        camStartX: state.camera.x,
-        camStartY: state.camera.y,
-        moved: false,
-      };
-      updateViewportCursor();
-      return;
-    }
-
-    if (!state.edit.cardId && DRAW_TOOLS.has(state.tool) && state.tool !== "text") {
-      beginDraft(e);
-      return;
-    }
-
-    // Note and text placement tools
-    if ((state.tool === "note" || state.tool === "text") && !state.edit.cardId) {
-      state.gesture = {
-        type: "noteTap",
-        tool: state.tool,
-        startX: e.clientX,
-        startY: e.clientY,
-        camStartX: state.camera.x,
-        camStartY: state.camera.y,
-        moved: false,
-      };
-      return;
-    }
-
-    // Artboard Edit Mode
-    if (state.edit.cardId) {
-      state.gesture = {
-        type: "editTap",
-        startX: e.clientX,
-        startY: e.clientY,
-        camStartX: state.camera.x,
-        camStartY: state.camera.y,
-        onActiveArtboard: cardId === state.edit.cardId,
-        isTouch,
-        moved: false,
-      };
-      return;
-    }
-
-    // Select Tool
-    if (card) {
-      // Touch: 1-finger drag moves card ONLY if it is already selected; otherwise pans canvas (tap selects)
-      if (isTouch && !state.selectedIds.has(card.id)) {
-        state.gesture = {
-          type: "panOrSelect",
-          cardId: card.id,
+    const press = (type, more) => {
+      state.gesture = Object.assign(
+        {
+          type,
           startX: e.clientX,
           startY: e.clientY,
           camStartX: state.camera.x,
           camStartY: state.camera.y,
+          isTouch,
           moved: false,
-        };
-        return;
-      }
+        },
+        more
+      );
+    };
 
-      if (!isTouch) {
-        if (e.shiftKey) {
-          toggleSelect(card.id);
-        } else if (!state.selectedIds.has(card.id)) {
-          selectOnly(card.id, true);
-        }
-      }
-
-      state.gesture = {
-        type: "cardDrag",
-        cardId: card.id,
-        startX: e.clientX,
-        startY: e.clientY,
-        origX: card.x,
-        origY: card.y,
-        curX: card.x,
-        curY: card.y,
-        isTouch,
-        moved: false,
-        raf: 0,
-      };
+    // Middle-mouse drag, Space+drag, or Hand tool -> Pan
+    if (e.button === 1 || state.spaceDown || state.tool === "hand") {
+      press("pan");
       return;
     }
 
-    // Empty canvas drag pans; short click clears selection
-    state.gesture = {
-      type: "panOrClear",
-      startX: e.clientX,
-      startY: e.clientY,
-      camStartX: state.camera.x,
-      camStartY: state.camera.y,
-      moved: false,
-    };
+    if (state.edit.cardId) {
+      if (elementGripAt(e) || boxContains(getCard(state.edit.cardId), screenToWorld(e.clientX, e.clientY))) {
+        pressArtboard(e);
+        return;
+      }
+      if (isTouch) {
+        press("editTap", { outside: true });
+        return;
+      }
+      exitArtboardEdit();
+    }
+
+    const world = screenToWorld(e.clientX, e.clientY);
+    if (PLACE_TOOLS.has(state.tool)) {
+      press("place", { tool: state.tool, at: world });
+      return;
+    }
+    if (DRAW_TOOLS.has(state.tool)) {
+      beginDraft(e);
+      return;
+    }
+    if (state.tool === "area") {
+      press("area", { from: world, to: world });
+      return;
+    }
+
+    const card = cardAt(e);
+    if (state.tool === "connect") {
+      if (card && isConnectable(card)) press("connect", { cardId: card.id, to: world });
+      else if (isTouch) press("panOrClear");
+      return;
+    }
+
+    // Select tool
+    if (isOnPort(e)) {
+      press("connect", { cardId: loneCard().id, to: world });
+      return;
+    }
+    const edge = gripAt(e);
+    if (edge) {
+      const { id, x, y, w, h } = loneCard();
+      const orig = { x, y, w, h };
+      press("cardResize", { cardId: id, edge, orig, rects: new Map([[id, orig]]) });
+      return;
+    }
+    const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+    if (!card) {
+      if (isTouch) press("panOrClear");
+      else press("marquee", { from: world, to: world, base: additive ? new Set(state.selectedIds) : new Set() });
+      return;
+    }
+    const wasSelected = state.selectedIds.has(card.id);
+    // A finger drags only a card that is already selected; otherwise it moves the board, and a
+    // tap selects.
+    if (isTouch && !wasSelected) {
+      press("panOrSelect", { cardId: card.id });
+      return;
+    }
+    if (!wasSelected) {
+      if (additive) toggleSelect(card.id);
+      else selectOnly(card.id, true);
+    }
+    beginCardDrag(e, card.id, wasSelected);
   }
 
   function onViewportPointerMove(e) {
@@ -4092,125 +5366,103 @@
       tracked.x = e.clientX;
       tracked.y = e.clientY;
     }
-
-    // Pinch gesture
-    if (state.gesture && state.gesture.type === "pinch" && state.activePointers.size >= 2) {
-      const m = pinchMetrics();
-      if (!m) return;
-      const rect = dom.viewport.getBoundingClientRect();
-      const prevMidX = state.gesture.lastMidX - rect.left;
-      const prevMidY = state.gesture.lastMidY - rect.top;
-      const curMidX = m.midX - rect.left;
-      const curMidY = m.midY - rect.top;
-
-      const scaleFactor = m.dist / state.gesture.lastDist;
-      const oldZ = state.camera.z;
-      const newZ = clamp(oldZ * scaleFactor, MIN_ZOOM, MAX_ZOOM);
-      const ratio = newZ / oldZ;
-
-      const worldAtPrevX = (prevMidX - state.camera.x) / oldZ;
-      const worldAtPrevY = (prevMidY - state.camera.y) / oldZ;
-
-      state.camera.z = newZ;
-      state.camera.x = curMidX - worldAtPrevX * newZ;
-      state.camera.y = curMidY - worldAtPrevY * newZ;
-
-      state.gesture.lastDist = m.dist;
-      state.gesture.lastMidX = m.midX;
-      state.gesture.lastMidY = m.midY;
-      if (ratio !== 1 || curMidX !== prevMidX || curMidY !== prevMidY) {
-        applyCamera();
-      }
+    const g = state.gesture;
+    if (!g) {
+      if (e.pointerType !== "touch") hoverAt(e);
       return;
     }
+    if (g.type === "pinch") {
+      if (state.activePointers.size >= 2) movePinch(g);
+      return;
+    }
+    if (isDraft(g)) {
+      if (g.pointerId === e.pointerId) moveDraft(g, e);
+      return;
+    }
+    if (!tracked) return;
 
-    if (state.gesture) {
-      const g = state.gesture;
-      if (isDraft(g)) {
-        if (g.pointerId === e.pointerId) moveDraft(g, e);
-        return;
-      }
-      const dx = e.clientX - g.startX;
-      const dy = e.clientY - g.startY;
-      const dist = Math.hypot(dx, dy);
-      const threshold = g.isTouch ? 6 : 4;
-
-      if (
-        g.type === "pan" ||
-        g.type === "panOrClear" ||
-        g.type === "panOrSelect" ||
-        g.type === "noteTap" ||
-        g.type === "editTap"
-      ) {
-        if (dist > threshold) {
-          g.moved = true;
-          state.camera.x = g.camStartX + dx;
-          state.camera.y = g.camStartY + dy;
-          applyCamera();
-        }
-        return;
-      }
-
-      if (g.type === "cardDrag") {
-        if (!g.moved && dist <= threshold) return;
-        g.moved = true;
-        g.curX = g.origX + dx / state.camera.z;
-        g.curY = g.origY + dy / state.camera.z;
-        if (!g.raf) {
-          g.raf = requestAnimationFrame(() => {
-            g.raf = 0;
-            const node = state.cardDom.get(g.cardId);
-            if (node) {
-              node.style.transform = `translate3d(${g.curX}px, ${g.curY}px, 0)`;
-            }
-            renderEdges();
-          });
-        }
-        return;
-      }
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (!g.moved && Math.hypot(dx, dy) <= (g.isTouch ? 6 : 4)) return;
+    if (!g.moved) {
+      g.moved = true;
+      updateViewportCursor();
     }
 
-    // Hover hit-testing in Artboard Edit Mode (desktop mouse/pen)
-    if (state.edit.cardId && e.pointerType !== "touch") {
-      state.pendingHoverPoint = { x: e.clientX, y: e.clientY };
-      if (!state.hoverRaf) {
-        state.hoverRaf = requestAnimationFrame(() => {
-          state.hoverRaf = 0;
-          const pt = state.pendingHoverPoint;
-          if (!pt || !state.edit.cardId) return;
-          const hit = hitTestActiveArtboard(pt.x, pt.y);
-          const prevSel = state.edit.hoverEl && state.edit.hoverEl.selector;
-          const nextSel = hit && hit.selector;
-          if (prevSel !== nextSel) {
-            state.edit.hoverEl = hit;
-            renderEditOverlay();
-          }
-        });
-      }
+    if (g.type === "cardDrag") {
+      moveCardDrag(g, e);
+    } else if (g.type === "cardResize") {
+      g.rects.set(g.cardId, resizedCard(g, e));
+      showLiveCards(g);
+    } else if (g.type === "marquee") {
+      moveMarquee(g, e);
+    } else if (g.type === "area") {
+      g.to = screenToWorld(e.clientX, e.clientY);
+      renderOverlay();
+    } else if (g.type === "connect") {
+      moveConnect(g, e);
+    } else if (g.type === "elDrag" || g.type === "elResize") {
+      moveElement(g, e);
+    } else if (g.type !== "place" || g.isTouch) {
+      state.camera.x = g.camStartX + dx;
+      state.camera.y = g.camStartY + dy;
+      g.trail = (g.trail || []).concat({ t: e.timeStamp, x: e.clientX, y: e.clientY }).slice(-8);
+      applyCamera();
     }
   }
 
-  function handleCardTapOrDoubleTap(cardId, clientX, clientY) {
+  function movePinch(g) {
+    const m = pinchMetrics();
+    const rect = dom.viewport.getBoundingClientRect();
+    const oldZ = state.camera.z;
+    const z = clamp((oldZ * m.dist) / g.lastDist, MIN_ZOOM, MAX_ZOOM);
+    const worldX = (g.lastMidX - rect.left - state.camera.x) / oldZ;
+    const worldY = (g.lastMidY - rect.top - state.camera.y) / oldZ;
+    state.camera = { x: m.midX - rect.left - worldX * z, y: m.midY - rect.top - worldY * z, z };
+    Object.assign(g, { lastDist: m.dist, lastMidX: m.midX, lastMidY: m.midY });
+    applyCamera();
+  }
+
+  // What the pointer is over, while no button is down.
+  function hoverAt(e) {
+    if (state.edit.cardId) {
+      const edge = elementGripAt(e);
+      const hit = edge ? null : hitTestActiveArtboard(e.clientX, e.clientY);
+      state.hoverCursor = edge ? edgeCursor(edge) : null;
+      if ((hit && hit.selector) !== (state.edit.hoverEl && state.edit.hoverEl.selector)) {
+        state.edit.hoverEl = hit;
+        renderOverlay();
+      }
+    } else if (state.tool === "select" || state.tool === "connect") {
+      const edge = state.tool === "select" ? gripAt(e) : null;
+      const isPort = state.tool === "select" && isOnPort(e);
+      const card = edge || isPort ? null : cardAt(e);
+      state.hoverCursor = edge ? edgeCursor(edge) : isPort ? "crosshair" : null;
+      setHoveredCard(card ? card.id : null);
+    }
+    updateViewportCursor();
+  }
+
+  function setHoveredCard(id) {
+    if (state.hoverCardId === id) return;
+    state.hoverCardId = id;
+    renderEdges();
+    renderOverlay();
+  }
+
+  // The second press on the same thing within a moment.
+  function isSecondTap(key, e) {
     const now = performance.now();
     const prev = state.lastTap;
-    const isDouble =
-      prev.cardId === cardId &&
-      now - prev.time < 340 &&
-      Math.hypot(clientX - prev.x, clientY - prev.y) < 28;
+    const again = prev.key === key && now - prev.time < 340 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 28;
+    state.lastTap = again ? { time: 0, x: 0, y: 0, key: null } : { time: now, x: e.clientX, y: e.clientY, key };
+    return again;
+  }
 
-    if (isDouble) {
-      state.lastTap = { time: 0, x: 0, y: 0, cardId: null };
-      const card = getCard(cardId);
-      if (!card) return;
-      if (card.kind === "artboard") {
-        enterArtboardEdit(card.id);
-      } else if (card.kind === "note" || card.kind === "idea" || card.kind === "text") {
-        openEditNoteModal(card);
-      }
-      return;
-    }
-
-    state.lastTap = { time: now, x: clientX, y: clientY, cardId };
+  function openCard(card, at) {
+    if (!card || isNewCard(card.id)) return;
+    if (card.kind === "artboard") enterArtboardEdit(card.id);
+    else if (TYPED_KINDS.has(card.kind)) openCardText(card, { at });
   }
 
   function onViewportPointerUp(e) {
@@ -4230,86 +5482,148 @@
       else endDraft(g, e);
       return;
     }
-
     if (g.type === "pinch") {
-      if (state.activePointers.size < 2) {
-        state.gesture = null;
-      }
+      if (state.activePointers.size < 2) state.gesture = null;
+      return;
+    }
+    if (e.type === "pointercancel") {
+      cancelGesture();
       return;
     }
 
     state.gesture = null;
+    state.hoverCursor = null;
+    finishGesture(g, e);
     updateViewportCursor();
+    renderOverlay();
+  }
 
-    if (g.type === "cardDrag") {
-      if (g.raf) cancelAnimationFrame(g.raf);
-      if (g.moved) {
-        const card = getCard(g.cardId);
-        const nx = Math.round(g.curX);
-        const ny = Math.round(g.curY);
-        pushStep({
-          type: "patch",
-          before: [{ id: g.cardId, patch: { x: g.origX, y: g.origY } }],
-          after: [{ id: g.cardId, patch: { x: nx, y: ny } }],
-        });
-        if (card) {
-          card.x = nx;
-          card.y = ny;
-          renderBoard();
+  function finishGesture(g, e) {
+    switch (g.type) {
+      case "cardDrag":
+      case "cardResize":
+        cancelAnimationFrame(g.raf || 0);
+        if (g.moved) commitRects(g);
+        else if (g.type === "cardDrag") clickCard(g, e);
+        break;
+      case "panOrSelect":
+        if (!g.moved) {
+          selectOnly(g.cardId, true);
+          clickCard(g, e);
         }
-        saveCardLayout(g.cardId, { x: nx, y: ny });
-      } else {
-        handleCardTapOrDoubleTap(g.cardId, e.clientX, e.clientY);
-      }
+        break;
+      case "panOrClear":
+        if (!g.moved && state.selectedIds.size > 0) selectOnly(null, true);
+        break;
+      case "marquee":
+        if (g.moved) syncSelectionToServer();
+        else if (g.base.size === 0 && state.selectedIds.size > 0) selectOnly(null, true);
+        renderToolOptions();
+        break;
+      case "area":
+        placeArea(g);
+        break;
+      case "connect":
+        clearTarget(g);
+        if (g.targetId) connectCards(g.cardId, g.targetId);
+        break;
+      case "place":
+        if (!g.moved || !g.isTouch) placeCardFor(g.tool, g.at);
+        break;
+      case "editTap":
+        if (g.moved) break;
+        if (g.hit) clickElement(g.hit, e);
+        else if (g.outside) exitArtboardEdit();
+        break;
+      case "elDrag":
+      case "elResize":
+        if (g.moved) dropElement(g);
+        else if (g.hit) clickElement(g.hit, e);
+        break;
+    }
+    if (g.trail) flingCamera(g, e);
+  }
+
+  function clickCard(g, e) {
+    if (g.additive) {
+      if (g.wasSelected) toggleSelect(g.cardId);
       return;
     }
+    if (state.selectedIds.size > 1) selectOnly(g.cardId, true);
+    if (isSecondTap(g.cardId, e)) openCard(getCard(g.cardId), { x: e.clientX, y: e.clientY });
+  }
 
-    if (g.type === "panOrSelect") {
-      if (!g.moved) {
-        selectOnly(g.cardId, true);
-        handleCardTapOrDoubleTap(g.cardId, e.clientX, e.clientY);
-      }
+  function clickElement(el, e) {
+    if (!isSameElement(el, state.edit.selectedEl)) selectElement(el);
+    if (isSecondTap(`${state.edit.cardId} ${el.selector}`, e)) openElementText({ x: e.clientX, y: e.clientY });
+  }
+
+  function placeArea(g) {
+    const box = boxOf(g.from, g.to);
+    if (box.w < MIN_CARD_SIZE.area[0] || box.h < MIN_CARD_SIZE.area[1]) return;
+    for (const key of ["x", "y", "w", "h"]) box[key] = Math.round(box[key]);
+    const count = state.cards.filter((card) => card.kind === "area").length;
+    setTool("select");
+    addCard(Object.assign({ kind: "area", title: `Area ${count + 1}`, exact: true }, box), { select: true });
+  }
+
+  function placeCardFor(tool, at) {
+    setTool("select");
+    if (tool === "text") {
+      placeTypedCard(textInput("", at.x, at.y));
       return;
     }
+    const w = tool === "note" ? 240 : 220;
+    placeTypedCard({
+      kind: tool,
+      x: Math.round(at.x - w / 2),
+      y: Math.round(at.y - 20),
+      w,
+      h: 160,
+      exact: true,
+    });
+  }
 
-    if (g.type === "panOrClear") {
-      if (!g.moved && state.selectedIds.size > 0) {
-        selectOnly(null, true);
-      }
-      return;
+  // Drops what the pointer is in the middle of; everything goes back to where it was.
+  function cancelGesture() {
+    if (cancelDraft()) return true;
+    const g = state.gesture;
+    if (!g || g.type === "pinch") return false;
+    state.gesture = null;
+    cancelAnimationFrame(g.raf || 0);
+    if (g.type === "marquee") state.selectedIds = new Set(g.base);
+    if (g.type === "connect") clearTarget(g);
+    if (g.type === "cardResize") {
+      const node = state.cardDom.get(g.cardId);
+      if (node) delete node.dataset.sig;
     }
+    dropGhost();
+    renderBoard();
+    updateViewportCursor();
+    return g.type !== "pan" && g.type !== "panOrClear";
+  }
 
-    if (g.type === "noteTap") {
-      if (!g.moved) {
-        const world = screenToWorld(e.clientX, e.clientY);
-        if (g.tool === "text") openCreateTextModal(world.x, world.y);
-        else openCreateNoteModal(world.x, world.y);
-      }
-      return;
-    }
-
-    if (g.type === "editTap") {
-      if (!g.moved) {
-        const hit = hitTestActiveArtboard(e.clientX, e.clientY);
-        if (hit) {
-          state.edit.selectedEl = hit;
-          state.edit.hoverEl = null;
-          renderEditOverlay();
-          renderInspector();
-          syncSelectionToServer();
-        } else if (!g.onActiveArtboard) {
-          // Clicking outside active artboard clears element selection (or exits if already none)
-          if (state.edit.selectedEl) {
-            state.edit.selectedEl = null;
-            renderEditOverlay();
-            renderInspector();
-            syncSelectionToServer();
-          } else {
-            exitArtboardEdit();
-          }
-        }
-      }
-    }
+  // The board goes on for a moment when it is let go in motion.
+  function flingCamera(g, e) {
+    const last = g.trail[g.trail.length - 1];
+    const first = g.trail.find((p) => last.t - p.t <= 80);
+    if (e.timeStamp - last.t > 80 || last.t - first.t < 8) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const perStep = 1000 / 120;
+    const speed = (d) => clamp((d / (last.t - first.t)) * perStep, -90, 90);
+    let [vx, vy] = [speed(last.x - first.x), speed(last.y - first.y)];
+    let before = performance.now();
+    const step = (now) => {
+      const kept = Math.pow(0.92, Math.max(now - before, 0) / perStep);
+      before = now;
+      state.camera.x += (vx * (1 - kept)) / 0.08;
+      state.camera.y += (vy * (1 - kept)) / 0.08;
+      vx *= kept;
+      vy *= kept;
+      applyCamera();
+      state.cameraAnim = Math.hypot(vx, vy) > 0.15 ? requestAnimationFrame(step) : null;
+    };
+    state.cameraAnim = requestAnimationFrame(step);
   }
 
   function onViewportWheel(e) {
@@ -4326,127 +5640,118 @@
 
     // Standard wheel / trackpad two-finger scroll -> Pan
     const scale = e.deltaMode === 1 ? 24 : 1;
-    state.camera.x -= e.deltaX * scale;
-    state.camera.y -= e.deltaY * scale;
+    const sideways = e.shiftKey && !e.deltaX;
+    state.camera.x -= (sideways ? e.deltaY : e.deltaX) * scale;
+    state.camera.y -= (sideways ? 0 : e.deltaY) * scale;
     applyCamera();
   }
 
   function onKeyDown(e) {
-    if (e.isComposing) return;
+    if (e.isComposing || !dom.authScreen.classList.contains("is-hidden")) return;
 
-    if (e.key === "Escape" || e.code === "Escape") {
-      if (state.modal) {
+    if (state.modal) {
+      if (e.key === "Escape") {
         e.preventDefault();
         closeModal();
-        return;
-      }
-      if (state.edit.cardId) {
-        e.preventDefault();
-        exitArtboardEdit();
-        return;
-      }
-      if (DRAW_TOOLS.has(state.tool)) {
-        e.preventDefault();
-        if (!cancelDraft()) setTool("select");
-        return;
-      }
-      if (state.selectedIds.size > 0) {
-        e.preventDefault();
-        selectOnly(null, true);
-        return;
-      }
-      if (state.tool !== "select") {
-        e.preventDefault();
-        setTool("select");
       }
       return;
     }
-
-    if (
-      state.modal ||
-      isEditableTarget(e.target) ||
-      isEditableTarget(document.activeElement) ||
-      !dom.authScreen.classList.contains("is-hidden")
-    ) {
+    if (homeIsOpen()) {
+      onHomeKey(e);
       return;
     }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      stepBack();
+      return;
+    }
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
 
+    const run = shortcutFor(e);
+    if (!run) return;
+    e.preventDefault();
+    run();
+  }
+
+  // Esc: one thing at a time.
+  function stepBack() {
+    if (closeMenu() || cancelGesture()) return;
+    if (state.edit.cardId) {
+      if (state.edit.selectedEl) selectElement(null);
+      else exitArtboardEdit();
+    } else if (state.selectedIds.size > 0) {
+      selectOnly(null, true);
+    } else if (state.tool !== "select") {
+      setTool("select");
+    }
+  }
+
+  function shortcutFor(e) {
     const mod = e.metaKey || e.ctrlKey;
+    const { shiftKey: shift } = e;
+    const isKey = (letter) => matchesShortcutKey(e, letter, `Key${letter.toUpperCase()}`);
+    const editing = Boolean(state.edit.cardId);
+    const el = state.edit.selectedEl;
+    // A key held down repeats these, and nothing else.
+    const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (arrow && !mod && !e.altKey) {
+      if (editing ? !el : state.selectedIds.size === 0) return null;
+      const [dx, dy] = arrow.map((v) => v * (shift ? 10 : 1));
+      return () => (editing ? nudgeElement(dx, dy) : nudgeCards(dx, dy));
+    }
+    if (e.altKey) return null;
+    // Shift+0 before the signs: on some keyboards it is where "=" is.
+    if (e.code === "Digit0" || e.code === "Numpad0") {
+      return mod || (shift && e.code === "Digit0") ? resetZoomTo100 : null;
+    }
+    if (e.key === "+" || e.key === "=") return () => zoomBy(ZOOM_STEP);
+    if (e.key === "-" || e.key === "_") return () => zoomBy(1 / ZOOM_STEP);
+    if (mod && isKey("z")) return shift ? redo : undo;
+    if (e.repeat) return e.key === " " || e.key === "Tab" ? null : () => {};
 
-    if (mod && e.shiftKey && matchesShortcutKey(e, "l", "KeyL")) {
-      e.preventDefault();
-      applyTheme(state.theme === "dark" ? "light" : "dark");
-      return;
+    if (mod && shift) {
+      if (isKey("l")) return toggleTheme;
+      if (editing && el && isKey("h")) return hideElement;
+      if (editing && el && isKey("c")) return copyElementRef;
+      return null;
+    }
+    if (mod) {
+      if (e.ctrlKey && isKey("y")) return redo;
+      if (isKey("a")) return selectAll;
+      if (isKey("e")) return () => openMenu("pdf");
+      if (isKey("o")) return openHome;
+      if (editing && el && isKey("b")) return () => toggleStyle("font-weight");
+      if (editing && el && isKey("i")) return () => toggleStyle("font-style");
+      return null;
     }
 
-    if (mod && !e.altKey && matchesShortcutKey(e, "z", "KeyZ")) {
-      e.preventDefault();
-      if (e.shiftKey) redo();
-      else undo();
-      return;
-    }
-
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && matchesShortcutKey(e, "y", "KeyY")) {
-      e.preventDefault();
-      redo();
-      return;
-    }
-
-    if (mod && (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")) {
-      e.preventDefault();
-      resetZoomTo100();
-      return;
-    }
-
-    if (mod && (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd")) {
-      e.preventDefault();
-      const rect = dom.viewport.getBoundingClientRect();
-      zoomAroundScreenPoint(1.22, rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
-      return;
-    }
-
-    if (mod && (e.key === "-" || e.code === "Minus" || e.code === "NumpadSubtract")) {
-      e.preventDefault();
-      const rect = dom.viewport.getBoundingClientRect();
-      zoomAroundScreenPoint(1 / 1.22, rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
-      return;
-    }
-
-    if (e.shiftKey && !mod && !e.altKey && (e.key === "!" || e.code === "Digit1")) {
-      e.preventDefault();
-      fitAll(true);
-      return;
-    }
-
-    if (!mod && !e.altKey) {
-      for (const [letter, tool] of TOOL_KEYS) {
-        if (matchesShortcutKey(e, letter, `Key${letter.toUpperCase()}`)) {
-          e.preventDefault();
-          if (!e.repeat) setTool(tool);
-          return;
-        }
-      }
-      if (e.code === "Space" && !state.spaceDown) {
-        e.preventDefault();
+    if (shift && e.code === "Digit1") return () => fitAll(true);
+    if (shift && e.code === "Digit2") return fitSelection;
+    if (e.code === "Space") {
+      return () => {
         state.spaceDown = true;
         updateViewportCursor();
-        return;
-      }
-      if (
-        e.key === "Delete" ||
-        e.key === "Backspace" ||
-        e.code === "Delete" ||
-        e.code === "Backspace"
-      ) {
-        if (state.edit.cardId) {
-          return;
-        }
-        e.preventDefault();
-        if (!e.repeat) {
-          deleteSelectedCards();
-        }
-      }
+      };
     }
+    if (e.key === "Enter") {
+      if (editing) return el ? () => openElementText() : null;
+      const card = state.selectedIds.size === 1 ? getCard(Array.from(state.selectedIds)[0]) : null;
+      return card ? () => openCard(card) : null;
+    }
+    if (e.key === "Delete" || e.key === "Backspace") return editing ? deleteElement : deleteSelectedCards;
+    if (editing && el && isKey("m")) return pinNote;
+    for (const [letter, tool] of TOOL_KEYS) {
+      if (isKey(letter)) return () => setTool(tool);
+    }
+    return null;
+  }
+
+  function selectAll() {
+    if (state.edit.cardId) return;
+    state.selectedIds = new Set(state.cards.filter((card) => !isNewCard(card.id)).map((card) => card.id));
+    updateCardsSelectionAndModeClasses();
+    renderEdges();
+    syncSelectionToServer();
   }
 
   function onKeyUp(e) {
@@ -4463,17 +5768,9 @@
   function bindEvents() {
     // Auth
     dom.authForm.addEventListener("submit", onAuthSubmit);
-    dom.btnSignout.addEventListener("click", onSignOut);
 
     // Top-left HUD
-    dom.projectSelect.addEventListener("change", () => {
-      const next = dom.projectSelect.value;
-      focusViewport();
-      if (next && next !== state.project) {
-        switchProject(next, { fit: true });
-      }
-    });
-    dom.btnNewProject.addEventListener("click", () => openModal("project"));
+    dom.btnBoards.addEventListener("click", () => openMenu("boards"));
     dom.modePill.addEventListener("click", () => {
       if (state.edit.cardId) exitArtboardEdit();
       focusViewport();
@@ -4481,12 +5778,22 @@
 
     // Top-right HUD
     dom.btnNewSlide.addEventListener("click", () => openModal("slide"));
-    dom.btnPdf.addEventListener("click", () => {
-      openModal("pdf");
-    });
+    dom.btnPdf.addEventListener("click", () => openMenu("pdf"));
+    for (const btn of dom.pdfMenu.querySelectorAll("[data-pdf]")) {
+      btn.addEventListener("click", () => exportPdf(btn.dataset.pdf));
+    }
+    for (const btn of dom.pdfScope.children) {
+      btn.addEventListener("click", () => {
+        state.pdfSelectedOnly = btn.dataset.scope === "selected";
+        renderPdfMenu();
+      });
+    }
     dom.btnTheme.addEventListener("click", () => {
-      applyTheme(state.theme === "dark" ? "light" : "dark");
+      toggleTheme();
       focusViewport();
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (state.menu && !e.target.closest(".popover, #btn-boards, #btn-pdf")) closeMenu();
     });
 
     // Bottom-left Toast
@@ -4522,13 +5829,11 @@
 
     // Bottom-right Zoom Pill
     dom.btnZoomOut.addEventListener("click", () => {
-      const rect = dom.viewport.getBoundingClientRect();
-      zoomAroundScreenPoint(1 / 1.25, rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+      zoomBy(1 / ZOOM_STEP);
       focusViewport();
     });
     dom.btnZoomIn.addEventListener("click", () => {
-      const rect = dom.viewport.getBoundingClientRect();
-      zoomAroundScreenPoint(1.25, rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+      zoomBy(ZOOM_STEP);
       focusViewport();
     });
     dom.btnZoomReset.addEventListener("click", () => {
@@ -4539,28 +5844,27 @@
       fitAll(true);
       focusViewport();
     });
+    for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) {
+      dom.minimap.addEventListener(type, onMapPointer);
+    }
 
     // Inspector
     dom.btnInspClose.addEventListener("click", () => exitArtboardEdit());
-    dom.btnInspDuplicateEmpty.addEventListener("click", duplicateActiveArtboard);
-    dom.btnInspDuplicate.addEventListener("click", duplicateActiveArtboard);
-    dom.btnInspEditText.addEventListener("click", openEditElementTextModal);
-    dom.btnInspFontDec.addEventListener("click", () => adjustSelectedFontSize(-2));
-    dom.btnInspFontInc.addEventListener("click", () => adjustSelectedFontSize(2));
-    dom.btnInspHide.addEventListener("click", () =>
-      patchSelectedElement({ visible: false }, "Hidden element")
-    );
-    dom.btnInspPin.addEventListener("click", openPinAgentModal);
+    // A press on a button of the inspector must not end the typing before its click counts.
+    const inspectorButtons = [
+      [dom.btnInspDuplicate, duplicateActiveArtboard],
+      [dom.btnInspEditText, openElementText],
+      [dom.btnInspFontDec, () => stepFont(false)],
+      [dom.btnInspFontInc, () => stepFont(true)],
+      [dom.btnInspHide, hideElement],
+      [dom.btnInspCopy, copyElementRef],
+      [dom.btnInspPin, pinNote],
+    ];
+    for (const [btn, run] of inspectorButtons) btn.addEventListener("click", run);
 
     dom.inspSelector.addEventListener("click", () => {
       const text = dom.inspSelector.textContent;
-      if (!text) return;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard
-          .writeText(text)
-          .then(() => showToast("Copied selector"))
-          .catch(() => showToast("Copied"));
-      }
+      if (text) copyText(text, "Copied selector");
     });
 
     dom.btnDiagOverflows.addEventListener("click", () => {
@@ -4588,13 +5892,17 @@
     }
     dom.formProject.addEventListener("submit", onProjectFormSubmit);
     dom.formSlide.addEventListener("submit", onSlideFormSubmit);
-    dom.formText.addEventListener("submit", onTextFormSubmit);
-    if (dom.formPdf) dom.formPdf.addEventListener("submit", onPdfFormSubmit);
-    dom.inputTextValue.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        dom.formText.requestSubmit();
-      }
+
+    // All boards
+    dom.homeBack.addEventListener("click", closeHome);
+    dom.homeNew.addEventListener("click", () => openModal("project"));
+    dom.homeTheme.addEventListener("click", toggleTheme);
+    dom.homeConnect.addEventListener("click", () =>
+      copyText(connectMessage(), "Copied. Paste it into your agent's chat.")
+    );
+    dom.homeFilter.addEventListener("input", () => {
+      state.home.selected = 0;
+      renderHome();
     });
 
     // Canvas Viewport Input
@@ -4602,6 +5910,7 @@
     dom.viewport.addEventListener("pointermove", onViewportPointerMove);
     dom.viewport.addEventListener("pointerup", onViewportPointerUp);
     dom.viewport.addEventListener("pointercancel", onViewportPointerUp);
+    dom.viewport.addEventListener("pointerleave", () => state.gesture || setHoveredCard(null));
     dom.viewport.addEventListener("wheel", onViewportWheel, { passive: false });
 
     // Keyboard & Window
@@ -4612,7 +5921,7 @@
       state.activePointers.clear();
       updateViewportCursor();
     });
-    window.addEventListener("resize", () => applyCamera());
+    window.addEventListener("resize", layoutHud);
 
     // Save health
     dom.saveBannerRetry.addEventListener("click", () => {
@@ -4625,6 +5934,9 @@
     dom.saveBannerCopy.addEventListener("click", copyUnsavedLayout);
     dom.saveBannerDiscard.addEventListener("click", dismissSaveHealth);
     window.addEventListener("pagehide", () => {
+      closeTyping();
+      flushCardNudge();
+      flushNudge();
       // A stroke drawn a moment ago may not have reached the server: the next visit looks.
       const sent = Array.from(state.adding.values()).filter((entry) => !entry.card);
       if (sent.length > 0) persistUnsaved(sent.map(({ id, add, at }) => ({ id, add, at })));
@@ -4652,7 +5964,7 @@
     }
 
     applyTheme(state.theme);
-    applyCamera();
+    layoutHud();
     bindEvents();
     checkAuthAndBoot();
   }
