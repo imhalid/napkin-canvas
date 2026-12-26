@@ -275,6 +275,7 @@ pub fn Board.update_card(mut b: Board, patch: CardUpdate, agent: Option<str>) ->
     if patch.h is .Some(value) { card.h = value }
     if patch.title is .Some(value) { card.title = .Some(value.clone()) }
     if patch.text is .Some(value) { card.text = .Some(value.clone()) }
+    if card.title != b.cards[index].title || card.text != b.cards[index].text { ask_again(mut card, agent) }
     if patch.html_path is .Some(value) { card.html_path = .Some(value.clone()) }
     if patch.viewport is .Some(value) { card.viewport = .Some(value) }
     if patch.order is .Some(value) { card.order = .Some(value) }

@@ -134,6 +134,10 @@ pub struct ElementPin {
     pub text_span: Option<ByteSpan> = .None,
     /// Element bounding box in artboard viewport pixels.
     pub rect: Rect,
+    /// The part of the artboard the note is about, in the same pixels, when the person framed one
+    /// by hand; the element is then the smallest that holds all of it.
+    @std.Json(omit_empty)
+    pub mark: Option<Rect> = .None,
 }
 
 /// A single item on the infinite canvas.
@@ -488,6 +492,9 @@ pub struct MentionTarget {
 @std.Json(rename_all: "camelCase")
 pub struct Mention {
     pub card_id: str,
+    /// What the person calls the note, such as `1A-2`: the second note on artboard `1A`.
+    @std.Json(omit_empty)
+    pub code: Option<str> = .None,
     pub agent: str,
     @std.Json(omit_empty)
     pub title: Option<str> = .None,

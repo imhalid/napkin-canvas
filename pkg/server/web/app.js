@@ -83,6 +83,7 @@
     ["m", "marker"],
     ["e", "eraser"],
     ["s", "shape"],
+    ["k", "annotate"],
   ];
   const INK_MIN_STEP = 2; // screen px between recorded points
   const INK_MAX_POINTS = 10000; // a longer stroke goes on as a new card
@@ -156,7 +157,7 @@
     hasFittedProject: false,
     edit: noEdit(),
     modal: null, // "project" | "slide"
-    menu: null, // "boards" | "pdf"
+    menu: null, // a key of MENUS
     home: { selected: 0, pictures: new Map() }, // pictures: board -> its first artboards
     pdfSelectedOnly: false,
     sse: null,
@@ -181,6 +182,14 @@
     boardQueue: Promise.resolve(), // additions, deletions and undo reach the server in order
     textEdit: null, // the card that is typed into
     typedCard: null, // a new card that only this screen has until its text is typed
+    marks: [], // notes on slides: { card, host, replies }
+    markIds: new Set(), // the cards of those
+    markDom: new Map(),
+    mark: null, // the one that is open: { id }, or { draft } for one not saved yet
+    hoverMarkId: null,
+    aim: null, // the element a click with the Annotate tool would mark
+    aimAt: null, // the last move of the pointer with that tool
+    inspects: new Map(), // artboard id -> { revision, data } as the renderer sees it
     nudge: null, // cards moved with the arrow keys and not yet saved
     saving: new Map(), // id -> what is on its way to the server
     sources: new Map(), // id -> { revision, text } of an artboard's file, to take changes back
@@ -213,7 +222,6 @@
     layerAreas: document.getElementById("layer-areas"),
     layerEdges: document.getElementById("layer-edges"),
     edgesGroup: document.getElementById("edges-group"),
-    pinLeaderGroup: document.getElementById("pin-leader-group"),
     layerCards: document.getElementById("layer-cards"),
     layerDraft: document.getElementById("layer-draft"),
     layerEdit: document.getElementById("layer-edit"),
@@ -296,6 +304,20 @@
     btnInspDuplicate: document.getElementById("btn-insp-duplicate"),
     btnInspCopy: document.getElementById("btn-insp-copy"),
     btnInspPin: document.getElementById("btn-insp-pin"),
+    marks: document.getElementById("marks"),
+    markBubble: document.getElementById("mark-bubble"),
+    markWhere: document.getElementById("mark-where"),
+    markText: document.getElementById("mark-text"),
+    markReplies: document.getElementById("mark-replies"),
+    markStatus: document.getElementById("mark-status"),
+    btnMarkDelete: document.getElementById("btn-mark-delete"),
+    btnMarkSave: document.getElementById("btn-mark-save"),
+    btnNotes: document.getElementById("btn-notes"),
+    notesCount: document.getElementById("notes-count"),
+    notesMenu: document.getElementById("notes-menu"),
+    notesList: document.getElementById("notes-list"),
+    btnNotesCopy: document.getElementById("btn-notes-copy"),
+    btnNotesClear: document.getElementById("btn-notes-clear"),
 
     modalBackdrop: document.getElementById("modal-backdrop"),
     modalProject: document.getElementById("modal-project"),
@@ -1239,7 +1261,10 @@
       for (const node of state.cursorDom.values()) node.remove();
       state.cursorDom.clear();
       dom.edgesGroup.textContent = "";
-      dom.pinLeaderGroup.textContent = "";
+      for (const btn of state.markDom.values()) btn.remove();
+      state.markDom.clear();
+      state.inspects.clear();
+      state.marks = [];
       state.cards = [];
       state.edges = [];
       state.areas = [];
@@ -1580,7 +1605,7 @@
   }
 
   function fitAll(animate = true) {
-    const target = computeFitCamera(state.cards);
+    const target = computeFitCamera(shownCards());
     if (animate) {
       animateCameraTo(target, 280);
     } else {
@@ -1767,6 +1792,7 @@
   function renderBoard() {
     const seen = new Set();
     let artboardTotal = 0;
+    findMarks();
 
     for (const card of state.cards) {
       seen.add(card.id);
@@ -1785,7 +1811,7 @@
       }
 
       placeCard(el, cardLiveRect(card));
-      el.classList.toggle("is-hidden", state.erasingIds.has(card.id));
+      el.classList.toggle("is-hidden", state.erasingIds.has(card.id) || state.markIds.has(card.id));
 
       updateCardContent(el, card);
     }
@@ -1804,7 +1830,9 @@
     updateCardsSelectionAndModeClasses();
     updateCardsPresenceChrome();
     renderEdges();
-    renderEditOverlay();
+    renderOverlay();
+    renderNotesButton();
+    if (state.mark) renderMarkBubble();
   }
 
   function placeCard(el, r) {
@@ -2197,23 +2225,10 @@
     return live || { x: card.x, y: card.y, w: card.w, h: card.h };
   }
 
-  function pinWorldPoint(pin) {
-    const ab = getCard(pin.artboardId);
-    if (!ab || !pin.rect) return null;
-    const r = cardLiveRect(ab);
-    const vp = ab.viewport || [1920, 1080];
-    const sx = r.w / Math.max(vp[0] || 1920, 1);
-    const sy = r.h / Math.max(vp[1] || 1080, 1);
-    return {
-      x: r.x + (pin.rect.x + pin.rect.w * 0.5) * sx,
-      y: r.y + (pin.rect.y + pin.rect.h * 0.5) * sy,
-    };
-  }
-
   function renderEdges() {
     dom.edgesGroup.textContent = "";
     const byId = new Map();
-    for (const c of state.cards) byId.set(c.id, cardLiveRect(c));
+    for (const c of shownCards()) byId.set(c.id, cardLiveRect(c));
 
     // Wires that leave one card fan out, from the highest target down.
     const fans = new Map();
@@ -2232,36 +2247,6 @@
         path.setAttribute("d", wirePath(byId.get(from), byId.get(to), i - (targets.length - 1) / 2, targets.length));
         dom.edgesGroup.appendChild(path);
       });
-    }
-
-    // Pin leader line when a pinned note is selected
-    dom.pinLeaderGroup.textContent = "";
-    for (const selId of state.selectedIds) {
-      const note = getCard(selId);
-      if (!note || !note.pin) continue;
-      const target = pinWorldPoint(note.pin);
-      if (!target) continue;
-      const nr = cardLiveRect(note);
-      const ncx = nr.x + nr.w * 0.5;
-      const ncy = nr.y + nr.h * 0.5;
-      const startX = target.x < ncx ? nr.x : nr.x + nr.w;
-      const startY = ncy;
-      const midX = (startX + target.x) * 0.5;
-
-      const leader = document.createElementNS(SVG_NS, "path");
-      leader.setAttribute("class", "pin-leader-path");
-      leader.setAttribute(
-        "d",
-        `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${midX.toFixed(1)} ${startY.toFixed(1)}, ${midX.toFixed(1)} ${target.y.toFixed(1)}, ${target.x.toFixed(1)} ${target.y.toFixed(1)}`
-      );
-      dom.pinLeaderGroup.appendChild(leader);
-
-      const dot = document.createElementNS(SVG_NS, "circle");
-      dot.setAttribute("class", "pin-leader-dot");
-      dot.setAttribute("cx", target.x.toFixed(1));
-      dot.setAttribute("cy", target.y.toFixed(1));
-      dot.setAttribute("r", "6");
-      dom.pinLeaderGroup.appendChild(dot);
     }
   }
 
@@ -2425,7 +2410,7 @@
 
     updateCardsSelectionAndModeClasses();
     renderInspector();
-    renderEditOverlay();
+    renderOverlay();
     syncSelectionToServer();
 
     // Frame artboard nicely if zoomed far out or partially offscreen
@@ -2477,7 +2462,7 @@
       }
       state.edit.hoverEl = null;
       renderInspector();
-      renderEditOverlay();
+      renderOverlay();
     } catch (err) {
       if (state.edit.cardId === cardId) {
         showToast(err.message || "Failed to inspect artboard", { color: "var(--danger)" });
@@ -2503,8 +2488,10 @@
     const inspect = state.edit.inspect;
     if (!cardId || !inspect || !Array.isArray(inspect.elements)) return null;
     const card = getCard(cardId);
-    if (!card) return null;
+    return card && elementAt(card, inspect, clientX, clientY);
+  }
 
+  function elementAt(card, inspect, clientX, clientY) {
     const world = screenToWorld(clientX, clientY);
     if (
       world.x < card.x ||
@@ -2542,34 +2529,6 @@
       }
     }
     return best || fallback;
-  }
-
-  function renderEditOverlay() {
-    for (const dot of dom.layerEdit.querySelectorAll(".pin-dot")) dot.remove();
-    renderOverlay();
-    const cardId = state.edit.cardId;
-    if (!cardId) return;
-
-    // ElementPin markers for notes pinned to this artboard
-    for (const c of state.cards) {
-      if (!c.pin || c.pin.artboardId !== cardId) continue;
-      const pt = pinWorldPoint(c.pin);
-      if (!pt) continue;
-      const dot = document.createElement("button");
-      dot.type = "button";
-      dot.className = "pin-dot";
-      dot.style.left = `${pt.x}px`;
-      dot.style.top = `${pt.y}px`;
-      dot.title = c.text || `Pinned note (${c.pin.selector})`;
-      dot.addEventListener("pointerdown", (e) => e.stopPropagation());
-      dot.addEventListener("click", (e) => {
-        e.stopPropagation();
-        exitArtboardEdit({ silent: true });
-        selectOnly(c.id, true);
-        focusCard(c.id);
-      });
-      dom.layerEdit.appendChild(dot);
-    }
   }
 
   function renderInspector() {
@@ -2824,6 +2783,7 @@
     if (tool !== "select" && tool !== "hand") exitArtboardEdit();
     state.tool = tool;
     state.hoverCursor = null;
+    state.aim = null;
     setHoveredCard(null);
     for (const btn of dom.toolButtons) {
       const on = btn.dataset.tool === tool;
@@ -3240,7 +3200,7 @@
     g.last = to;
     let found = false;
     for (const card of state.cards) {
-      if (state.erasingIds.has(card.id) || state.adding.has(card.id)) continue;
+      if (state.erasingIds.has(card.id) || state.adding.has(card.id) || state.markIds.has(card.id)) continue;
       for (let i = 0; i <= steps; i += 1) {
         const at = { x: x + ((to.x - x) * i) / steps, y: y + ((to.y - y) * i) / steps };
         if (isTouched(card, at, reach)) {
@@ -3457,7 +3417,11 @@
 
   function deleteCardIds(wanted) {
     flushCardNudge();
-    const ids = wanted.filter((id) => getCard(id) && !state.deletingIds.has(id) && !isNewCard(id));
+    // The notes on a slide go with it, and the answers with a note.
+    const under = state.marks
+      .filter((mark) => wanted.includes(mark.host.id) || wanted.includes(mark.card.id))
+      .flatMap((mark) => [mark.card.id, ...mark.replies.map((reply) => reply.id)]);
+    const ids = Array.from(new Set(wanted.concat(under))).filter((id) => getCard(id) && !state.deletingIds.has(id) && !isNewCard(id));
     if (ids.length === 0) return;
     const step = { type: "delete", ids, cards: [], edges: [] };
     for (const id of ids) state.deletingIds.add(id);
@@ -3467,16 +3431,17 @@
         await deleteCards(step, project);
         if (state.project !== project) return;
         const artboards = step.cards.filter((c) => c.kind === "artboard");
+        const count = step.cards.filter((c) => !under.includes(c.id)).length;
         let msg;
-        if (artboards.length > 0 && artboards.length === step.cards.length) {
+        if (artboards.length > 0 && artboards.length === count) {
           msg =
             artboards.length === 1
               ? `Removed ${cardLabel(artboards[0])} from board (HTML kept)`
               : `Removed ${artboards.length} artboards from board (files kept)`;
         } else if (artboards.length > 0) {
-          msg = `Removed ${step.cards.length} cards from board (HTML kept)`;
+          msg = `Removed ${count} cards from board (HTML kept)`;
         } else {
-          msg = step.cards.length === 1 ? "Deleted card" : `Deleted ${step.cards.length} cards`;
+          msg = count === 0 ? "Deleted note" : count === 1 ? "Deleted card" : `Deleted ${count} cards`;
         }
         showToast(msg);
       } catch (err) {
@@ -3659,6 +3624,7 @@
         if (boxContains(area, { x: card.x + card.w / 2, y: card.y + card.h / 2 })) ids.add(card.id);
       }
     }
+    for (const mark of state.marks) if (ids.has(mark.host.id)) ids.add(mark.card.id);
     return state.cards.filter((card) => ids.has(card.id) && !isNewCard(card.id));
   }
 
@@ -3727,7 +3693,7 @@
     g.to = screenToWorld(e.clientX, e.clientY);
     const box = boxOf(g.from, g.to);
     state.selectedIds = new Set(g.base);
-    for (const card of state.cards) {
+    for (const card of shownCards()) {
       const touched =
         card.x < box.x + box.w && card.x + card.w > box.x && card.y < box.y + box.h && card.y + card.h > box.y;
       const inside =
@@ -3901,6 +3867,7 @@
   function closeTyping(keep = true) {
     closeCardText(keep);
     closeElementText(keep);
+    closeMark(keep);
   }
 
   function isTypedInto(card) {
@@ -4030,15 +3997,14 @@
       state.cards = state.cards.filter((c) => c.id !== t.id);
       state.selectedIds.delete(t.id);
       const typed = keep ? text : "";
-      // A text without letters cannot be seen, and a pinned note with nothing but a tag asks for nothing.
-      if ((t.input.kind === "text" && !typed) || (t.input.pin && onlyTags(typed))) {
+      // A text without letters cannot be seen.
+      if (t.input.kind === "text" && !typed) {
         renderBoard();
         return;
       }
       addCard(Object.assign({}, t.input, size, typed ? { text: typed } : { text: undefined }), {
         select: !state.edit.cardId,
       });
-      if (t.input.pin) showToast("Pinned. Agents that wait for tags have it now.");
       return;
     }
     if (!card) {
@@ -4428,22 +4394,8 @@
     const page = editedPage();
     if (!el || !page) return;
     flushNudge();
-    const box = artboardRectToWorldBox(page.card, [page.w, page.h], el.rect);
-    const size = { w: 240, h: 160 };
-    const at = spotBeside(page.card, box, size.w, size.h);
-    placeTypedCard({
-      kind: "note",
-      text: "@agent ",
-      x: Math.round(at.x),
-      y: Math.round(at.y),
-      w: size.w,
-      h: size.h,
-      exact: true,
-      after: page.card.id,
-      pin: buildElementPin(page.card, state.edit.inspect, el),
-    });
-    reveal(Object.assign({}, at, size));
-    showToast(`Pinned to ${el.tag}${el.line ? `, line ${el.line}` : ""}. Type what to change, then click away.`);
+    closeTyping();
+    writeMark(page.card, state.edit.inspect, el, null);
   }
 
   // ---- typing
@@ -4657,6 +4609,476 @@
   }
 
   // =========================================================================
+  // Notes on slides: a mark on an element or a part of an artboard, and what should change there.
+  // Each is a note that tags an agent and is pinned to its place, so an agent finds it among its
+  // mentions, and the Mac app shows it as a card.
+  // =========================================================================
+
+  const SMALL_SLIDE = 200; // px: on a slide narrower than this a finger covers several elements at once
+  const isDone = (card) => (card.answered || []).length > 0;
+
+  // Which notes are drawn as marks, with their artboards and the answers to them. None of these are
+  // drawn as cards.
+  function findMarks() {
+    const byId = new Map(state.cards.map((card) => [card.id, card]));
+    const marks = new Map();
+    for (const card of state.cards) {
+      const host = (card.kind === "note" || card.kind === "idea") && card.pin && byId.get(card.pin.artboardId);
+      if (host) marks.set(card.id, { card, host, replies: [] });
+    }
+    for (const edge of state.edges) {
+      const mark = marks.get(edge.from);
+      const reply = byId.get(edge.to);
+      if (mark && reply && reply.kind === "note" && !reply.pin) mark.replies.push(reply);
+    }
+    const wasOpen = new Set(state.marks.filter((mark) => !isDone(mark.card)).map((mark) => mark.card.id));
+    state.marks = Array.from(marks.values());
+    state.markIds = new Set(state.marks.flatMap((mark) => [mark.card.id, ...mark.replies.map((reply) => reply.id)]));
+    const done = state.marks.filter((mark) => isDone(mark.card) && wasOpen.has(mark.card.id));
+    if (done.length > 0) {
+      const names = done.map((mark) => mark.card.code || cardLabel(mark.host)).join(", ");
+      showToast(`Done: ${names}`, { agent: done[0].card.picked || "", color: "var(--mark-done)" });
+    }
+    if (state.mark && !openMarkRow()) {
+      closeMark(false);
+      showToast("That note or its slide was deleted while you had it open", { color: "var(--warn)" });
+    }
+    // An element may have moved since it was marked.
+    for (const { card, host } of state.marks) {
+      const had = state.inspects.get(host.id);
+      if (!card.pin.mark && !(had && had.revision === host.revision)) inspectOf(host).catch(() => {});
+    }
+  }
+
+  // The cards that are on the board as cards.
+  function shownCards() {
+    return state.cards.filter((card) => !state.markIds.has(card.id));
+  }
+
+  // The text without the tag that every one of these notes starts with.
+  function markText(card) {
+    return String(card.text || "").replace(/^\s*@agent\b\s*/i, "");
+  }
+
+  function taggedText(text) {
+    const first = /^@([A-Za-z][\w-]*)/.exec(text);
+    const isAgent = first && state.agents.some((a) => a.name && a.name.toLowerCase() === first[1].toLowerCase());
+    return isAgent ? text : `@agent ${text}`;
+  }
+
+  function markNumber(card) {
+    const found = /-(\d+)$/.exec(card.code || "");
+    return found ? Number(found[1]) : 0;
+  }
+
+  function nextMarkCode(host) {
+    const taken = state.marks.filter((mark) => mark.host.id === host.id).map((mark) => markNumber(mark.card));
+    return `${host.code || "S"}-${Math.max(0, ...taken) + 1}`;
+  }
+
+  function markPlace(pin) {
+    const el = pin.selector.split(">").pop().trim() || pin.tag;
+    return pin.mark ? `a part of ${el}` : el;
+  }
+
+  function markInWorld(pin, host) {
+    const at = Object.assign({ viewport: host.viewport }, cardLiveRect(host));
+    const seen = state.inspects.get(host.id);
+    const now = seen && seen.rects && seen.rects.get(pin.selector);
+    return artboardRectToWorldBox(at, host.viewport, pin.mark || now || pin.rect);
+  }
+
+  const markOnScreen = (pin, host) => worldToScreen(markInWorld(pin, host));
+
+  // The note that is open: one on the board, or the one being written.
+  function openMarkRow() {
+    if (!state.mark) return null;
+    const { id, draft } = state.mark;
+    if (!draft) return state.marks.find((mark) => mark.card.id === id) || null;
+    const host = getCard(draft.pin.artboardId);
+    return host && { card: draft, host, replies: [] };
+  }
+
+  // ---- pointing at a place
+
+  function artboardAt(p) {
+    return state.cards.filter((card) => card.kind === "artboard" && boxContains(card, p)).pop() || null;
+  }
+
+  // What the renderer says about an artboard; asked once for every state of its file.
+  function inspectOf(card) {
+    if (state.edit.cardId === card.id && state.edit.inspect) return Promise.resolve(state.edit.inspect);
+    const had = state.inspects.get(card.id);
+    if (had && had.revision === card.revision && !had.failed) return had.data;
+    const entry = {
+      revision: card.revision,
+      data: apiPost("artboard.inspect", { cardId: card.id, limit: 400 }),
+      rects: had && had.rects, // selector -> where the element is
+    };
+    state.inspects.set(card.id, entry);
+    entry.data.then(
+      (data) => {
+        entry.rects = new Map(data.elements.map((el) => [el.selector, el.rect]));
+        renderOverlay();
+      },
+      () => {
+        entry.failed = true; // the next click asks again, drawing the board does not
+      }
+    );
+    return entry.data;
+  }
+
+  // Outlines the element a click would mark.
+  async function aimAt(e) {
+    const { clientX, clientY } = e;
+    const host = artboardAt(screenToWorld(clientX, clientY));
+    state.aimAt = e;
+    let el = null;
+    if (host) {
+      const data = await inspectOf(host).catch(() => null);
+      if (state.aimAt !== e) return;
+      el = data && elementAt(host, data, clientX, clientY);
+    }
+    const aim = el && state.tool === "annotate" && !state.gesture ? { host, el } : null;
+    const same = aim && state.aim && state.aim.host.id === aim.host.id && state.aim.el === aim.el;
+    if (same || (!aim && !state.aim)) return;
+    state.aim = aim;
+    renderOverlay();
+  }
+
+  // The smallest element that holds all of `r`.
+  function elementAround(data, r) {
+    const slack = 4;
+    const holds = (el) =>
+      el.rect.x <= r.x + slack &&
+      el.rect.y <= r.y + slack &&
+      el.rect.x + el.rect.w >= r.x + r.w - slack &&
+      el.rect.y + el.rect.h >= r.y + r.h - slack;
+    const around = data.elements.filter((el) => el.rect && holds(el));
+    around.sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h);
+    return around[0] || data.elements.find((el) => el.tag === "body") || data.elements[0] || null;
+  }
+
+  async function finishMark(g) {
+    const host = getCard(g.hostId);
+    if (!host) {
+      if (!g.wasWriting) showToast("Click something on a slide, or drag over a part of it");
+      return;
+    }
+    if (g.isTouch && !g.moved && host.w * state.camera.z < SMALL_SLIDE) {
+      focusCard(host.id, { accountForInspector: true });
+      showToast("Now tap what you mean, or draw a frame around it");
+      return;
+    }
+    let data;
+    try {
+      data = await inspectOf(host);
+    } catch (err) {
+      showToast(err.message || "The slide could not be read", { color: "var(--danger)" });
+      return;
+    }
+    if (state.tool !== "annotate" || state.mark || !getCard(host.id)) return;
+    let region = null;
+    if (g.moved) {
+      const [vw, vh] = data.viewport || host.viewport || [1920, 1080];
+      const across = (v) => Math.round(clamp((v - host.x) / host.w, 0, 1) * vw);
+      const down = (v) => Math.round(clamp((v - host.y) / host.h, 0, 1) * vh);
+      const box = boxOf({ x: across(g.from.x), y: down(g.from.y) }, { x: across(g.to.x), y: down(g.to.y) });
+      if (box.w >= 4 && box.h >= 4) region = box;
+    }
+    const el = region ? elementAround(data, region) : elementAt(host, data, g.startX, g.startY);
+    if (el) writeMark(host, data, el, region);
+    else showToast("There is nothing to mark here");
+  }
+
+  // ---- writing one
+
+  function writeMark(host, data, el, region) {
+    const pin = buildElementPin(host, data, el);
+    if (region) pin.mark = region;
+    showMark({ draft: { id: "draft", code: nextMarkCode(host), pin, text: "" } });
+  }
+
+  function openMark(id) {
+    closeTyping();
+    closeMenu();
+    if (!isNewCard(id)) showMark({ id });
+  }
+
+  function showMark(mark) {
+    state.mark = mark;
+    state.aim = null;
+    const row = openMarkRow();
+    if (!row) {
+      state.mark = null;
+      return;
+    }
+    dom.markText.value = markText(row.card);
+    dom.markBubble.classList.remove("is-hidden");
+    hideToast();
+    renderMarkBubble();
+    renderOverlay();
+    // On a phone the bubble and the keyboard cover the lower part.
+    if (window.innerWidth <= 720) reveal(markInWorld(row.card.pin, row.host), 0.4);
+    dom.markText.focus({ preventScroll: true });
+    dom.markText.setSelectionRange(dom.markText.value.length, dom.markText.value.length);
+  }
+
+  function closeMark(keep = true) {
+    const row = openMarkRow();
+    const wasOpen = Boolean(state.mark);
+    const text = dom.markText.value.trim();
+    state.mark = null;
+    if (!wasOpen) return false;
+    dom.markBubble.classList.add("is-hidden");
+    if (row && keep && text && text !== markText(row.card)) {
+      if (row.card.id === "draft") addMark(row, text);
+      else patchMark(row.card, text);
+    }
+    renderOverlay();
+    focusViewport();
+    return true;
+  }
+
+  function addMark({ card, host }, text) {
+    const size = { w: 240, h: 160 };
+    const box = artboardRectToWorldBox(host, host.viewport, card.pin.mark || card.pin.rect);
+    const at = spotBeside(host, box, size.w, size.h);
+    addCard({
+      kind: "note",
+      text: taggedText(text),
+      code: card.code,
+      x: Math.round(at.x),
+      y: Math.round(at.y),
+      w: size.w,
+      h: size.h,
+      exact: true,
+      after: host.id,
+      pin: card.pin,
+    });
+    showToast(`Noted as ${card.code}. In your chat, say that you marked it on the board`);
+  }
+
+  function patchMark(card, text) {
+    const step = {
+      type: "patch",
+      before: [{ id: card.id, patch: { text: card.text || "" } }],
+      after: [{ id: card.id, patch: { text: taggedText(text) } }],
+    };
+    pushStep(step);
+    applyPatches(step.after);
+  }
+
+  function deleteOpenMark() {
+    const id = state.mark && state.mark.id;
+    closeMark(false);
+    if (id) deleteCardIds([id]);
+  }
+
+  function onMarkKey(e) {
+    e.stopPropagation();
+    if (e.isComposing) return;
+    // On a touch keyboard there is no Shift+Enter for a new line.
+    const isTouch = window.matchMedia("(pointer: coarse)").matches;
+    const saves = e.key === "Enter" && (e.metaKey || e.ctrlKey || (!e.shiftKey && !isTouch));
+    if (!saves && e.key !== "Escape") return;
+    e.preventDefault();
+    closeMark(!(e.key === "Escape" && e.shiftKey));
+  }
+
+  // ---- drawing them
+
+  // Everything in the bubble but the text, which is the person's while it is open.
+  function renderMarkBubble() {
+    const row = openMarkRow();
+    if (!row) return;
+    const { card, replies } = row;
+    dom.markWhere.textContent = [card.code, markPlace(card.pin)].filter(Boolean).join(" · ");
+    dom.markWhere.title = `${basename(card.pin.file)}:${card.pin.line} ${card.pin.selector}`;
+    dom.markReplies.textContent = "";
+    for (const reply of replies) {
+      const item = make("div", "mark-reply");
+      item.append(make("strong", "", reply.updatedBy || "Agent"), document.createTextNode(` ${reply.text || ""}`));
+      dom.markReplies.appendChild(item);
+    }
+    const isDraft = card.id === "draft";
+    dom.markStatus.textContent = isDraft ? "" : markStatus(card);
+    dom.markStatus.dataset.state = markState(card);
+    dom.btnMarkDelete.title = isDraft ? "Drop it (Shift+Esc)" : "Delete this note";
+    dom.btnMarkDelete.setAttribute("aria-label", dom.btnMarkDelete.title);
+    placeMarkBubble();
+  }
+
+  function markState(card) {
+    return isDone(card) ? "done" : card.picked ? "busy" : "open";
+  }
+
+  function markStatus(card) {
+    if (isDone(card)) return `Done${card.picked ? ` by ${card.picked}` : ""}. Change the text to ask again`;
+    return card.picked ? `${card.picked} has it` : "Open";
+  }
+
+  function placeMarkBubble() {
+    const row = openMarkRow();
+    if (!row) return;
+    const { style } = dom.markBubble;
+    if (window.innerWidth <= 720) {
+      style.left = style.top = ""; // a sheet at the bottom
+      return;
+    }
+    const r = markOnScreen(row.card.pin, row.host);
+    const view = dom.viewport.getBoundingClientRect();
+    const [w, h, gap] = [dom.markBubble.offsetWidth, dom.markBubble.offsetHeight, 16];
+    const [left, top, right, bottom] = [12, 60, view.width - (state.edit.cardId ? 296 : 12), view.height - 72];
+    const spots = [
+      [r.x + r.w + gap, r.y],
+      [r.x - w - gap, r.y],
+      [r.x, r.y + r.h + gap],
+      [r.x, r.y - h - gap],
+    ];
+    const fits = ([x, y]) => x >= left && y >= top && x + w <= right && y + h <= bottom;
+    const [x, y] = spots.find(fits) || [r.x + gap, r.y + r.h + gap];
+    style.left = `${n1(clamp(x, left, Math.max(right - w, left)))}px`;
+    style.top = `${n1(clamp(y, top, Math.max(bottom - h, top)))}px`;
+  }
+
+  function markOverlay() {
+    let svg = "";
+    const g = state.gesture;
+    const open = openMarkRow();
+    for (const { card, host } of visibleMarks()) {
+      const on = (open && open.card.id === card.id) || state.hoverMarkId === card.id;
+      if (!on && !card.pin.mark) continue;
+      svg += svgRect(`ov-mark is-${markState(card)}${on ? " is-on" : ""}`, markOnScreen(card.pin, host), 1, 4);
+    }
+    if (g && g.type === "mark" && g.moved && g.hostId) {
+      svg += svgRect("ov-mark is-open is-on", worldToScreen(boxOf(g.from, g.to)), 0, 4);
+    } else if (state.aim && !g) {
+      const { host, el } = state.aim;
+      const r = markOnScreen({ rect: el.rect }, host);
+      svg += svgRect("ov-element-hover", r);
+      elementChip(formatElShort(el), r, worldToScreen(cardLiveRect(host)), false);
+    }
+    return svg;
+  }
+
+  function visibleMarks() {
+    const only = state.edit.cardId;
+    const open = openMarkRow();
+    const rows = open && open.card.id === "draft" ? state.marks.concat(open) : state.marks;
+    return rows.filter(({ host }) => (!only || host.id === only) && !state.erasingIds.has(host.id));
+  }
+
+  function renderMarks() {
+    const seen = new Set();
+    const taken = new Map();
+    for (const { card, host } of visibleMarks()) {
+      seen.add(card.id);
+      let btn = state.markDom.get(card.id);
+      if (!btn) {
+        btn = make("button", "mark");
+        btn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        btn.addEventListener("click", () => card.id !== "draft" && openMark(btn.dataset.id));
+        for (const type of ["pointerenter", "pointerleave"]) {
+          btn.addEventListener(type, () => {
+            state.hoverMarkId = type === "pointerenter" ? btn.dataset.id : null;
+            renderOverlay();
+          });
+        }
+        btn.dataset.id = card.id;
+        state.markDom.set(card.id, btn);
+        dom.marks.appendChild(btn);
+      }
+      const look = markState(card);
+      const label = look === "done" ? "✓" : String(markNumber(card) || "•");
+      if (btn.textContent !== label) btn.textContent = label;
+      btn.dataset.state = look;
+      btn.title = `${card.code || ""} ${markText(card)}`.trim();
+      btn.setAttribute("aria-label", `Note ${card.code || ""}: ${markText(card)}`);
+      // Marks that begin at one place stand side by side.
+      const r = markOnScreen(card.pin, host);
+      const key = `${Math.round(r.x / 8)} ${Math.round(r.y / 8)}`;
+      const nth = taken.get(key) || 0;
+      taken.set(key, nth + 1);
+      btn.style.transform = `translate(${n1(r.x + nth * 24)}px, ${n1(r.y)}px)`;
+    }
+    for (const [id, btn] of state.markDom) {
+      if (seen.has(id)) continue;
+      btn.remove();
+      state.markDom.delete(id);
+      if (state.hoverMarkId === id) state.hoverMarkId = null;
+    }
+    placeMarkBubble();
+  }
+
+  // ---- the list of them
+
+  function renderNotesButton() {
+    const open = state.marks.filter((mark) => !isDone(mark.card)).length;
+    dom.btnNotes.classList.toggle("is-hidden", state.marks.length === 0);
+    dom.app.classList.toggle("has-notes", state.marks.length > 0);
+    dom.notesCount.textContent = open > 0 ? String(open) : "✓";
+    dom.notesCount.classList.toggle("is-done", open === 0);
+    if (state.marks.length === 0 && state.menu === "notes") closeMenu();
+    else if (state.menu === "notes") renderNotesMenu();
+  }
+
+  function renderNotesMenu() {
+    dom.notesList.textContent = "";
+    const rank = { open: 0, busy: 1, done: 2 };
+    const rows = state.marks.slice().sort((a, b) => rank[markState(a.card)] - rank[markState(b.card)]);
+    for (const { card, host, replies } of rows) {
+      const row = make("button", "menu-row note-row");
+      const badge = make("span", "mark", isDone(card) ? "✓" : String(markNumber(card) || "•"));
+      badge.dataset.state = markState(card);
+      const last = replies[replies.length - 1];
+      const where = `${card.code || host.code || cardLabel(host)} · ${markPlace(card.pin)}`;
+      row.append(
+        badge,
+        make("span", "menu-row-title", markText(card)),
+        make("span", "menu-row-detail", last ? `${last.updatedBy || "Agent"}: ${last.text}` : where)
+      );
+      row.addEventListener("click", () => goToMark(card.id));
+      dom.notesList.appendChild(row);
+    }
+    const done = rows.filter((mark) => isDone(mark.card)).length;
+    dom.btnNotesCopy.classList.toggle("is-hidden", done === rows.length);
+    dom.btnNotesClear.classList.toggle("is-hidden", done === 0);
+    dom.btnNotesClear.textContent = `Clear done (${done})`;
+  }
+
+  function goToMark(id) {
+    const mark = state.marks.find((m) => m.card.id === id);
+    closeMenu();
+    if (!mark) return;
+    if (!state.edit.cardId) focusCard(mark.host.id, { accountForInspector: window.innerWidth <= 720 });
+    else if (state.edit.cardId !== mark.host.id) exitArtboardEdit();
+    openMark(id);
+  }
+
+  function clearDoneMarks() {
+    closeMenu();
+    deleteCardIds(state.marks.filter((mark) => isDone(mark.card)).map((mark) => mark.card.id));
+  }
+
+  // For an agent that is not connected to the board, or to say it in one go.
+  function copyMarks() {
+    const open = state.marks.filter((mark) => !isDone(mark.card));
+    const lines = open.map(({ card, host }) => {
+      const { pin } = card;
+      const where = [`${basename(host.htmlPath || pin.file)}:${pin.line}`, pin.selector];
+      if (pin.mark) where.push(`the part at x ${pin.mark.x}, y ${pin.mark.y}, ${pin.mark.w}×${pin.mark.h} px`);
+      return `- ${card.code || host.code || ""}: ${markText(card)}\n  (${where.join(", ")})`;
+    });
+    closeMenu();
+    copyText(
+      `Please do my notes on the board "${state.project}" at ${window.location.origin}:\n\n${lines.join("\n")}\n\n` +
+        "If you are connected to the board, its mentions tool has them too: call mention_done for each when it is done.",
+      open.length === 1 ? "Copied the note" : `Copied ${open.length} notes`
+    );
+  }
+
+  // =========================================================================
   // Around the board: what is drawn in screen pixels, the map, the menus
   // =========================================================================
 
@@ -4706,7 +5128,8 @@
     if (g && g.type === "marquee") svg += svgRect("ov-marquee", worldToScreen(boxOf(g.from, g.to)));
     if (g && g.type === "area" && g.moved) svg += svgRect("ov-area", worldToScreen(boxOf(g.from, g.to)), 0, 14);
     if (g && g.type === "connect") svg += draftWire(g);
-    dom.overlaySvg.innerHTML = svg;
+    dom.overlaySvg.innerHTML = svg + markOverlay();
+    renderMarks();
   }
 
   function boxOf(a, b) {
@@ -4752,7 +5175,7 @@
   }
 
   function mapProjection(width, height) {
-    const all = boundsOf(state.cards.map(cardLiveRect).concat(visibleWorldRect()));
+    const all = boundsOf(shownCards().map(cardLiveRect).concat(visibleWorldRect()));
     const pad = Math.max(all.w, all.h) * 0.04;
     const [w, h] = [all.w + pad * 2, all.h + pad * 2];
     const k = Math.min((width - 16) / w, (height - 16) / h);
@@ -4795,8 +5218,9 @@
       ["note", "--text-muted", 0.4],
       ["idea", "--idea-border", 1],
     ];
+    const cards = shownCards();
     for (const [kind, name, alpha] of looks) {
-      for (const card of state.cards) {
+      for (const card of cards) {
         if (card.kind !== kind) continue;
         const on = kind === "artboard" && state.selectedIds.has(card.id);
         fill(card, on ? "--selection" : name, on ? 1 : alpha);
@@ -4844,26 +5268,38 @@
 
   // ---- menus
 
+  const MENUS = {
+    boards: ["boardsMenu", "btnBoards"],
+    notes: ["notesMenu", "btnNotes"],
+    pdf: ["pdfMenu", "btnPdf"],
+  };
+
   function openMenu(name) {
     const was = state.menu;
     closeMenu();
+    closeMark();
     if (was === name) return;
     state.menu = name;
     if (name === "boards") {
       renderBoardsMenu();
       loadProjects().then(() => state.menu === "boards" && renderBoardsMenu());
+    } else if (name === "notes") {
+      renderNotesMenu();
     } else {
       renderPdfMenu();
     }
-    dom[`${name}Menu`].classList.remove("is-hidden");
-    dom[name === "boards" ? "btnBoards" : "btnPdf"].setAttribute("aria-expanded", "true");
+    const [menu, btn] = MENUS[name];
+    dom[menu].classList.remove("is-hidden");
+    dom[btn].setAttribute("aria-expanded", "true");
   }
 
   function closeMenu() {
     if (!state.menu) return false;
     state.menu = null;
-    for (const menu of [dom.boardsMenu, dom.pdfMenu]) menu.classList.add("is-hidden");
-    for (const btn of [dom.btnBoards, dom.btnPdf]) btn.setAttribute("aria-expanded", "false");
+    for (const [menu, btn] of Object.values(MENUS)) {
+      dom[menu].classList.add("is-hidden");
+      dom[btn].setAttribute("aria-expanded", "false");
+    }
     return true;
   }
 
@@ -5264,15 +5700,16 @@ The board I have open is the project "${state.project}": name it on every call. 
     }
     if (state.activePointers.size > 2) return;
 
+    const wasWriting = Boolean(state.mark);
     closeTyping();
     flushCardNudge();
     // Focus viewport and clear stale HUD focus so keyboard shortcuts work cleanly
     focusViewport();
-    startGesture(e);
+    startGesture(e, wasWriting);
     updateViewportCursor();
   }
 
-  function startGesture(e) {
+  function startGesture(e, wasWriting) {
     const isTouch = e.pointerType === "touch";
     const press = (type, more) => {
       state.gesture = Object.assign(
@@ -5308,6 +5745,14 @@ The board I have open is the project "${state.project}": name it on every call. 
     }
 
     const world = screenToWorld(e.clientX, e.clientY);
+    if (state.tool === "annotate") {
+      const host = artboardAt(world);
+      // The mouse events that follow a tap would take the focus from the note it opens.
+      e.preventDefault();
+      press("mark", { hostId: host && host.id, from: world, to: world, wasWriting });
+      if (host) inspectOf(host).catch(() => {});
+      return;
+    }
     if (PLACE_TOOLS.has(state.tool)) {
       press("place", { tool: state.tool, at: world });
       return;
@@ -5396,7 +5841,7 @@ The board I have open is the project "${state.project}": name it on every call. 
       showLiveCards(g);
     } else if (g.type === "marquee") {
       moveMarquee(g, e);
-    } else if (g.type === "area") {
+    } else if (g.type === "area" || (g.type === "mark" && g.hostId)) {
       g.to = screenToWorld(e.clientX, e.clientY);
       renderOverlay();
     } else if (g.type === "connect") {
@@ -5439,6 +5884,8 @@ The board I have open is the project "${state.project}": name it on every call. 
       const card = edge || isPort ? null : cardAt(e);
       state.hoverCursor = edge ? edgeCursor(edge) : isPort ? "crosshair" : null;
       setHoveredCard(card ? card.id : null);
+    } else if (state.tool === "annotate") {
+      aimAt(e);
     }
     updateViewportCursor();
   }
@@ -5522,6 +5969,9 @@ The board I have open is the project "${state.project}": name it on every call. 
         break;
       case "area":
         placeArea(g);
+        break;
+      case "mark":
+        if (!g.trail) finishMark(g);
         break;
       case "connect":
         clearTarget(g);
@@ -5675,7 +6125,7 @@ The board I have open is the project "${state.project}": name it on every call. 
 
   // Esc: one thing at a time.
   function stepBack() {
-    if (closeMenu() || cancelGesture()) return;
+    if (closeMenu() || cancelGesture() || closeMark()) return;
     if (state.edit.cardId) {
       if (state.edit.selectedEl) selectElement(null);
       else exitArtboardEdit();
@@ -5748,7 +6198,7 @@ The board I have open is the project "${state.project}": name it on every call. 
 
   function selectAll() {
     if (state.edit.cardId) return;
-    state.selectedIds = new Set(state.cards.filter((card) => !isNewCard(card.id)).map((card) => card.id));
+    state.selectedIds = new Set(shownCards().filter((card) => !isNewCard(card.id)).map((card) => card.id));
     updateCardsSelectionAndModeClasses();
     renderEdges();
     syncSelectionToServer();
@@ -5779,6 +6229,22 @@ The board I have open is the project "${state.project}": name it on every call. 
     // Top-right HUD
     dom.btnNewSlide.addEventListener("click", () => openModal("slide"));
     dom.btnPdf.addEventListener("click", () => openMenu("pdf"));
+    dom.btnNotes.addEventListener("click", () => openMenu("notes"));
+    dom.btnNotesCopy.addEventListener("click", copyMarks);
+    dom.btnNotesClear.addEventListener("click", clearDoneMarks);
+    dom.markText.addEventListener("keydown", onMarkKey);
+    dom.markText.addEventListener("input", placeMarkBubble);
+    dom.btnMarkSave.addEventListener("click", () => closeMark());
+    dom.btnMarkDelete.addEventListener("click", deleteOpenMark);
+    if (window.visualViewport) {
+      const onKeyboard = () => {
+        const { height, offsetTop } = window.visualViewport;
+        const covered = Math.max(0, window.innerHeight - height - offsetTop);
+        document.documentElement.style.setProperty("--keyboard", `${Math.round(covered)}px`);
+      };
+      window.visualViewport.addEventListener("resize", onKeyboard);
+      window.visualViewport.addEventListener("scroll", onKeyboard);
+    }
     for (const btn of dom.pdfMenu.querySelectorAll("[data-pdf]")) {
       btn.addEventListener("click", () => exportPdf(btn.dataset.pdf));
     }

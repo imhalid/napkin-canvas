@@ -11,7 +11,7 @@ sys.path.insert(0, str(HERE))
 from chrome_guard import Chrome
 
 NAPKIN = HERE.parent / "target/release/napkin"
-PARTS = ["mouse", "cards", "slide", "boards", "connection", "touch"]
+PARTS = ["mouse", "cards", "slide", "notes", "boards", "connection", "touch"]
 
 
 def free_port():

@@ -33,7 +33,7 @@ enum Play {
     Selection
     Shutdown
     Agents
-    Mentions
+    Marks, Mentions
     Exclude
     StillExcluded
     Discover
@@ -67,6 +67,7 @@ fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails {
         .Selection => play_selection(h)?
         .Shutdown => play_shutdown(h, s)?
         .Agents => play_agents(h)?
+        .Marks => play_marks(h)?
         .Mentions => play_mentions(h)?
         .Exclude => play_exclude(h)?
         .StillExcluded => play_still_excluded(h)?

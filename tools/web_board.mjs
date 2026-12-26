@@ -120,6 +120,7 @@ async function open(port, w, h, mobile = false) {
   // The server knows a card a moment before the page has its answer.
   p.shows = (id) => until(() => p.ev(`!!document.querySelector('[data-card-id="${id}"]')`));
   p.hidden = (id) => p.ev(`document.getElementById('${id}').classList.contains('is-hidden')`);
+  p.writing = () => until(() => p.ev("document.activeElement?.id === 'mark-text'"));
   p.typing = () => until(() => p.ev("!!document.activeElement?.classList.contains('text-editor')"));
   // Where the middle of something in the page is.
   p.spot = (selector) =>
@@ -841,7 +842,7 @@ const parts = {
     // a note for an agent
     await p.click(...(await on(h)));
     await p.key("m");
-    await p.typing();
+    check("M opens a note on the element", await p.writing());
     await p.type("daha kısa");
     await p.still();
     await p.shot("slide-pin");
@@ -856,6 +857,199 @@ const parts = {
     check("Escape lets the element go", !(await p.hidden("inspector")) && await p.hidden("insp-body"));
     await p.key("Escape");
     check("Escape again leaves the slide", await p.hidden("inspector"));
+    check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
+  },
+  async notes() {
+    const p = await open(chromePort, 1440, 900);
+    await p.go();
+    const CMD = 4, SHIFT = 8;
+    const boards = await cards("artboard");
+    const ab = boards[0], last = boards.at(-1);
+    const els = (await api("artboard.inspect", { cardId: ab.id, limit: 400 })).elements;
+    const h = els.find((e) => /^h\d$/.test(e.tag));
+    const [vw, vh] = ab.viewport || [1920, 1080];
+    const on = (r, fx = 0.5, fy = 0.5) =>
+      p.at(ab.x + ((r.x + r.w * fx) / vw) * ab.w, ab.y + ((r.y + r.h * fy) / vh) * ab.h);
+    const pinned = async () => (await cards("note")).filter((c) => c.pin);
+    const saved = (n) => until(async () => (await pinned()).length === n && await pinned());
+    const marks = () =>
+      p.ev("[...document.querySelectorAll('#marks .mark')].map((e) => e.textContent + e.dataset.state)");
+    const look = (want) => until(async () => (await marks()).join() === want);
+    // an element
+    await p.key("k");
+    check("K: the tool", (await p.tool()) === "annotate");
+    await p.m("mouseMoved", ...(await on(h.rect)));
+    check(
+      "what a click would mark is outlined",
+      await until(() => p.ev("document.getElementById('overlay-chips').textContent.includes('h1')")),
+      await p.ev("document.getElementById('overlay-chips').textContent"),
+    );
+    await p.click(...(await on(h.rect)));
+    check("a click opens the note", await p.writing());
+    await p.type("Daha kısa olsun");
+    await p.shot("notes-write");
+    await p.key("Enter");
+    let [one] = await saved(1) || [];
+    check(
+      "saved for any agent, with its place",
+      one?.text === "@agent Daha kısa olsun" && one.pin.selector === h.selector && one.code === `${ab.code}-1` &&
+        !one.pin.mark,
+      JSON.stringify(one),
+    );
+    check(
+      "shown as a mark, not as a card",
+      await look("1open") && await p.ev("!document.querySelector('.card-note:not(.is-hidden)')"),
+    );
+    // a part of a slide, one note right after the other
+    await p.path(line(await on({ x: 1000, y: 500, w: 0, h: 0 }), await on({ x: 1700, y: 900, w: 0, h: 0 })), {
+      during: () => p.shot("notes-region"),
+    });
+    check("a frame opens the note", await p.writing());
+    await p.type("Buraya bir grafik");
+    await p.click(...(await on({ x: 100, y: 1040, w: 0, h: 0 })));
+    const two = (await saved(2) || [])[1];
+    const m = two?.pin.mark;
+    check(
+      "the framed part is saved",
+      m && Math.abs(m.x - 1000) < 8 && Math.abs(m.y - 500) < 8 && Math.abs(m.w - 700) < 14 &&
+        two.code === `${ab.code}-2`,
+      JSON.stringify(two),
+    );
+    check("a click elsewhere keeps it and starts the next", await p.writing());
+    await p.key("Escape");
+    await sleep(150);
+    check("an empty one is dropped", (await pinned()).length === 2);
+    await p.key("Escape");
+    check("Escape again puts the tool away", (await p.tool()) === "select");
+    // an agent at work
+    const { mentions } = await api("mentions");
+    check(
+      "the agent gets both, with code and place",
+      mentions.length === 2 && mentions[1].code === `${ab.code}-2` && mentions[1].pin.mark.w === m.w,
+      JSON.stringify(mentions),
+    );
+    check("taken", await look("1busy,2busy"));
+    await api("mention.reply", { cardId: one.id, text: "Tek satır oldu" });
+    check(
+      "done, and the answer is no card",
+      await look("✓done,2busy") && await p.ev("!document.querySelector('.card-note:not(.is-hidden)')"),
+    );
+    await p.click(...(await p.spot("#marks .mark")));
+    await p.writing();
+    check(
+      "the answer is in the bubble",
+      (await p.ev("document.getElementById('mark-replies').textContent")) === "Baska Tek satır oldu",
+      await p.ev("document.getElementById('mark-replies').textContent"),
+    );
+    await p.shot("notes-done");
+    // not happy yet
+    await p.key("a", { mod: CMD });
+    await p.send("Input.insertText", { text: "Hâlâ uzun" });
+    await p.key("Enter");
+    check(
+      "a changed text asks again",
+      await look("1open,2busy") && (await api("mentions")).mentions.some((x) => x.text.includes("Hâlâ")),
+    );
+    await p.key("z", { mod: CMD });
+    check("undo of the text", await until(async () => (await pinned())[0].text === one.text));
+    // the list
+    await api("mention.done", { cardId: two.id });
+    await look("1busy,✓done");
+    await p.click(...(await p.spot("#btn-notes")));
+    await p.shot("notes-list");
+    await p.ev(
+      "navigator.clipboard.writeText = async (t) => { window.copied = t }; document.getElementById('btn-notes-copy').click()",
+    );
+    const text = await p.ev("window.copied");
+    check(
+      "text for a chat",
+      text.includes(`${one.code}: Daha kısa olsun`) && text.includes("01-cover.html:") && !text.includes("grafik"),
+      text,
+    );
+    await p.click(...(await p.spot("#btn-notes")));
+    await p.click(...(await p.spot("#btn-notes-clear")));
+    check("clears what is done", await until(async () => (await cards("note")).length === 2) && await look("1busy"));
+    await p.key("z", { mod: CMD });
+    check("undo of clearing", await saved(2) && await look("1busy,✓done"));
+    // marks and the slide
+    const file = await api("file.read", { path: ab.htmlPath });
+    const [, y0] = await p.spot("#marks .mark");
+    await api("file.write", {
+      path: ab.htmlPath,
+      content: file.content.replace("</head>", "<style>h1{margin-top:300px!important}</style></head>"),
+    });
+    check("a mark follows its element", await until(async () => (await p.spot("#marks .mark"))[1] > y0 + 10));
+    await api("file.write", { path: ab.htmlPath, content: file.content });
+    await until(async () => Math.abs((await p.spot("#marks .mark"))[1] - y0) < 1);
+    await p.key("a", { mod: CMD });
+    check("select all leaves them out", (await p.sel()).length === boards.length, JSON.stringify(await p.sel()));
+    await p.key("Escape");
+    await p.click(...(await p.at(ab.x + ab.w - 8, ab.y + ab.h - 8)));
+    await p.key("Delete");
+    check(
+      "the notes go with their slide",
+      await until(async () => (await cards()).length === boards.length - 1) && await look(""),
+    );
+    await p.key("z", { mod: CMD });
+    check("and come back with it", await saved(2) && await look("1busy,✓done"));
+    // On a phone, in a tab of its own
+    const q = await open(chromePort, 390, 844, true);
+    await q.go();
+    const tap = async (at) => {
+      await q.touch("touchStart", [at]);
+      await q.touch("touchEnd", []);
+      await sleep(60);
+    };
+    await tap(await q.spot("#tool-annotate"));
+    const [slide] = await cards("artboard");
+    const touch = async (fx, fy) => tap(await q.at(slide.x + slide.w * fx, slide.y + slide.h * fy));
+    await touch(0.2, 0.3);
+    check("a tap on a small slide goes closer", await until(async () => (await q.cam()).z * slide.w > 200));
+    await q.still();
+    check("and marks nothing yet", await q.hidden("mark-bubble"));
+    await touch(0.2, 0.45);
+    check("the next one opens the note", await q.writing());
+    await q.type("Daha büyük");
+    await q.still();
+    await q.shot("phone-note");
+    const [bubbleTop, markBottom, bubbleHeight] = await q.ev(
+      "(()=>{const b=document.getElementById('mark-bubble').getBoundingClientRect();return [b.top,document.querySelector('#marks .mark').getBoundingClientRect().bottom,b.height]})()",
+    );
+    check(
+      "a sheet at the bottom, clear of the mark",
+      bubbleTop > markBottom && bubbleHeight < 300,
+      JSON.stringify([bubbleTop, markBottom, bubbleHeight]),
+    );
+    await tap(await q.spot("#btn-mark-save"));
+    check("saved", await until(async () => (await cards("note")).some((c) => c.text === "@agent Daha büyük" && c.pin)));
+    const hud = await q.ev(
+      "[...document.querySelectorAll('.hud')].filter(e=>e.offsetWidth).map(e=>{const r=e.getBoundingClientRect();return [r.left,r.right]})",
+    );
+    check("the bars fit the screen", hud.every(([l, r]) => l >= 0 && r <= 390), JSON.stringify(hud));
+    check("no errors on the phone", q.errors.length === 0, q.errors.join("\n"));
+    await api("card.delete", { id: ab.id, deleteFile: false });
+    check(
+      "without its slide a note is a card",
+      await until(() => p.ev("document.querySelectorAll('.card-note:not(.is-hidden)').length > 0")) &&
+        await look("1open"),
+    );
+    // while the server cannot be reached
+    await p.send("Network.emulateNetworkConditions", {
+      offline: true,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+    });
+    await p.key("k");
+    await p.click(...(await p.at(last.x + last.w / 2, last.y + last.h / 2)));
+    await sleep(200);
+    check("offline: says why there is no note", await p.hidden("mark-bubble") && !(await p.hidden("toast")));
+    await p.send("Network.emulateNetworkConditions", {
+      offline: false,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+    });
     check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
   },
   async boards() {

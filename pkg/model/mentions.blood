@@ -148,6 +148,7 @@ pub fn extract_mentions(board: Board, agent: Option<str>, include_done: bool) ->
             let picked_by: Option<str> = if same(name, ANYONE) { card.picked.clone() } else { .None }
             out.push(Mention {
                 card_id: card.id.clone(),
+                code: card.code.clone(),
                 agent: name.clone(),
                 title: card.title.clone(),
                 text: card.text.clone() ?? "",
@@ -173,6 +174,18 @@ pub fn claim_open_mentions(mut board: Board, agent: str) -> Vec<Mention> {
         }
     }
     open
+}
+
+/// Opens an answered note again: whoever changes what it says asks once more. Only the agent that
+/// answered it may add to it without asking itself.
+pub fn ask_again(mut card: Card, agent: Option<str>) {
+    if card.answered.len() == 0 { return }
+    if agent is .Some(name) {
+        if card.picked is .Some(picked) && same(picked, name) { return }
+        if is_answered(card, name) { return }
+    }
+    card.answered = []
+    card.picked = .None
 }
 
 /// Marks every open tag on the card (`id_or_code`) that `agent` may answer as answered, and
