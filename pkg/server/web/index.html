@@ -68,7 +68,6 @@
         <div id="layer-areas" class="layer layer-areas"></div>
         <svg id="layer-edges" class="layer layer-edges" aria-hidden="true">
           <g id="edges-group"></g>
-          <g id="pin-leader-group"></g>
         </svg>
         <div id="layer-cards" class="layer layer-cards"></div>
         <div id="layer-draft" class="layer layer-draft"></div>
@@ -80,6 +79,8 @@
         <svg id="overlay-svg" class="overlay-svg"></svg>
         <div id="overlay-chips"></div>
       </div>
+      <!-- The numbers of the notes on slides -->
+      <div id="marks" class="marks"></div>
     </div>
 
     <header id="hud-top-left" class="hud hud-panel hud-top-left" aria-label="Board">
@@ -104,6 +105,9 @@
         <span class="live-dot" aria-hidden="true"></span>
         <span id="live-count-text">0 live</span>
       </span>
+      <button id="btn-notes" class="hud-btn is-hidden" type="button" title="Your notes on slides" aria-label="Your notes on slides" aria-haspopup="menu" aria-expanded="false">
+        <svg viewBox="-10 -10 20 20" width="18" height="18" class="icon btn-notes-icon" aria-hidden="true"><path d="M-7-6H7V4H0L-4 7.5V4H-7z"/></svg><span class="btn-word">Notes</span><span id="notes-count" class="notes-count"></span>
+      </button>
       <button id="btn-new-slide" class="hud-btn" type="button" title="New artboard" aria-label="New artboard">
         <svg viewBox="-10 -10 20 20" width="18" height="18" class="icon" aria-hidden="true"><path d="M0-6V6M-6 0H6"/></svg><span class="btn-word">Artboard</span>
       </button>
@@ -120,6 +124,29 @@
         <span class="conn-label">live</span>
       </span>
     </aside>
+
+    <div id="notes-menu" class="popover notes-menu is-hidden" role="menu" aria-label="Notes on slides">
+      <div class="popover-title">Notes on slides</div>
+      <div id="notes-list" class="notes-list"></div>
+      <div class="popover-note">An agent connected to this board does them when you tell it so in your chat. For any other, copy them.</div>
+      <div class="popover-buttons">
+        <button id="btn-notes-copy" class="menu-btn" type="button">Copy for a chat</button>
+        <button id="btn-notes-clear" class="menu-btn" type="button">Clear done</button>
+      </div>
+    </div>
+
+    <section id="mark-bubble" class="popover mark-bubble is-hidden" role="dialog" aria-label="Note on a slide">
+      <div class="mark-head">
+        <span id="mark-where" class="mark-where"></span>
+        <button id="btn-mark-delete" class="icon-btn" type="button"><svg viewBox="-10 -10 20 20" width="16" height="16" class="icon" aria-hidden="true"><path d="M-6-4.5H6M-2-4.5V-7h4v2.5M-4.5-4.5l.7 11h7.6l.7-11M-1.4-1.5v5M1.4-1.5v5"/></svg></button>
+      </div>
+      <textarea id="mark-text" class="mark-text" rows="3" dir="auto" placeholder="What should change here?" aria-label="What should change here?"></textarea>
+      <div id="mark-replies" class="mark-replies"></div>
+      <div class="mark-foot">
+        <span id="mark-status" class="mark-status"></span>
+        <button id="btn-mark-save" class="btn btn-primary btn-sm" type="button" title="Save (Enter)">Save</button>
+      </div>
+    </section>
 
     <div id="pdf-menu" class="popover pdf-menu is-hidden" role="menu" aria-label="Export PDF">
       <div class="popover-title">Export PDF</div>
@@ -232,6 +259,9 @@
       <button id="tool-shape" class="tool-btn" type="button" data-tool="shape" title="Shape: drag to draw, Shift keeps it even (S)" aria-label="Shape" aria-pressed="false">
         <svg viewBox="-10 -10 20 20" width="20" height="20" class="icon" aria-hidden="true"><circle cx="-2" cy="-2" r="5"/><rect x="-.5" y="-.5" width="8" height="8"/></svg><kbd class="tool-key">S</kbd>
       </button>
+      <button id="tool-annotate" class="tool-btn tool-annotate" type="button" data-tool="annotate" title="Annotate: click something on a slide, or drag over a part of it, and write what should change (K)" aria-label="Annotate" aria-pressed="false">
+        <svg viewBox="-10 -10 20 20" width="20" height="20" class="icon" aria-hidden="true"><path d="M-7-6.5H7V4H0L-4 7.5V4H-7zM0-4v5.6M-2.8-1.2h5.6"/></svg><span class="tool-word">Annotate</span><kbd class="tool-key">K</kbd>
+      </button>
     </nav>
 
     <div id="hud-zoom" class="hud hud-panel hud-zoom" aria-label="Zoom">
@@ -287,7 +317,7 @@
         </div>
         <div class="insp-buttons">
           <button id="btn-insp-copy" class="btn btn-secondary btn-sm" type="button" title="Copy file, line and selector (Cmd+Shift+C)">Copy file:line</button>
-          <button id="btn-insp-pin" class="btn btn-primary btn-sm" type="button" title="Pin a note for an agent to this element (M)">Pin @agent</button>
+          <button id="btn-insp-pin" class="btn btn-primary btn-sm" type="button" title="Write what should change here, for an agent (M)">Pin @agent</button>
         </div>
       </div>
       <button id="btn-insp-duplicate" class="btn btn-secondary btn-sm insp-duplicate" type="button">Duplicate artboard</button>

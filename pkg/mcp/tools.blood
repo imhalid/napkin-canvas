@@ -1061,7 +1061,7 @@ fn describe(name: str) -> Spec {
         )
         "mentions" => spec(
             "List your mentions",
-            "List the notes and ideas where the person tagged you: @agent (any agent; the first one to pick it up holds it, never two) or @YourName. Each has cardId, text, the cards it is wired to or about (with codes), its area and, when the note is pinned to an artboard element, pin (selector, file, line, box). Only open ones unless all:true. The board cannot wake you: check whenever you start or finish a piece of work, or use mention_wait.",
+            "List the notes and ideas where the person tagged you: @agent (any agent; the first one to pick it up holds it, never two) or @YourName. Each has cardId, text, the cards it is wired to or about (with codes), its area and, when the note is pinned to an artboard element, pin (selector, file, line, rect, and mark when they framed only a part of the artboard: both in its CSS px). In the browser the person puts such notes straight on a slide and numbers them: code 1A-2 is the second one on artboard 1A. When they say in chat that they marked, annotated or noted something on the board, it is here: do every open one, and mention_done each. Only open ones unless all:true. The board cannot wake you: check whenever you start or finish a piece of work, or use mention_wait.",
             [("all", boolean("Include answered mentions."))],
             [],
         )

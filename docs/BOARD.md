@@ -6,6 +6,7 @@
 - [Artboard files](#artboard-files)
 - [Moving around](#moving-around)
 - [Tools](#tools)
+- [Notes on slides, in the browser](#notes-on-slides-in-the-browser)
 - [Editing an artboard](#editing-an-artboard)
 - [When a save fails](#when-a-save-fails)
 
@@ -71,7 +72,24 @@ The shortcuts also work on a Russian (ЙЦУКЕН) keyboard layout.
 
 In the browser the board has the same tool bar, map, menus and shortcuts, and so has editing an artboard. On a touch screen one finger or a stylus draws, and two fingers move and zoom the board. A narrow window leaves out the map. Boards are created and opened by name there: what concerns folders on your Mac (opening one, showing it in Finder) is in the app only.
 
-Agents read what you put on the board as data: `board_get` returns every note, text, shape and stroke with its position, colour and points. `artboard_shot` draws only the HTML file, so a mark over a slide is not in the agent's screenshot. To point an agent at one element, pin a note to it with `M` while you edit the artboard.
+Agents read what you put on the board as data: `board_get` returns every note, text, shape and stroke with its position, colour and points. `artboard_shot` draws only the HTML file, so a mark over a slide is not in the agent's screenshot. To point an agent at one element, pin a note to it with `M` while you edit the artboard, or use the Annotate tool of the browser.
+
+## Notes on slides, in the browser
+
+An agent has made something, and you want parts of it changed. Mark them all, then tell it once.
+
+1. Press `K`, or click **Annotate** at the end of the tool bar.
+2. Click what you mean on a slide: a heading, a picture, a box. Or drag a frame over a part of the slide.
+3. Write what should change and press `Enter`. `Shift+Enter` starts a new line, `Shift+Esc` drops the note. The tool stays on, so go on with the next one.
+4. Say in your chat with the agent that you marked things on the board. If it is connected to the board, it finds every note with the exact place: file, line, element, and the framed part.
+
+Each note is a number on the slide, and the first one on `1A` is called `1A-1`, so you can also write "leave 1A-2 for later". The number is red while the note is open, amber when an agent has taken it, and a green check when it is done. Click it to read the answer, to change the text or to delete the note. A new text on a note that is done asks again. A number stays with its element when the slide changes.
+
+**Notes** at the top right lists them all. **Copy for a chat** puts the open ones into the clipboard as text, for an agent that is not connected to the board. **Clear done** removes those that are done.
+
+On a phone **Annotate** is above the tool bar. A tap on a slide that is too small to hit anything on goes closer first.
+
+The tool is in the browser only. In the Mac app the same notes are cards beside the slide, each with a dot on its element, and `M` in an artboard you edit makes one.
 
 ## Editing an artboard
 
@@ -91,7 +109,7 @@ Double-click an artboard, or select it and press `Enter`. You are now inside it,
 | `Cmd+Shift+H` | Hide the element |
 | `Delete` | Remove the element |
 | `Cmd+Shift+C` | Copy `file:line` of the element, to paste into an agent's chat |
-| `M` | Pin an `@agent` note to the element. Agents get it when you click away, and the first to take it keeps it |
+| `M` | Pin an `@agent` note to the element. Agents get it when you click away, and the first to take it keeps it. In the browser it is a [note on the slide](#notes-on-slides-in-the-browser) |
 | `Esc` | One step out: from the text to the element, to the artboard, to the board |
 
 Every edit changes only its own bytes in the `.html` file: the text, the `style` attribute, or the element. All other markup, the order of attributes and the indentation stay as they were. Undo brings back the exact bytes of your own edit; what an agent wrote since stays.

@@ -132,3 +132,32 @@ test "mark_answered flow" {
         assert missing is .Err(.CardNotFound { .. })
     }
 }
+
+test "changing what an answered note says asks again" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let note: Card = tagged_note("@agent make the title shorter")
+        note.code = .Some("1A-1")
+        let id: str = note.id.clone()
+        board.cards.push(note)
+        assert claim_open_mentions(mut board, "opus")[0].code == .Some("1A-1")
+        let patch: CardUpdate = CardUpdate { id: "1A-1", text: .Some("@agent make the title much shorter") }
+
+        // While the agent is still at it the note stays its own.
+        let _ = board.update_card(patch, .None)?
+        assert board.cards[0].picked == .Some("opus")
+
+        let _ = mark_answered(mut board, id, "opus")?
+        // The same words, a move, and what the agent adds itself ask for nothing.
+        let _ = board.update_card(patch, .None)?
+        let _ = board.update_card(CardUpdate { id: id.clone(), x: .Some(40.0) }, .None)?
+        let _ = board.update_card(CardUpdate { id: id.clone(), text: .Some("@agent make the title much shorter. Done.") }, .Some("Opus"))?
+        assert extract_mentions(board, .None, false).len() == 0
+
+        let _ = board.update_card(CardUpdate { id: id.clone(), text: .Some("@agent still too long") }, .None)?
+        let open: Vec<Mention> = extract_mentions(board, .None, false)
+        assert open.len() == 1
+        assert open[0].picked_by is .None
+        assert board.cards[0].answered.len() == 0
+    }
+}

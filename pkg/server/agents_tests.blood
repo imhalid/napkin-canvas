@@ -67,6 +67,32 @@ priv fn claim_cover(h: Harness, cover: str) needs { PlayServices } fails { Troub
     assert released.at("claims") == "[]"
 }
 
+test "a note on a part of a slide reaches the agent with its code and place" {
+    provide { sk.Lib, Machine } { assert with_deck(.Marks) == "" }
+}
+
+fn play_marks(h: Harness) needs { PlayServices } fails { Trouble } {
+    let host = h.board()?.at("cards.0.id")
+    let pin = "{'artboardId':'$host','file':'a.html','selector':'body > h1','tag':'h1','line':3,'byteSpan':{'start':0,'end':9},'rect':{'x':10,'y':20,'w':300,'h':40}"
+    let whole = h.ok("card.add", "", "{'kind':'note','code':'1A-1','text':'@agent shorter','pin':$pin}}")?.at("id")
+    h.ok("card.add", "", "{'kind':'note','code':'1A-2','text':'@agent a chart here','pin':$pin,'mark':{'x':5,'y':6,'w':70,'h':80}}}")?
+
+    let open = h.ok("mentions", "Fable", "{}")?
+    assert open.count("mentions") == 2
+    assert open.at("mentions.0.code") == "1A-1"
+    assert !open.has("mentions.0.pin.mark")
+    assert open.at("mentions.1.code") == "1A-2"
+    assert open.at("mentions.1.pin.mark") == r#"{"h":80.0,"w":70.0,"x":5.0,"y":6.0}"#
+
+    // The person is not happy with the answer and writes something else.
+    h.ok("mention.done", "Fable", "{'cardId':'1A-1'}")?
+    assert h.ok("mentions", "Fable", "{}")?.count("mentions") == 1
+    h.ok("card.update", "", "{'id':'$whole','text':'@agent two words at most'}")?
+    let again = h.ok("mentions", "Fable", "{}")?
+    assert again.count("mentions") == 2
+    assert again.at("mentions.0.text") == "@agent two words at most"
+}
+
 test "mention.wait hands each tag to one agent" {
     provide { sk.Lib, Machine } { assert with_deck(.Mentions) == "" }
 }

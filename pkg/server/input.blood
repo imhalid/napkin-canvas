@@ -11,7 +11,7 @@ priv fn record_fields(name: str) -> Option<str> {
         "ByteSpan" => .Some("start usize, end usize")
         "Rect" => .Some("x f64, y f64, w f64, h f64")
         "Edge" => .Some("id str, from str, to str")
-        "ElementPin" => .Some("artboardId str, file str, selector str, tag str, line usize, byteSpan ByteSpan, textSpan ?ByteSpan, rect Rect")
+        "ElementPin" => .Some("artboardId str, file str, selector str, tag str, line usize, byteSpan ByteSpan, textSpan ?ByteSpan, rect Rect, mark ?Rect")
         "Card" => .Some("id str, kind CardKind, x f64, y f64, w f64, h f64, title ?str, text ?str, code ?str, group ?str, htmlPath ?str, viewport ?2*u32, order ?u32, image ?str, revision ?str, answered =[]str, picked ?str, pin ?ElementPin, points ?[]f64, ink ?InkStyle, color ?InkColor, figure ?Figure, fill ?bool, updatedBy ?str")
         "CardUpdate" => .Some("id str, x ?f64, y ?f64, w ?f64, h ?f64, title ?str, text ?str, htmlPath ?str, viewport ?2*u32, order ?u32, image ?str, revision ?str, pin ?ElementPin, color ?InkColor, fill ?bool, points ?[]f64")
         "CardAddInput" => .Some("kind CardKind, x ?f64, y ?f64, w ?f64, h ?f64, title ?str, text ?str, code ?str, group ?str, htmlPath ?str, viewport ?2*u32, order ?u32, image ?str, revision ?str, pin ?ElementPin, points ?[]f64, ink ?InkStyle, color ?InkColor, figure ?Figure, fill ?bool, exact =bool, in ?str, after ?str")

@@ -89,7 +89,7 @@ When working on a shared board with a person or other agents:
 | `agent_claim` / `agent_release` | Take an advisory lease on a card, artboard, or area before editing; release when done. Never edit a target claimed by another agent. |
 | `agent_cursor` | Move your visible presence indicator and status (`inspecting`, `editing`, `rendering`). |
 | `agent_broadcast` | Post a brief status line to collaborators and the activity feed. |
-| `mentions` · `mention_wait` | Read or block on `@agent` / `@YourName` pins dropped on the board. |
+| `mentions` · `mention_wait` | Read or block on `@agent` / `@YourName` pins dropped on the board. When the person says "I marked it on the board" or "do my notes", call `mentions`: each has its element (`pin.selector`, `file`, `line`), the part they framed (`pin.mark`, CSS px) and the code they call it by (`1A-2`). Do all of them, then `mention_done` each. |
 | `mention_reply` · `mention_done` | Reply to a mention note or resolve it once the edit is complete. |
 | `events_wait` | Long-poll live board events (`artboard_reloaded`, `selection`, `presence`, `broadcast`, `board`). |
 

@@ -127,8 +127,8 @@ Agents do the real work in files, with their own tools. They use the board to se
 | `agent_cursor` | Show where you work and what you do (`inspecting`, `editing`, `rendering` and so on). |
 | `agent_broadcast` | One line to all agents and to the person: "1A hero done, taking 1B". |
 | `events_wait` | Wait for what happens on the board (`artboard_reloaded`, `selection`, `presence`, `broadcast`, `board`). Pass `next` of the last answer as `since`. |
-| `mentions`, `mention_wait` | Notes that say `@agent` or `@YourName`. `@agent` is any agent, and the first to take the note keeps it, never two. `mention_wait` returns as soon as you are tagged. A tag with no text beside it is not handed out, because the person is still typing. |
-| `mention_reply`, `mention_done` | Answer a note, or mark it as done when the change itself is the answer. |
+| `mentions`, `mention_wait` | Notes that say `@agent` or `@YourName`. `@agent` is any agent, and the first to take the note keeps it, never two. `mention_wait` returns as soon as you are tagged. A tag with no text beside it is not handed out, because the person is still typing. What the person [marks on a slide](BOARD.md#notes-on-slides-in-the-browser) in the browser comes this way too: `pin` has the element, its file and line, `pin.mark` the part they framed, and `code` what they call the note (`1A-2`). |
+| `mention_reply`, `mention_done` | Answer a note, or mark it as done when the change itself is the answer. If the person then changes its text, it is open again. |
 
 **An example**
 

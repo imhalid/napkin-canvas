@@ -153,7 +153,7 @@ priv fn draw_element_pins(o: Overlays, mut c: gfx.Canvas) needs { sk.Lib } {
         let .Some(card) = o.s.board.card(pin.artboard_id) else { continue }
         let ab: SkRect = on_screen_rect(o, card.rect())
         if ab.width() < 120.0 || !is_near_view(o, ab, 16.0) { continue }
-        let er: SkRect = on_screen_rect(o, element_world_rect(card, pin.rect))
+        let er: SkRect = on_screen_rect(o, element_world_rect(card, pin.mark ?? pin.rect))
         let x: f32 = std.f32.min(er.r, ab.r - 8.0)
         let y: f32 = std.f32.max(er.t, ab.t + 8.0)
         if o.s.is_selected(note.id) || is_at(o.s.hovered_card, note.id) {
