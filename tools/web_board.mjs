@@ -1052,6 +1052,137 @@ const parts = {
     });
     check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
   },
+  async menu() {
+    const p = await open(chromePort, 1440, 900);
+    await p.go();
+    const CMD = 4;
+    const boards = await cards("artboard");
+    const [ab, second] = boards;
+    const mid = (c) => p.at(c.x + c.w / 2, c.y + c.h / 2);
+    const right = async (x, y) => {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await p.send("Input.dispatchMouseEvent", {
+          type,
+          x,
+          y,
+          button: "right",
+          buttons: type === "mousePressed" ? 2 : 0,
+          clickCount: 1,
+        });
+      }
+    };
+    const rowsOf = (page) =>
+      page.ev("[...document.querySelectorAll('#context-menu button span')].map((e) => e.textContent)");
+    const choose = (page, label) =>
+      page.ev(
+        `[...document.querySelectorAll('#context-menu button')].find((b) => b.firstChild.textContent === ${
+          JSON.stringify(label)
+        }).click()`,
+      );
+    const count = (n) => until(async () => (await cards("artboard")).length === n);
+    // an artboard
+    await right(...(await mid(ab)));
+    check("a right click opens the menu", !(await p.hidden("context-menu")));
+    check("and selects the artboard", (await p.sel()).join() === `artboard:${ab.id}`);
+    check(
+      "what an artboard offers",
+      (await rowsOf(p)).join() === "Edit artboard,Annotate,Duplicate,Export as PDF…,Delete artboard",
+      (await rowsOf(p)).join(),
+    );
+    await p.shot("menu-artboard");
+    await p.key("Escape");
+    check("Escape closes only the menu", await p.hidden("context-menu") && (await p.sel()).length === 1);
+    await right(...(await mid(ab)));
+    await choose(p, "Delete artboard");
+    check("deleted", await count(boards.length - 1) && await p.hidden("context-menu"));
+    check("its file stays", (await api("file.read", { path: ab.htmlPath })).content?.includes("<html"));
+    await p.key("z", { mod: CMD });
+    check("undo brings it back", await count(boards.length));
+    await p.shows(ab.id);
+    await right(...(await mid(ab)));
+    await choose(p, "Export as PDF…");
+    check(
+      "PDF of this one",
+      !(await p.hidden("pdf-menu")) &&
+        (await p.ev("document.querySelector('#pdf-scope .is-active').textContent")) === "Selected (1)",
+    );
+    await p.key("Escape");
+    await right(...(await mid(ab)));
+    await choose(p, "Duplicate");
+    check("duplicated", await count(boards.length + 1));
+    const copy = (await cards("artboard")).find((c) => !boards.some((b) => b.id === c.id));
+    await api("card.delete", { id: copy.id });
+    await count(boards.length);
+    await sleep(600);
+    await p.key("1", { mod: 8, code: "Digit1" });
+    await sleep(60);
+    await p.still();
+    // several, with the keyboard
+    await p.click(...(await mid(ab)));
+    await p.m("mousePressed", ...(await mid(second)), { mod: 8 });
+    await p.m("mouseReleased", ...(await mid(second)), { mod: 8 });
+    await right(...(await mid(second)));
+    check("several stay selected", (await rowsOf(p)).at(-1) === "Delete 2 cards", (await rowsOf(p)).join());
+    await p.key("ArrowUp");
+    await p.key("Enter");
+    check("arrow and Enter choose", await count(boards.length - 2));
+    await p.key("z", { mod: CMD });
+    check("undo of both", await count(boards.length));
+    await p.shows(second.id);
+    // the board, and a menu at the edge
+    await right(...(await p.spot("#hud-bottom-center")));
+    check("over a panel there is none", await p.hidden("context-menu"));
+    await right(1430, 640);
+    check(
+      "the board has its own",
+      (await rowsOf(p)).join() === "New artboard…,Select all,Show everything",
+      (await rowsOf(p)).join(),
+    );
+    const edge = await p.ev(
+      "(()=>{const r=document.getElementById('context-menu').getBoundingClientRect();return [r.right,r.bottom]})()",
+    );
+    check("it stays on the screen", edge[0] <= 1440 && edge[1] <= 900, edge.join());
+    await p.click(700, 200);
+    check("a click elsewhere closes it", await p.hidden("context-menu"));
+    // an element of the open artboard
+    await p.click(...(await mid(ab)));
+    await p.key("Enter");
+    await until(async () => !(await p.hidden("inspector")));
+    await p.still();
+    const { elements } = await api("artboard.inspect", { cardId: ab.id, limit: 400 });
+    const h = elements.find((x) => /^h\d$/.test(x.tag));
+    const [vw, vh] = ab.viewport || [1920, 1080];
+    await until(() => p.ev("!!document.querySelector('.artboard-img')?.complete"));
+    await right(
+      ...(await p.at(ab.x + ((h.rect.x + 40) / vw) * ab.w, ab.y + ((h.rect.y + h.rect.h / 2) / vh) * ab.h)),
+    );
+    check("an element has its actions", (await rowsOf(p)).includes("Delete element"), (await rowsOf(p)).join());
+    await p.shot("menu-element");
+    const { content } = await api("file.read", { path: ab.htmlPath });
+    await choose(p, "Delete element");
+    const now = async () => (await api("file.read", { path: ab.htmlPath })).content;
+    check("the element is gone", await until(async () => !(await now()).includes(`<${h.tag}`)));
+    await sleep(250);
+    await p.key("z", { mod: CMD });
+    check("undo of that", await until(async () => (await now()) === content));
+    check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
+    // a finger that rests
+    const q = await open(chromePort, 390, 844, true);
+    await q.go();
+    const at = await q.at(ab.x + ab.w / 2, ab.y + ab.h / 2);
+    await q.touch("touchStart", [at]);
+    await sleep(700);
+    check("a resting finger opens the menu", (await rowsOf(q)).includes("Delete artboard"), (await rowsOf(q)).join());
+    await q.touch("touchEnd", []);
+    await sleep(100);
+    check("it stays when the finger leaves", !(await q.hidden("context-menu")));
+    await q.shot("phone-menu");
+    const row = await q.spot("#context-menu .is-danger");
+    await q.touch("touchStart", [row]);
+    await q.touch("touchEnd", []);
+    check("a tap deletes", await count(boards.length - 1));
+    check("no errors on the phone", q.errors.length === 0, q.errors.join("\n"));
+  },
   async boards() {
     const p = await open(chromePort, 1440, 900);
     await p.go();

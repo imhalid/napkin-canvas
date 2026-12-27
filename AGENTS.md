@@ -170,7 +170,7 @@ socket are not a real mouse: say so when you report what you tested.
 - **`priv fn Type.method` is private to its file, `priv fn free_function` to its package.** Leave `priv` off a method that a sibling file calls.
 - **A canvas of `ras` is freed with `shot.end_canvas`.** Dropped any other way, its pixels stay with the process on macOS.
 - **The page for the browser is served from `pkg/server/web_assets.blood`.** After a change in `pkg/server/web`, run `python3 pkg/server/web/embed.py`.
-- **The app and the page look and work alike.** A change to the tool bar, the menus, a shortcut or to editing in `pkg/app` and `pkg/render` belongs in `pkg/server/web` too. Only the page has the Annotate tool; the app shows its notes as cards.
+- **The app and the page look and work alike.** A change to the tool bar, the menus, a shortcut or to editing in `pkg/app` and `pkg/render` belongs in `pkg/server/web` too. Only the page has the Annotate tool, whose notes the app shows as cards, and the menu of a right click.
 - **The logo is drawn three times.** `draw_logo` in `pkg/render/hud.blood`, `pkg/server/web/index.html` and
   `packaging/macos/icon.svg` are the same drawing. Change all.
 - **The examples are fixtures.** `napkin patch` and the app edit files in place, so running

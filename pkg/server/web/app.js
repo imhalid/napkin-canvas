@@ -157,7 +157,8 @@
     hasFittedProject: false,
     edit: noEdit(),
     modal: null, // "project" | "slide"
-    menu: null, // a key of MENUS
+    menu: null, // a key of MENUS, or "context"
+    longPress: null, // the timer of a finger that rests
     home: { selected: 0, pictures: new Map() }, // pictures: board -> its first artboards
     pdfSelectedOnly: false,
     sse: null,
@@ -312,6 +313,7 @@
     markStatus: document.getElementById("mark-status"),
     btnMarkDelete: document.getElementById("btn-mark-delete"),
     btnMarkSave: document.getElementById("btn-mark-save"),
+    contextMenu: document.getElementById("context-menu"),
     btnNotes: document.getElementById("btn-notes"),
     notesCount: document.getElementById("notes-count"),
     notesMenu: document.getElementById("notes-menu"),
@@ -2671,9 +2673,11 @@
     dom.btnInspEditText.disabled = !el.editableText;
   }
 
-  async function duplicateActiveArtboard() {
-    const cardId = state.edit.cardId;
-    if (!cardId) return;
+  function duplicateActiveArtboard() {
+    if (state.edit.cardId) duplicateArtboard(state.edit.cardId);
+  }
+
+  async function duplicateArtboard(cardId) {
     try {
       const res = await apiPost("artboard.duplicate", { cardId });
       showToast("Duplicated artboard");
@@ -5274,6 +5278,149 @@
     pdf: ["pdfMenu", "btnPdf"],
   };
 
+  // ---- the menu of a right click, or of a finger that rests
+
+  const LONG_PRESS = 500; // ms
+  const IS_MAC = /Mac/.test(navigator.platform);
+
+  function onContextMenu(e) {
+    if (isEditableTarget(e.target)) return; // there the browser's own menu has Paste
+    e.preventDefault();
+    if (e.pointerType === "touch" || state.activePointers.size > 0) return;
+    openContextMenu(e);
+  }
+
+  // Browsers on iPhone and iPad send no contextmenu event, so the time is taken here.
+  function watchLongPress(e) {
+    clearTimeout(state.longPress);
+    const g = state.gesture;
+    if (e.pointerType !== "touch" || !g || !["panOrSelect", "panOrClear", "cardDrag", "editTap"].includes(g.type)) return;
+    const at = { clientX: e.clientX, clientY: e.clientY, pointerType: "touch", target: e.target };
+    state.longPress = setTimeout(() => {
+      if (state.gesture !== g || g.moved) return;
+      cancelGesture();
+      openContextMenu(at);
+    }, LONG_PRESS);
+  }
+
+  function openContextMenu(e) {
+    cancelCameraAnim();
+    closeMenu();
+    closeTyping();
+    flushCardNudge();
+    const mark = e.target.closest && e.target.closest(".mark");
+    const rows = mark ? markActions(mark.dataset.id) : placeActions(e);
+    dom.contextMenu.textContent = "";
+    for (const row of rows) {
+      if (!row) {
+        dom.contextMenu.appendChild(make("div", "popover-rule"));
+        continue;
+      }
+      const [label, run, { key = "", danger = false, title = "" } = {}] = row;
+      const btn = onPress(make("button", danger ? "context-row is-danger" : "context-row"), run);
+      btn.setAttribute("role", "menuitem");
+      btn.title = title;
+      btn.append(make("span", "", label), make("kbd", "", key));
+      dom.contextMenu.appendChild(btn);
+    }
+    state.menu = "context";
+    dom.contextMenu.classList.remove("is-hidden");
+    const { offsetWidth: w, offsetHeight: h, style } = dom.contextMenu;
+    style.left = `${clamp(e.clientX, 8, Math.max(window.innerWidth - w - 8, 8))}px`;
+    style.top = `${clamp(e.clientY, 8, Math.max(window.innerHeight - h - 8, 8))}px`;
+    dom.contextMenu.focus({ preventScroll: true });
+  }
+
+  function markActions(id) {
+    return [
+      ["Open note", () => openMark(id)],
+      ["Delete note", () => deleteCardIds([id]), { danger: true }],
+    ];
+  }
+
+  function placeActions(e) {
+    const card = cardAt(e);
+    if (state.edit.cardId) {
+      if (card && card.id === state.edit.cardId) return elementActions(e, card);
+      exitArtboardEdit();
+    }
+    if (!card || isNewCard(card.id)) return boardActions();
+    if (!state.selectedIds.has(card.id)) selectOnly(card.id, true);
+    const ids = Array.from(state.selectedIds);
+    if (ids.length > 1) {
+      const slides = pickedArtboards().length;
+      return [
+        ["Show selection", fitSelection, { key: "⇧2" }],
+        slides > 0 && [`Export ${slides === 1 ? "1 artboard" : `${slides} artboards`} as PDF…`, exportPicked],
+        null,
+        deleteRow(`Delete ${ids.length} cards`, ids, slides > 0),
+      ].filter((row) => row !== false);
+    }
+    if (card.kind === "artboard") return artboardActions(card, ["Edit artboard", () => openCard(card), { key: "↵" }]);
+    return [
+      TYPED_KINDS.has(card.kind) && ["Edit text", () => openCard(card), { key: "↵" }],
+      TYPED_KINDS.has(card.kind) && null,
+      deleteRow("Delete", ids),
+    ].filter((row) => row !== false);
+  }
+
+  function artboardActions(card, first) {
+    return [
+      first,
+      ["Annotate", () => setTool("annotate"), { key: "K" }],
+      ["Duplicate", () => duplicateArtboard(card.id)],
+      ["Export as PDF…", exportPicked],
+      null,
+      deleteRow("Delete artboard", [card.id], true),
+    ];
+  }
+
+  function deleteRow(label, ids, keepsFile) {
+    const title = keepsFile ? "Takes it off the board. The HTML file stays in the folder" : "";
+    // In an open artboard that key deletes the element.
+    return [label, () => deleteCardIds(ids), { key: state.edit.cardId ? "" : "⌫", danger: true, title }];
+  }
+
+  function exportPicked() {
+    state.pdfSelectedOnly = true;
+    openMenu("pdf");
+  }
+
+  function elementActions(e, card) {
+    const el = hitTestActiveArtboard(e.clientX, e.clientY);
+    const rest = artboardActions(card, ["Close artboard", () => exitArtboardEdit(), { key: "Esc" }]);
+    if (!el || el.tag === "html" || el.tag === "body") return rest;
+    if (!isSameElement(el, state.edit.selectedEl)) selectElement(el);
+    return [
+      el.editableText && ["Edit text", () => openElementText(), { key: "↵" }],
+      ["Note for an agent", pinNote, { key: "M" }],
+      ["Copy file:line", copyElementRef],
+      ["Hide element", hideElement],
+      ["Delete element", deleteElement, { key: "⌫", danger: true }],
+      null,
+      ...rest,
+    ].filter((row) => row !== false && row !== undefined);
+  }
+
+  function boardActions() {
+    return [
+      ["New artboard…", () => openModal("slide")],
+      ["Select all", selectAll, { key: IS_MAC ? "⌘A" : "Ctrl+A" }],
+      ["Show everything", () => fitAll(true), { key: "⇧1" }],
+    ];
+  }
+
+  function onContextKey(e) {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+    if (!step) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rows = Array.from(dom.contextMenu.querySelectorAll("button"));
+    const at = rows.indexOf(document.activeElement);
+    rows[at < 0 ? (step > 0 ? 0 : rows.length - 1) : (at + step + rows.length) % rows.length].focus();
+  }
+
   function openMenu(name) {
     const was = state.menu;
     closeMenu();
@@ -5296,6 +5443,7 @@
   function closeMenu() {
     if (!state.menu) return false;
     state.menu = null;
+    dom.contextMenu.classList.add("is-hidden");
     for (const [menu, btn] of Object.values(MENUS)) {
       dom[menu].classList.add("is-hidden");
       dom[btn].setAttribute("aria-expanded", "false");
@@ -5670,7 +5818,8 @@ The board I have open is the project "${state.project}": name it on every call. 
   }
 
   function onViewportPointerDown(e) {
-    if (e.button === 2) return; // Ignore right-click
+    // The right button, which on a Mac is also Control and a click: see onContextMenu.
+    if (e.button === 2 || (IS_MAC && e.ctrlKey && e.pointerType === "mouse")) return;
     cancelCameraAnim();
     closeMenu();
 
@@ -5706,6 +5855,7 @@ The board I have open is the project "${state.project}": name it on every call. 
     // Focus viewport and clear stale HUD focus so keyboard shortcuts work cleanly
     focusViewport();
     startGesture(e, wasWriting);
+    watchLongPress(e);
     updateViewportCursor();
   }
 
@@ -6078,6 +6228,7 @@ The board I have open is the project "${state.project}": name it on every call. 
 
   function onViewportWheel(e) {
     e.preventDefault();
+    if (state.menu === "context") closeMenu();
     cancelCameraAnim();
 
     // Ctrl+wheel (and macOS trackpad pinch which emits ctrlKey: true) -> Zoom around cursor
@@ -6259,7 +6410,7 @@ The board I have open is the project "${state.project}": name it on every call. 
       focusViewport();
     });
     document.addEventListener("pointerdown", (e) => {
-      if (state.menu && !e.target.closest(".popover, #btn-boards, #btn-pdf")) closeMenu();
+      if (state.menu && !e.target.closest(".popover, #btn-boards, #btn-notes, #btn-pdf")) closeMenu();
     });
 
     // Bottom-left Toast
@@ -6377,6 +6528,9 @@ The board I have open is the project "${state.project}": name it on every call. 
     dom.viewport.addEventListener("pointerup", onViewportPointerUp);
     dom.viewport.addEventListener("pointercancel", onViewportPointerUp);
     dom.viewport.addEventListener("pointerleave", () => state.gesture || setHoveredCard(null));
+    dom.viewport.addEventListener("contextmenu", onContextMenu);
+    dom.contextMenu.addEventListener("contextmenu", (e) => e.preventDefault());
+    dom.contextMenu.addEventListener("keydown", onContextKey);
     dom.viewport.addEventListener("wheel", onViewportWheel, { passive: false });
 
     // Keyboard & Window
