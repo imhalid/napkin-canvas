@@ -108,6 +108,80 @@ pub fn Store.transact<T>(s: Store, project: str, change: (mut Board) -> T fails 
     out
 }
 
+/// A deleted project, which waits in `<root>/trash/<id>`; the id is `<name>.<unix ms>`.
+@derive(Eq, Show)
+pub struct DeletedProject {
+    pub id: str,
+    pub name: str,
+    pub deleted_at_ms: u64,
+}
+
+/// Moves the project's folder to the trash: its board, pictures and pages. `None` when there is
+/// no such project.
+pub fn Store.delete_project(s: Store, project: str) -> Option<DeletedProject>
+    needs { std.sys.Fs, std.sys.Clock } fails { ModelError } {
+    let lock: Option<std.os.Fd> = lock_project(s.folder, project)
+    defer unlock(move lock)
+    let dir: str = s.project_dir(project)?
+    if !is_dir(dir) { return .None }
+    let trash: str = std.path.join(s.folder, "trash")
+    let name: str = safe_name(project)?
+    let at: u64 = now_ms()
+    while path_exists(std.path.join(trash, "${name}.${at}")) { at += 1 }
+    let id: str = "${name}.${at}"
+    try {
+        std.sys.Fs.make_dir_all(trash)?
+        std.sys.Fs.rename(dir, std.path.join(trash, id))?
+    } catch {
+        e => fail ModelError.IoAt { path: dir.clone(), source: e },
+    }
+    .Some(DeletedProject { id, name, deleted_at_ms: at })
+}
+
+/// What is in the trash, the last deleted first.
+pub fn Store.deleted_projects(s: Store) -> Vec<DeletedProject> needs { std.sys.Fs } {
+    let out: Vec<DeletedProject> = []
+    let trash: str = std.path.join(s.folder, "trash")
+    for entry in entries_of(trash) {
+        if deleted_project(entry.name) is .Some(found) && is_dir(std.path.join(trash, entry.name)) {
+            let at: u64 = 0
+            while at < out.len() && out[at].deleted_at_ms > found.deleted_at_ms { at += 1 }
+            out.insert(at, found) ?? ()
+        }
+    }
+    out
+}
+
+priv fn deleted_project(id: str) -> Option<DeletedProject> {
+    let parts: Vec<str> = id.split(".")
+    if parts.len() != 2 { return .None }
+    let checked: Result<str, ModelError> = try safe_name(parts[0])
+    let .Ok(name) = checked else { return .None }
+    if name != parts[0] { return .None }
+    let stamp: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(deleted_at_ms) = stamp else { return .None }
+    .Some(DeletedProject { id: id.clone(), name, deleted_at_ms })
+}
+
+/// Takes a project out of the trash. False when its name is in use again, `None` when the trash
+/// has no such id.
+pub fn Store.undelete_project(s: Store, id: str) -> Option<bool>
+    needs { std.sys.Fs } fails { ModelError } {
+    let .Some(found) = deleted_project(id) else { return .None }
+    let from: str = std.path.join(std.path.join(s.folder, "trash"), id)
+    if !is_dir(from) { return .None }
+    let lock: Option<std.os.Fd> = lock_project(s.folder, found.name)
+    defer unlock(move lock)
+    if is_file(s.board_path(found.name)?) { return .Some(false) }
+    let dir: str = s.project_dir(found.name)?
+    try {
+        std.sys.Fs.rename(from, dir)?
+    } catch {
+        e => fail ModelError.IoAt { path: dir.clone(), source: e },
+    }
+    .Some(true)
+}
+
 /// Holds other processes and threads that share this data folder out of a read-modify-write.
 /// Best effort: a folder where the lock file cannot be made is used without one.
 priv fn lock_project(root: str, project: str) -> Option<std.os.Fd> needs { std.sys.Fs } {

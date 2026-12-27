@@ -140,6 +140,7 @@
     theme: "dark",
     project: "default",
     projects: [],
+    deletedBoards: [], // { id, name, deletedAtMs }, the last one first
     cards: [],
     edges: [],
     areas: [],
@@ -1199,6 +1200,7 @@
       const res = await apiPost("projects.list", {}, "");
       if (Array.isArray(res.projects)) {
         state.projects = res.projects;
+        state.deletedBoards = res.deleted || [];
       }
     } catch (_) {
       // Fallback if server doesn't list projects yet
@@ -5309,7 +5311,11 @@
     closeTyping();
     flushCardNudge();
     const mark = e.target.closest && e.target.closest(".mark");
-    const rows = mark ? markActions(mark.dataset.id) : placeActions(e);
+    showContextMenu(mark ? markActions(mark.dataset.id) : placeActions(e), e);
+  }
+
+  function showContextMenu(rows, e) {
+    closeMenu();
     dom.contextMenu.textContent = "";
     for (const row of rows) {
       if (!row) {
@@ -5552,6 +5558,11 @@ The board I have open is the project "${state.project}": name it on every call. 
     if (others.length === 0) menu.appendChild(make("div", "popover-note", "Other boards will be listed here."));
     const more = make("div", "popover-buttons");
     more.appendChild(onPress(make("button", "menu-btn", "New board…"), () => openModal("project")));
+    const here = state.projects.find((p) => p.name === state.project);
+    if (here && !here.isDefault) {
+      const remove = () => openHome().then(() => deleteBoard(here.name));
+      more.appendChild(onPress(make("button", "menu-btn is-danger", "Delete this board"), remove));
+    }
     if (state.auth.authRequired) more.appendChild(onPress(make("button", "menu-btn", "Sign out"), onSignOut));
     menu.appendChild(more);
   }
@@ -5748,6 +5759,71 @@ The board I have open is the project "${state.project}": name it on every call. 
     return sortedBoards().filter((board) => board.name.toLowerCase().includes(wanted));
   }
 
+  function boardRowActions(board) {
+    const rows = [
+      ["Open", () => openBoard(board.name), { key: "↵" }],
+      ["Open in a new tab", () => window.open(boardLink(board.name), "_blank", "noopener")],
+      ["Copy link", () => copyText(boardLink(board.name), "Copied the link to this board")],
+    ];
+    if (board.isDefault) return rows; // the server always has this one
+    return rows.concat([null, ["Delete board", () => deleteBoard(board.name), { danger: true }]]);
+  }
+
+  async function deleteBoard(name) {
+    try {
+      if (name === state.project) {
+        const main = state.projects.find((p) => p.isDefault);
+        flushCardNudge();
+        closeTyping();
+        await state.boardQueue; // a late change would make the folder again
+        await switchProject(main ? main.name : state.auth.defaultProject || "default", { fit: true });
+        dom.homeBackName.textContent = `Back to ${state.project}`;
+      }
+      await apiPost("projects.delete", { name }, "");
+      showToast(`Deleted ${name}. You can restore it below the boards.`);
+    } catch (err) {
+      showToast(err.message || "The board could not be deleted", { color: "var(--danger)" });
+    }
+    await showBoardsAgain();
+  }
+
+  async function restoreBoard(gone) {
+    try {
+      await apiPost("projects.restore", { id: gone.id }, "");
+      showToast(`${gone.name} is back`);
+    } catch (err) {
+      showToast(err.message || "The board could not be restored", { color: "var(--danger)" });
+    }
+    await showBoardsAgain();
+  }
+
+  async function showBoardsAgain() {
+    await loadProjects();
+    if (!homeIsOpen()) return;
+    renderHome();
+    dom.homeFilter.focus();
+    await Promise.all(state.projects.filter((board) => !state.home.pictures.has(board.name)).map(loadHomePicture));
+  }
+
+  function renderDeletedBoards() {
+    if (state.deletedBoards.length === 0 || dom.homeFilter.value.trim()) return;
+    const box = make("div", "home-deleted");
+    box.appendChild(make("div", "popover-label", "DELETED BOARDS"));
+    for (const gone of state.deletedBoards) {
+      const row = make("div", "home-deleted-row");
+      const restore = make("button", "menu-btn", "Restore");
+      restore.setAttribute("aria-label", `Restore ${gone.name}`);
+      restore.addEventListener("click", () => restoreBoard(gone));
+      row.append(
+        make("span", "home-deleted-name", gone.name),
+        make("span", "popover-note", new Date(gone.deletedAtMs).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })),
+        restore
+      );
+      box.appendChild(row);
+    }
+    dom.homeCards.appendChild(box);
+  }
+
   function renderHome() {
     const boards = shownBoards();
     state.home.selected = clamp(state.home.selected, 0, Math.max(boards.length - 1, 0));
@@ -5763,13 +5839,27 @@ The board I have open is the project "${state.project}": name it on every call. 
         make("div", "home-card-name", board.name),
         make("div", "home-card-detail", artboardWords(board.artboardCount || 0) + openedWords(board.name))
       );
-      card.append(picture, text);
+      const more = make("button", "home-more", "⋯");
+      more.title = "More";
+      more.setAttribute("aria-label", `Actions for ${board.name}`);
+      const openMore = (e, at) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showContextMenu(boardRowActions(board), at);
+      };
+      more.addEventListener("click", (e) => {
+        const r = more.getBoundingClientRect();
+        openMore(e, { clientX: r.left, clientY: r.bottom + 4 });
+      });
+      card.addEventListener("contextmenu", (e) => openMore(e, e));
+      card.append(picture, text, more);
       dom.homeCards.appendChild(card);
       fillHomePicture(picture, board.name);
     });
     if (boards.length === 0) {
       dom.homeCards.appendChild(make("div", "home-none", `No board is called “${dom.homeFilter.value.trim()}”. Esc shows every board again.`));
     }
+    renderDeletedBoards();
   }
 
   function onHomeKey(e) {
@@ -6258,6 +6348,10 @@ The board I have open is the project "${state.project}": name it on every call. 
       return;
     }
     if (homeIsOpen()) {
+      if (e.key === "Escape" && closeMenu()) {
+        dom.homeFilter.focus();
+        return;
+      }
       onHomeKey(e);
       return;
     }

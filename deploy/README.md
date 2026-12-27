@@ -138,7 +138,7 @@ Open your server URL (`https://canvas.example.com` or `https://<machine>.<tailne
 - **Navigation:**
   - **Desktop (Mac / Windows / Linux):** Trackpad or wheel pan/zoom, the Hand tool or `Space` and drag to pan, a map in the corner. The tools, menus and [shortcuts](../docs/BOARD.md) are those of the Mac app.
   - **iPad & iPhone:** Single-finger pan, two-finger pinch-to-zoom, tap to select cards and elements.
-- **Projects:** Switch boards or create new ones from the menu on the board's name, or see all of them with `Cmd+O`.
+- **Projects:** Switch boards or create new ones from the menu on the board's name, or see all of them with `Cmd+O`. Boards are deleted and restored there too.
 - **Artboard Edit mode:** Double-click (or double-tap) an artboard to inspect elements, nudge/resize, edit text inline, and apply lossless byte-range patches directly on the server workspace.
 - **Arranging and drawing:** Notes, sticky notes, areas, arrows between cards, pen, marker, shapes, text and an eraser in the bottom bar, with a mouse, a finger or a stylus. Drag a frame around several cards to move them together, and a corner to resize one. A drawing made while the server cannot be reached stays on the screen and is saved later.
 - **Telling an agent what to change:** **Annotate** (`K`): click something on a slide or frame a part of it, write what should change, and say in the agent's chat that you marked it. [How it works](../docs/BOARD.md#notes-on-slides-in-the-browser).
