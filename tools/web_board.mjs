@@ -1249,6 +1249,33 @@ const parts = {
     await p.shot("boards-menu");
     await p.click(...(await p.spot("#boards-menu a")));
     check("the menu opens the other one", await until(async () => (await name()) === "ikinci-pano"));
+    // deleting boards
+    await p.key("o", { mod: CMD });
+    const names = () => p.ev("[...document.querySelectorAll('.home-card')].map((e) => e.dataset.name).sort().join()");
+    const gone = () => p.ev("[...document.querySelectorAll('.home-deleted-name')].map((e) => e.textContent).join()");
+    const has = (want) => until(async () => (await names()) === want);
+    const rows = () =>
+      p.ev("[...document.querySelectorAll('#context-menu button span')].map((e) => e.textContent).join()");
+    const drawn = () => until(() => p.ev("document.querySelectorAll('.home-picture img').length === 4")); // the list is drawn again when it arrives
+    await has("default,ikinci-pano") && await drawn();
+    await sleep(200);
+    await p.click(...(await p.spot('.home-card[data-name="default"] .home-more')));
+    check("the main board cannot be deleted", (await rows()) === "Open,Open in a new tab,Copy link", await rows());
+    await p.key("Escape");
+    check("Escape closes only the menu of a board", await p.hidden("context-menu") && !(await p.hidden("home")));
+    await p.click(...(await p.spot('.home-card[data-name="ikinci-pano"] .home-more')));
+    await p.shot("boards-delete");
+    await p.click(...(await p.spot("#context-menu .is-danger")));
+    check("deletes the open board and shows the main one", await has("default") && (await name()) === "default");
+    check("it is listed as deleted", (await gone()) === "ikinci-pano", await gone());
+    await p.shot("boards-deleted");
+    await p.click(...(await p.spot(".home-deleted-row button")));
+    check("restores it", await has("default,ikinci-pano") && (await gone()) === "");
+    await p.click(...(await p.spot('.home-card[data-name="ikinci-pano"] .home-picture')));
+    await until(async () => (await name()) === "ikinci-pano" && await p.hidden("home"));
+    await p.click(...(await p.spot("#btn-boards")));
+    await p.click(...(await p.spot("#boards-menu .is-danger")));
+    check("the menu on the name deletes too", await has("default") && (await gone()) === "ikinci-pano");
     check("no errors in the page", p.errors.length === 0, p.errors.join("\n"));
   },
 };

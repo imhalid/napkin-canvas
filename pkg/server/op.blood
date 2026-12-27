@@ -5,13 +5,13 @@
 namespace server
 
 /// Every `POST /api/{op}` operation.
-pub const OPERATIONS: [str; 37] = [
+pub const OPERATIONS: [str; 39] = [
     "board.get", "card.add", "card.update", "card.delete", "connect", "disconnect", "board.restore", "show", "draw",
     "artboard.list", "artboard.open", "artboard.create", "artboard.duplicate", "artboard.inspect", "artboard.tree",
     "artboard.patch", "artboard.shot", "export.pdf", "fonts.list", "font.install", "selection.get", "selection.set",
     "agents.list", "agent.join", "agent.cursor", "agent.claim", "agent.release", "agent.broadcast", "mentions",
     "mention.reply", "mention.done", "mention.wait", "events.wait", "projects.list", "projects.create", "file.read",
-    "file.write",
+    "file.write", "projects.delete", "projects.restore",
 ]
 
 /// What running an operation needs. `std.sys.Host`, `std.tasks.PoolTasks` and
@@ -141,6 +141,8 @@ priv fn dispatch(ctx: Ctx, op: str, move body: std.json.Value, live: () -> bool)
         "events.wait" => events_wait(ctx, read_input("EventsWaitInput", move body)?, live)?
         "projects.list" => projects_list(ctx)?
         "projects.create" => projects_create(ctx, read_input("ProjectCreateInput", move body)?)?
+        "projects.delete" => projects_delete(ctx, read_input("ProjectDeleteInput", move body)?)?
+        "projects.restore" => projects_restore(ctx, read_input("ProjectRestoreInput", move body)?)?
         "file.read" => file_read(ctx, read_input("FileReadInput", move body)?)?
         "file.write" => file_write(ctx, read_input("FileWriteInput", move body)?)?
         _ => fail ServerError.not_found("Unknown operation `$op`")

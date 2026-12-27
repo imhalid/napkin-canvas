@@ -1,13 +1,14 @@
 namespace mcp
 
-/// Operations `canvas-server` implements (ARCHITECTURE.md); `selection.set` is human-only.
-priv const SERVER_OPS: [str; 37] = [
+/// Operations `canvas-server` implements (ARCHITECTURE.md); `selection.set`, `projects.delete` and
+/// `projects.restore` are human-only.
+priv const SERVER_OPS: [str; 39] = [
     "board.get", "card.add", "card.update", "card.delete", "connect", "disconnect", "board.restore", "show", "draw",
     "mentions", "mention.reply", "mention.done", "mention.wait", "artboard.list", "artboard.open", "artboard.create",
     "artboard.duplicate", "artboard.inspect", "artboard.tree", "artboard.patch", "artboard.shot", "export.pdf",
     "fonts.list", "font.install", "projects.list", "projects.create", "file.read", "file.write", "selection.get",
     "selection.set", "agent.join", "agent.cursor", "agent.claim", "agent.release", "agent.broadcast", "agents.list",
-    "events.wait",
+    "events.wait", "projects.delete", "projects.restore",
 ]
 
 priv fn is_server_op(op: str) -> bool {

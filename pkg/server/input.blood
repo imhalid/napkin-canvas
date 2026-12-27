@@ -48,6 +48,8 @@ priv fn record_fields(name: str) -> Option<str> {
         "WaitInput" => .Some("seconds ?u64")
         "EventsWaitInput" => .Some("since ?u64, types =[]str, seconds ?u64")
         "ProjectCreateInput" => .Some("name str")
+        "ProjectDeleteInput" => .Some("name str")
+        "ProjectRestoreInput" => .Some("id str")
         "FileReadInput" => .Some("path str, encoding ?str")
         "FileWriteInput" => .Some("path str, content str, encoding ?str")
         "LoginInput" => .Some("token =str")

@@ -71,6 +71,9 @@ priv fn projects_list(ctx: Ctx) -> str needs { std.sys.Fs } fails { ServerError 
     }
     let out = Obj.new()
     out.raw("projects", json_array(listed))
+    let deleted: Vec<str> = []
+    for gone in ctx.state.store.deleted_projects() { deleted.push(deleted_json(gone).finish()) }
+    if deleted.len() > 0 { out.raw("deleted", json_array(deleted)) }
     out.finish()
 }
 
@@ -90,6 +93,41 @@ priv fn projects_create(ctx: Ctx, input: Input) -> str needs { OpServices } fail
     out.flag("ok", true)
     out.text("name", name)
     out.flag("created", !existed)
+    out.finish()
+}
+
+priv fn deleted_json(gone: model.DeletedProject) -> Obj {
+    let o = Obj.new()
+    o.text("id", gone.id)
+    o.text("name", gone.name)
+    o.count("deletedAtMs", gone.deleted_at_ms)
+    o
+}
+
+/// Only the person deletes boards, so no MCP tool leads here.
+priv fn projects_delete(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let name = checked_name((input.text("name") ?? "").trim())?
+    // Its folder may be the watched one, and calls that name no board go to it.
+    if name == ctx.state.config.default_project { fail ServerError.bad_request("`$name` is the main board of this server and cannot be deleted. Delete its cards instead") }
+    let moved: Result<Option<model.DeletedProject>, model.ModelError> = try ctx.state.store.delete_project(name)
+    let .Some(gone) = from_board(move moved)? else { fail ServerError.not_found("There is no board `$name`") }
+    // Whoever has it open sees that nothing is left.
+    let _ = ctx.state.collab.publish_board(name, model.Board.default())
+    let out = deleted_json(gone)
+    out.flag("ok", true)
+    out.finish()
+}
+
+priv fn projects_restore(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let id: str = (input.text("id") ?? "").trim().clone()
+    let moved: Result<Option<bool>, model.ModelError> = try ctx.state.store.undelete_project(id)
+    let .Some(is_back) = from_board(move moved)? else { fail ServerError.not_found("No deleted board has the id ${debug_str(id)}") }
+    let name: str = id.split(".")[0].clone()
+    if !is_back { fail ServerError.bad_request("There is a new board `$name`. Delete that one first") }
+    let _ = ctx.state.collab.publish_board(name, ctx.state.board(name)?)
+    let out = Obj.new()
+    out.flag("ok", true)
+    out.text("name", name)
     out.finish()
 }
 

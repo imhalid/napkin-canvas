@@ -118,6 +118,37 @@ fn play_projects(h: Harness) needs { PlayServices } fails { Trouble } {
     assert listed.each("projects", "name") == ["alpha", "deck"]
     assert listed.at("projects.0.isDefault") == "false"
     assert listed.at("projects.0.cardCount") == "0"
+    assert !listed.has("deleted")
+
+    // A deleted board waits in the trash with everything in its folder.
+    let write = h.call_in("alpha", "file.write", "", "{'path':'a.html','content':'<h1>Hi</h1>'}")?
+    assert write.status == 200
+    assert h.call_in("alpha", "card.add", "", "{'kind':'note','text':'keep me'}")?.status == 200
+    let id = h.ok("projects.delete", "", "{'name':'alpha'}")?.at("id")
+    assert id.starts_with("alpha.")
+    let after = h.ok("projects.list", "", "{}")?
+    assert after.each("projects", "name") == ["deck"]
+    assert after.each("deleted", "id") == [id.clone()]
+    assert h.status("projects.delete", "{'name':'alpha'}")? == 404
+    // Looking at it from a page that still has it open does not bring it back.
+    assert h.call_in("alpha", "board.get", "", "{}")?.count("cards") == 0
+    assert h.ok("projects.list", "", "{}")?.count("projects") == 1
+
+    // Not over a new board of the same name.
+    h.ok("projects.create", "", "{'name':'alpha'}")?
+    assert h.status("projects.restore", "{'id':'$id'}")? == 400
+    h.ok("projects.delete", "", "{'name':'alpha'}")?
+    assert h.ok("projects.list", "", "{}")?.count("deleted") == 2
+    assert h.ok("projects.restore", "", "{'id':'$id'}")?.at("name") == "alpha"
+    assert h.call_in("alpha", "board.get", "", "{}")?.at("cards.0.text") == "keep me"
+    assert h.call_in("alpha", "file.read", "", "{'path':'a.html'}")?.at("content") == "<h1>Hi</h1>"
+    assert h.ok("projects.list", "", "{}")?.count("deleted") == 1
+
+    // The main board stays, and no name leads out of the folder.
+    assert h.status("projects.delete", "{'name':'deck'}")? == 400
+    assert h.status("projects.delete", "{'name':'../locks'}")? == 400
+    assert h.status("projects.delete", "{'name':''}")? == 400
+    for bad in ["", "alpha", "nope.1", "../projects/alpha.1", "..", "alpha.1/../../projects"] { assert h.status("projects.restore", "{'id':'$bad'}")? == 404 }
 }
 
 test "fonts: of the system, cached, and by source" {
