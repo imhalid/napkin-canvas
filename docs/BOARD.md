@@ -70,6 +70,8 @@ Artboards are drawn, never executed: no JavaScript runs, and nothing is loaded f
 
 The shortcuts also work on a Russian (ЙЦУКЕН) keyboard layout.
 
+In the browser a right click opens a menu with what can be done there: edit, annotate, duplicate, export or delete an artboard, delete the selected cards, change an element of the open artboard, or make a new artboard. On a touch screen, rest a finger for half a second. Deleting an artboard takes it off the board and keeps its HTML file, and `Cmd+Z` brings it back.
+
 In the browser the board has the same tool bar, map, menus and shortcuts, and so has editing an artboard. On a touch screen one finger or a stylus draws, and two fingers move and zoom the board. A narrow window leaves out the map. Boards are created and opened by name there: what concerns folders on your Mac (opening one, showing it in Finder) is in the app only.
 
 Agents read what you put on the board as data: `board_get` returns every note, text, shape and stroke with its position, colour and points. `artboard_shot` draws only the HTML file, so a mark over a slide is not in the agent's screenshot. To point an agent at one element, pin a note to it with `M` while you edit the artboard, or use the Annotate tool of the browser.

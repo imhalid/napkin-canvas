@@ -108,6 +108,7 @@ body {
   -moz-osx-font-smoothing: grayscale;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 button,
@@ -1534,6 +1535,57 @@ body:has(#home:not(.is-hidden)) .hud-bottom-left {
 .notes-menu {
   right: calc(var(--hud-margin) + var(--safe-right));
   width: min(340px, calc(100vw - 2 * var(--hud-margin)));
+}
+
+.context-menu {
+  min-width: 200px;
+  gap: 1px;
+  padding: 5px;
+  outline: none;
+}
+
+.context-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.context-row:hover,
+.context-row:focus-visible {
+  outline: none;
+  background: var(--hover-bg);
+}
+
+.context-row.is-danger {
+  color: var(--danger);
+}
+
+.context-row kbd {
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11px;
+}
+
+@media (pointer: coarse) {
+  .context-row {
+    padding: 12px;
+    font-size: 14px;
+  }
+
+  .context-row kbd {
+    display: none;
+  }
 }
 
 /* Notes on slides */
