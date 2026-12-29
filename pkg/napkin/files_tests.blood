@@ -64,6 +64,11 @@ test "inspect reports overflows and files that did not load" {
         assert out.contains("\"edges\":[\"right\",\"bottom\"]") && out.contains("\"kind\":\"viewport\"")
         assert out.split("\"edges\"").len() == 2
         assert out.contains("missing.css") && out.contains("https://example.com/blocked.png")
+        let first = std.json.encode(inspect_output(d, file, .None, .None, 1))
+        assert first == std.json.encode(inspect_output(d, file, .None, .None, 0))
+        assert first.contains("\"total\":4") && first.contains("\"truncated\":true")
+        assert first.contains("\"tag\":\"html\"") && !first.contains("\"tag\":\"body\"")
+        assert first.contains("missing.css") && first.contains("\"edges\":[\"right\",\"bottom\"]")
 
         let .Inspect(args) = typed(["inspect", file.clone(), "--tree", "--max-depth", "2", "--width", "800", "--height", "600"])? else { fail failure("unexpected") }
         run_inspect(args)?

@@ -26,7 +26,13 @@ fn inspect_output(d: doc.ArtboardDoc, file: str, selector: Option<str>, point: O
     let wanted = normalize_optional(selector)
     let hit: Option<model.ElementHit> = .None
     let elements: Vec<model.ElementHit> = []
-    if point is .Some(at) {
+    let cap = std.num.max(limit, 1)
+    let full_count: Option<u64> = .None
+    if point.is_none() && wanted.is_none() {
+        let (prefix, count) = doc.inspect_prefix(d, cap)
+        elements = move prefix
+        full_count = .Some(count)
+    } else if point is .Some(at) {
         elements = only_matching(d, doc.hit_test_stack(d, at.0, at.1), wanted)
         hit = doc.hit_test(d, at.0, at.1)
     } else {
@@ -35,9 +41,9 @@ fn inspect_output(d: doc.ArtboardDoc, file: str, selector: Option<str>, point: O
             if doc.find_element_by_selector(d, one) is .Some(found) { elements.push(found) }
         }
     }
-    let total = elements.len()
+    let total = full_count ?? elements.len()
     let shown: Vec<std.json.Value> = []
-    for i in 0..std.num.min(total, std.num.max(limit, 1)) { shown.push(jvalue(elements[i])) }
+    for i in 0..std.num.min(elements.len(), cap) { shown.push(jvalue(elements[i])) }
     let truncated = total > shown.len()
     jobject([
         ("file", jstr(file)),
