@@ -110,7 +110,7 @@ fn play_origins(h: Harness) needs { PlayServices } fails { Trouble } {
     assert preflight.status == 204
     assert preflight.field("access-control-allow-origin") == studio
     assert preflight.field("access-control-allow-credentials") == "true"
-    assert lower(preflight.field("access-control-allow-headers")) == "content-type, authorization, x-canvas-token, x-canvas-agent"
+    assert lower(preflight.field("access-control-allow-headers")) == "content-type, authorization, x-canvas-token, x-canvas-agent, x-canvas-board"
     assert preflight.field("access-control-allow-methods") == "GET, POST, OPTIONS"
 
     let allowed = h.send("POST", "/api/board.get", "Origin: $studio\r\n", "{}")?

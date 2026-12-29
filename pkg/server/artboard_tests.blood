@@ -163,4 +163,8 @@ priv fn open_outside(h: Harness) needs { PlayServices } fails { Trouble } {
     assert again.at("existing") == "true"
     assert again.at("id") == opened.at("id")
     assert h.status("artboard.open", "{'path':'tokens.css'}")? == 400 // not html
+
+    let poster = "${h.root}/outside/poster.html"
+    write_file(poster, "<style>html { width: 600px; height: 400px }</style><h1>Poster</h1>")?
+    assert h.ok("artboard.open", "Codex", "{'path':'$poster'}")?.at("viewport") == "[600,400]"
 }

@@ -1,0 +1,222 @@
+/// The window on Linux: what `native/window.c` makes with X11, in the words of this package.
+namespace mac
+
+/// `Wanted` there.
+@repr(C)
+pub struct Wanted {
+    width: f64, height: f64, min_width: f64, min_height: f64, x: f64, y: f64,
+    placed: u32, resizable: u32, activate: u32, accessory: u32, ignore_mouse: u32, behind: u32, transparent: u32, spare: u32 = 0,
+}
+
+/// `Said` there: one event. Which fields it uses is in `said_event`; its text comes with `text`.
+@derive(Copy) @repr(C)
+pub struct Said {
+    kind: u32 = 0, a: u32 = 0, b: u32 = 0, c: u32 = 0,
+    x: f64 = 0.0, y: f64 = 0.0, dx: f64 = 0.0, dy: f64 = 0.0,
+    n: u64 = 0, len: u64 = 0,
+}
+
+/// Main thread only.
+pub extern service Win {
+    @target(os: "linux") fn open(wanted: Wanted, @ptr title: [u8], len: u64) -> u32 = "nkw_open"
+    @target(os: "linux") fn can_open() -> u32 = "nkw_can_open"
+    @target(os: "linux") fn close() = "nkw_close"
+    @target(os: "linux") fn next(timeout_ns: u64, mut out: Said) -> u32 = "nkw_next"
+    @target(os: "linux") fn text(@ptr mut out: [u8], len: u64) = "nkw_text"
+    @target(os: "linux") fn push(said: Said, @ptr text: [u8], len: u64) = "nkw_push"
+    @target(os: "linux") fn redraw() = "nkw_request_redraw"
+    @target(os: "linux") fn rate() -> f64 = "nkw_refresh_rate"
+    @target(os: "linux") fn metrics(mut width: u32, mut height: u32) -> f64 = "nkw_metrics"
+    @target(os: "linux") fn id() -> u64 = "nkw_window_id"
+    @target(os: "linux") fn device() -> u64 = "nkw_device"
+    @target(os: "linux") fn queue() -> u64 = "nkw_queue"
+    @target(os: "linux") fn title(@ptr title: [u8], len: u64) = "nkw_set_title"
+    @target(os: "linux") fn theme(dark: u32) = "nkw_set_theme"
+    @target(os: "linux") fn system_dark() -> bool = "nkd_dark"
+    @target(os: "linux") fn is_full() -> u32 = "nkw_is_full"
+    @target(os: "linux") fn full(on: u32) = "nkw_set_full"
+    @target(os: "linux") fn focus() = "nkw_focus"
+    @target(os: "linux") fn ime(on: u32) = "nkw_set_ime"
+    @target(os: "linux") fn ime_spot(left: f64, bottom: f64) = "nkw_set_ime_spot"
+    @target(os: "linux") fn cursor(icon: u32) = "nkw_set_cursor"
+    @target(os: "linux") fn paste(what: u32, most: u64, mut len: u64) -> Option<Addr> = "nkw_paste"
+    @target(os: "linux") fn copy(what: u32, @ptr bytes: [u8], len: u64, @ptr text: [u8], text_len: u64) -> u32 = "nkw_copy"
+    @target(os: "linux") fn use_clipboard(@ptr name: [u8]) = "nkw_use_clipboard"
+    @target(os: "linux") fn ask(save: u32, @ptr title: [u8], @ptr dir: [u8], @ptr name: [u8]) -> u64 = "nkw_ask"
+    @target(os: "linux") fn next_frame(mut width: u32, mut height: u32) -> u64 = "nkw_next_frame"
+    @target(os: "linux") fn show_frame() = "nkw_show_frame"
+    @target(os: "linux") fn local_time(@ptr mut out: [u8], most: u64) -> u64 = "nkw_local_time"
+    @target(os: "linux") fn load(@ptr mut out: [u8], from: Addr, bytes: u64) -> Addr = "memcpy"
+}
+
+// ---- What is copied
+
+const CLIP_TEXT: u32 = 0
+const CLIP_CARDS: u32 = 1
+const CLIP_FILES: u32 = 2
+const CLIP_PNG: u32 = 3
+/// The length of something that is larger than asked for.
+priv const TOO_LARGE: u64 = 18_446_744_073_709_551_615
+
+/// `Err` when it has more than `most` bytes.
+fn pasted(what: u32, most: u64) -> Result<Option<Vec<u8>>, ()> needs { Win } {
+    if !(std.os.target() is .Linux) { return .Ok(.None) }
+    let len: u64 = 0
+    let from = Win.paste(what, most, mut len)
+    if len == TOO_LARGE { return .Err(()) }
+    let .Some(at) = from else { return .Ok(.None) }
+    let bytes = std.bytes.Bytes.zeroed(len)
+    if len > 0 { let _ = Win.load(mut bytes.slice_mut(0, len), at, len) }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move bytes)))
+}
+fn pasted_text(what: u32) -> Option<str> needs { Win } {
+    match pasted(what, 0) {
+        .Ok(.Some(bytes)) => .Some(std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(bytes)))
+        _ => .None
+    }
+}
+fn copy_linux(what: u32, bytes: [u8], text: str) -> bool needs { Win } {
+    if !(std.os.target() is .Linux) { return false }
+    let other = std.bytes.of_str(text)
+    Win.copy(what, bytes, bytes.len(), other, other.len()) != 0
+}
+
+// ---- Dialogs
+
+fn ask_portal(save: bool, title: str, dir: str, name: str) -> Option<u64> needs { Win } {
+    if !(std.os.target() is .Linux) { return .None }
+    let token = Win.ask(if save { 1 } else { 0 }, std.bytes.of_str("$title\0"), std.bytes.of_str("$dir\0"), std.bytes.of_str("$name\0"))
+    if token != 0 { .Some(token) } else { .None }
+}
+
+// ---- Events
+
+/// What came with an event, cut at its NULs.
+priv fn parts(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            out.push(std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(bytes[start..i].to_vec())))
+            start = i + 1
+        }
+    }
+    out
+}
+
+fn next_linux(timeout_ns: u64) -> Option<Event> needs { Win } {
+    if !(std.os.target() is .Linux) { return .None }
+    let said = Said {}
+    if Win.next(timeout_ns, mut said) == 0 { return .None }
+    let text = std.bytes.Bytes.zeroed(said.len)
+    if said.len > 0 { Win.text(mut text.slice_mut(0, said.len), said.len) }
+    .Some(said_event(said, std.bytes.Bytes.into_vec(move text)))
+}
+
+fn said_event(s: Said, text: Vec<u8>) -> Event {
+    let whole = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(text.clone()))
+    match s.kind {
+        1 => .Woken
+        2 => .RedrawRequested
+        3 => .CloseRequested
+        4 => .QuitRequested
+        5 => .SurfaceResized { width: s.a, height: s.b, scale_factor: s.x }
+        6 => .ScaleFactorChanged { width: s.a, height: s.b, scale_factor: s.x }
+        7 => .Focused(s.a != 0)
+        8 => .Occluded(s.a != 0)
+        9 => .ThemeChanged(if s.a != 0 { .Dark } else { .Light })
+        10 => .PointerMoved { x: s.x, y: s.y }
+        11 => .PointerEntered { x: s.x, y: s.y }
+        12 => .PointerLeft { x: s.x, y: s.y }
+        13 => .PointerButton {
+            state: if s.c != 0 { .Pressed } else { .Released },
+            button: match s.a {
+                0 => .Left
+                1 => .Right
+                2 => .Middle
+                3 => .Back
+                4 => .Forward
+                other => .Other(other)
+            },
+            x: s.x, y: s.y, clicks: 1, activation: false,
+        }
+        14 => .MouseWheel {
+            delta: if s.a != 0 { .PointDelta(s.dx, s.dy) } else { .LineDelta(s.dx, s.dy) }, phase: .Moved, source: if s.a != 0 { .Finger } else { .Wheel }, x: s.x, y: s.y,
+        }
+        15 => .PinchGesture { delta: s.dx, phase: .Moved, x: s.x, y: s.y }
+        16 => {
+            let typed = parts(text)
+            .KeyboardInput(key_event(RawKey {
+                // 4: the code is this package's already
+                scancode: if s.c & 4 != 0 { s.a } else { scancode_of(s.a) },
+                characters: typed.get(0) ?? "", ignoring: typed.get(1) ?? "", unmodified: typed.get(2) ?? "", modifiers: ModifiersState.from_bits(s.b), pressed: s.c & 1 != 0, repeat: s.c & 2 != 0,
+            }))
+        }
+        17 => .ModifiersChanged(ModifiersState.from_bits(s.a))
+        18 => .Ime(.Preedit(whole, if s.a != 0 { .Some((s.b.to_u64(), s.c.to_u64())) } else { .None }))
+        19 => .Ime(.Commit(whole))
+        20 => .FilesHovered { x: s.x, y: s.y, count: s.a }
+        21 => .FilesHoverLeft
+        22 => .FilesDropped { x: s.x, y: s.y, paths: split_paths(text) }
+        23 => .DialogClosed { token: s.n, path: if s.a != 0 { .Some(whole) } else { .None } }
+        _ => .Woken
+    }
+}
+
+/// The code this package has for a key, which is that of macOS, from the number the Linux kernel gives it.
+fn scancode_of(key: u32) -> u32 {
+    match key {
+        1 => 0x35, 2 => 0x12, 3 => 0x13, 4 => 0x14, 5 => 0x15, 6 => 0x17, 7 => 0x16, 8 => 0x1a, 9 => 0x1c, 10 => 0x19, 11 => 0x1d,
+        12 => 0x1b, 13 => 0x18, 14 => 0x33, 15 => 0x30, 16 => 0x0c, 17 => 0x0d, 18 => 0x0e, 19 => 0x0f, 20 => 0x11, 21 => 0x10,
+        22 => 0x20, 23 => 0x22, 24 => 0x1f, 25 => 0x23, 26 => 0x21, 27 => 0x1e, 28 => 0x24, 29 => 0x3b, 30 => 0x00, 31 => 0x01,
+        32 => 0x02, 33 => 0x03, 34 => 0x05, 35 => 0x04, 36 => 0x26, 37 => 0x28, 38 => 0x25, 39 => 0x29, 40 => 0x27, 41 => 0x32,
+        42 => 0x38, 43 => 0x2a, 44 => 0x06, 45 => 0x07, 46 => 0x08, 47 => 0x09, 48 => 0x0b, 49 => 0x2d, 50 => 0x2e, 51 => 0x2b,
+        52 => 0x2f, 53 => 0x2c, 54 => 0x3c, 55 => 0x43, 56 => 0x3a, 57 => 0x31, 58 => 0x39, 59 => 0x7a, 60 => 0x78, 61 => 0x63,
+        62 => 0x76, 63 => 0x60, 64 => 0x61, 65 => 0x62, 66 => 0x64, 67 => 0x65, 68 => 0x6d, 69 => 0x47, 71 => 0x59, 72 => 0x5b,
+        73 => 0x5c, 74 => 0x4e, 75 => 0x56, 76 => 0x57, 77 => 0x58, 78 => 0x45, 79 => 0x53, 80 => 0x54, 81 => 0x55, 82 => 0x52,
+        83 => 0x41, 86 => 0x0a, 87 => 0x67, 88 => 0x6f, 89 => 0x5e, 96 => 0x4c, 97 => 0x3e, 98 => 0x4b, 100 => 0x3d, 102 => 0x73,
+        103 => 0x7e, 104 => 0x74, 105 => 0x7b, 106 => 0x7c, 107 => 0x77, 108 => 0x7d, 109 => 0x79, 110 => 0x72, 111 => 0x75,
+        113 => 0x4a, 114 => 0x49, 115 => 0x48, 116 => 0x7f, 117 => 0x51, 121 => 0x5f, 122 => 0x68, 123 => 0x66, 124 => 0x5d,
+        125 => 0x37, 126 => 0x36, 127 => 0x6e, 183 => 0x69, 184 => 0x6b, 185 => 0x71, 186 => 0x6a, 187 => 0x40, 188 => 0x4f,
+        189 => 0x50, 190 => 0x5a,
+        // Outside of what macOS has, so that it is told apart from every key there
+        other => 0x1000 + other,
+    }
+}
+
+// ---- The window
+
+/// Why `open` found no window system.
+priv const NO_LIBRARIES: u32 = 1
+priv const OPEN_ALREADY: u32 = 3
+priv const NOT_BUILT: u32 = 4
+
+fn open_linux(config: WindowConfig) needs { Win } fails { Error } {
+    if !(std.os.target() is .Linux) { fail .NotBuilt }
+    let (x, y) = config.position ?? (0.0, 0.0)
+    let title = std.bytes.of_str(config.title)
+    let how = Win.open(Wanted {
+        width: config.width, height: config.height, min_width: config.min_width, min_height: config.min_height, x, y,
+        placed: flag(config.position.is_some()), resizable: flag(config.resizable), activate: flag(config.activate), accessory: flag(config.accessory),
+        ignore_mouse: flag(config.ignore_mouse), behind: flag(config.behind), transparent: flag(config.transparent),
+    }, title, title.len())
+    match how {
+        0 => ()
+        NO_LIBRARIES => fail .NoLibraries
+        OPEN_ALREADY => fail .AlreadyOpen
+        NOT_BUILT => fail .NotBuilt
+        _ => fail .NoDisplay
+    }
+}
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// What keeps a window from opening here, for a person to read. `None` when nothing does.
+pub fn why_no_window() -> Option<str> needs { Sys } {
+    if std.os.target() is .MacOs { return .None }
+    match Win.can_open() {
+        0 => .None
+        NO_LIBRARIES => .Some("libX11 and libXi are not installed")
+        NOT_BUILT => .Some("this build has none, because the headers of libX11, libXi and libXrandr were not installed when it was made")
+        _ => .Some("there is no X11 display to open it on (on Wayland, XWayland has to run)")
+    }
+}

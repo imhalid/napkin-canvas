@@ -229,9 +229,10 @@ priv fn is_html(path: str) -> bool {
     ext == "html" || ext == "htm"
 }
 
+/// AVIF counts where it cannot be drawn too: boards go from one machine to another.
 priv fn is_image(path: str) -> bool {
     let ext = extension(path)
-    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "avif" || ext == "svg"
+    ext == "avif" || mac.is_supported_extension(ext)
 }
 
 priv fn is_url(raw: str) -> bool {

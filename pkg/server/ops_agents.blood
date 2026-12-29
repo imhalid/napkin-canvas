@@ -296,7 +296,11 @@ priv fn mention_wait(ctx: Ctx, input: Input, live: () -> bool) -> str needs { Op
                 break
             }
             let now = std.sys.Clock.now()
-            if now >= deadline || ctx.state.is_shutting_down() || !live() { return mentions_answer([], true) }
+            if now >= deadline || ctx.state.is_shutting_down() || !live() {
+                // Asked last: a board that closes just now is not to pass for time that is up.
+                if ctx.state.is_closed() { fail closed_board(ctx.state.name()) }
+                return mentions_answer([], true)
+            }
             bell.wait(std.num.min(deadline - now, WAIT_SLICE_NS))
         }
     }
@@ -308,6 +312,7 @@ priv fn events_wait(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std
     for t in EVENT_TYPES { known.push(t.clone()) }
     for t in types { if !known.contains(t) { fail ServerError.bad_request("Unknown event type `$t`: use ${std.text.join(known, ", ")}") } }
     let heard = ctx.hub.wait_events(input.whole("since"), types, wait_ms(input)) { => !ctx.state.is_shutting_down() && live() }
+    if heard.is_none() && ctx.state.is_closed() { fail closed_board(ctx.state.name()) }
     let out = heard ?? EventWaitOutput { events: [], next: ctx.hub.seq(), timed_out: true }
     out.json()
 }

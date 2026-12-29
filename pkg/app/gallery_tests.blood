@@ -1,0 +1,456 @@
+/// The images of a board's cards, with the work of the threads done between two frames.
+namespace app
+
+/// `n` image cards in rows of twenty, 300 by 200 with 20 between them, each of a file of its own.
+priv fn photo_board(dir: str, n: u64, w: u32, h: u32) -> model.Board needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let board = model.Board {}
+    let file = plain_png(w, h)
+    for i in 0..n {
+        std.sys.Fs.write("$dir/photo-$i.png", file)?
+        let at = model.Rect.new((i % 20).to_f64() * 320.0, (i / 20).to_f64() * 220.0, 300.0, 200.0)
+        let card = model.Card.new(.Image, at)
+        card.id = "photo-$i"
+        card.image = .Some("$dir/photo-$i.png")
+        board.cards.push(card)
+    }
+    board
+}
+
+/// `quiet_view` of this board, drawn by the CPU.
+priv fn photo_view(running: server.CanvasServer, board: model.Board) -> BoardView needs { AppServices } fails { AppError } {
+    let v = quiet_view(running)?
+    v.gallery.clear(true)
+    v.board = board.clone()
+    v.sync_manager()
+    move v
+}
+
+/// What is seen of the board from `x`, `y` on, with this many px for each unit of it.
+priv fn look_at(x: f64, y: f64, w: f64, h: f64, scale: f32) -> Look {
+    let seen = model.Rect.new(x, y, w, h)
+    Look { seen, scale, fast: false, next: seen, next_scale: scale, device: 0 }
+}
+
+/// A frame, and then all that it asked for.
+priv fn photo_frame(mut v: BoardView, mut frames: Frames, look: Look) -> bool needs { AppServices } {
+    let more = v.collect_photos(mut frames)
+    v.ask_photos(look)
+    std.sync.Shared.with(v.links.pool, { p => p.photos.work_here() })
+    more
+}
+
+/// Frames until nothing is missing. Returns how many.
+priv fn settle(mut v: BoardView, mut frames: Frames, look: Look) -> u64 needs { AppServices } {
+    for n in 1..1000u64 {
+        let more = photo_frame(mut v, mut frames, look)
+        if !more && !std.sync.Shared.with(v.links.pool, { p => p.photos.has_results() }) { return n }
+    }
+    0
+}
+
+priv fn photo_counts(v: BoardView) -> PhotoCounts { std.sync.Shared.with(v.links.pool, { p => p.photos.counts() }) }
+
+test "a board of three hundred pictures opens before one is unpacked, and the next time none is" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "many", false)?
+        defer running.close()
+        let board = photo_board(dir, 300, 90, 60)?
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        // The last four rows are in view.
+        let look = look_at(0.0, 11.0 * 220.0, 6400.0, 880.0, 0.25)
+        for again in [false, true] {
+            let v = photo_view(running, board)?
+            defer BoardView.free(move v)
+            for card in board.cards { assert v.manager.edition(card.id) != 0 }
+            assert v.manager.card_images.is_empty() && photo_counts(v) == PhotoCounts {}
+            let _ = v.collect_photos(mut frames)
+            v.ask_photos(look)
+            assert photo_counts(v) == PhotoCounts {} && v.gallery.tiles_flying == TILES_ASKED && v.gallery.tiles.slot_count() == 0
+
+            // What is in view comes first, and no frame gets more than it can take.
+            let (before, frames_seen): (u64, u64) = (0, 0)
+            while v.gallery.tiles.slot_count() < 80 {
+                let _ = photo_frame(mut v, mut frames, look)
+                let now = v.gallery.tiles.slot_count()
+                assert now - before <= TILES_PER_FRAME && v.gallery.tiles_flying <= TILES_ASKED
+                before = now
+                frames_seen += 1
+                assert frames_seen < 100
+            }
+            for i in 220..300u64 { assert v.gallery.tiles.get("photo-$i").is_some() }
+            assert settle(mut v, mut frames, look) > 0
+            assert v.gallery.tiles.slot_count() == 300 && v.gallery.tiles.page_count() == 5 && v.gallery.tiles_flying == 0
+            assert v.manager.card_images.is_empty() && v.gallery.sharp.len() == 0 && v.gallery.broken.is_empty()
+            assert photo_counts(v) == (if again { PhotoCounts { from_disk: 300 } } else { PhotoCounts { made: 300 } })
+            assert v.gallery.tidied && std.sys.Fs.list("${v.data_dir}/thumbs")?.len() == 300
+            let pages: Vec<u32> = []
+            v.gallery.names(mut pages)
+            assert pages.len() == 5
+
+            // A file that was saved again is read again, and no other. Its old tile stays until then.
+            if again {
+                std.sys.Fs.write("$dir/photo-7.png", plain_png(60, 90))?
+                assert v.manager.reload_path("$dir/photo-7.png", v.board) == 1
+                assert v.gallery.tiles.get("photo-7") is .Some(old) && (old.content_w, old.content_h) == (90, 60)
+                let _ = settle(mut v, mut frames, look)
+                assert v.gallery.tiles.get("photo-7") is .Some(new) && (new.content_w, new.content_h) == (60, 90)
+                assert photo_counts(v) == PhotoCounts { from_disk: 300, made: 1 }
+            }
+
+            // Without its card a picture has no tile, also when a worker still has it.
+            v.manager.bump("photo-1")
+            v.gallery.tidied = true
+            let _ = v.collect_photos(mut frames)
+            v.ask_photos(look)
+            assert v.gallery.tiles_flying == 1
+            v.board.cards.truncate(1)
+            v.dirty = true
+            v.sync_manager()
+            assert v.gallery.tiles_flying == 0 && v.gallery.tiles.slot_count() == 1 && v.gallery.tiles.page_count() == 1
+            let _ = settle(mut v, mut frames, look)
+            assert v.gallery.tiles.slot_count() == 1 && v.gallery.cards.len() == 1
+        }
+    }
+}
+
+test "a picture is sharp while somebody is close, and only then" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "sharp", false)?
+        defer running.close()
+        let v = photo_view(running, photo_board(dir, 3, 1200, 800)?)?
+        defer BoardView.free(move v)
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        let (far, close) = (look_at(-10.0, -10.0, 2000.0, 1000.0, 0.5), look_at(-10.0, -10.0, 320.0, 220.0, 2.0))
+
+        let _ = settle(mut v, mut frames, far)
+        assert v.gallery.tiles.slot_count() == 3 && v.gallery.sharp.len() == 0 && v.gallery.sharp_image("photo-0").is_none()
+        // 600 px across are 552 at least
+        let _ = settle(mut v, mut frames, close)
+        assert v.gallery.sharp.len() == 1 && v.gallery.sharp.edge("photo-0") == .Some(1024)
+        assert v.gallery.sharp_image("photo-0") is .Some(s) && s.size == (1200.0, 800.0) && s.part.is_none() && s.whole.image.w == 1024
+        // On the way out it stays as sharp as it is, and what goes off screen is not dropped at once.
+        let _ = settle(mut v, mut frames, Look { fast: true, ..look_at(-10.0, -10.0, 2000.0, 1000.0, 0.5) })
+        assert v.gallery.sharp.edge("photo-0") == .Some(1024)
+        let _ = settle(mut v, mut frames, Look { fast: true, ..look_at(5000.0, 0.0, 10.0, 10.0, 2.0) })
+        assert v.gallery.sharp.len() == 1
+        // On the way in the next size is there before the camera is.
+        let past = look_at(-10.0, -10.0, 80.0, 55.0, 8.0)
+        let _ = settle(mut v, mut frames, Look { fast: true, next: past.seen, next_scale: 8.0, ..close })
+        assert v.gallery.sharp.edge("photo-0") == .Some(2048)
+        let made_on_the_way = photo_counts(v).made
+        let _ = settle(mut v, mut frames, past)
+        assert photo_counts(v).made == made_on_the_way
+        assert v.gallery.sharp.edge("photo-0") == .Some(2048) && v.gallery.sharp_image("photo-0") is .Some(s) && s.whole.image.w == 1200
+        let _ = settle(mut v, mut frames, far)
+        assert v.gallery.sharp.len() == 0 && v.gallery.sharp.bytes() == 0 && v.gallery.tiles.slot_count() == 3
+
+        // In a back tab only the tiles stay.
+        let _ = settle(mut v, mut frames, close)
+        assert v.gallery.sharp.len() == 1
+        v.rest()
+        assert v.gallery.sharp.len() == 0 && v.gallery.tiles.slot_count() == 3
+        // Lost with the graphics card, all of it is made again, from the thumbnails on disk.
+        let made = photo_counts(v).made
+        v.gallery.clear(true)
+        assert v.gallery.tiles.slot_count() == 0
+        let _ = settle(mut v, mut frames, far)
+        assert v.gallery.tiles.slot_count() == 3 && photo_counts(v) == PhotoCounts { made, from_disk: 3 }
+
+        // A file that is gone by the time somebody goes close is asked for once.
+        std.sys.Fs.remove("$dir/photo-0.png")?
+        assert settle(mut v, mut frames, close) < 10
+        assert v.gallery.sharp.len() == 0 && v.gallery.tiles.get("photo-0").is_some()
+    }
+}
+
+test "of a picture larger than any texture the part in view is unpacked" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "parts", false)?
+        defer running.close()
+        let board = photo_board(dir, 1, 9000, 60)?
+        board.cards[0].h = 2.0
+        let v = photo_view(running, board)?
+        defer BoardView.free(move v)
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        // Twice as many px as it has: 60 units of the 300 are in view, and half as much again is kept ready.
+        let look = look_at(120.0, -1.0, 60.0, 5.0, 60.0)
+        let _ = settle(mut v, mut frames, look)
+        assert v.gallery.sharp.edge("photo-0") == .Some(4096)
+        let .Some(part) = v.gallery.parts.detail("photo-0") else { assert false; return }
+        assert part.scale == 1.0 && part.source == sk.Rect { x: 3150.0, y: 0.0, w: 2700.0, h: 60.0 }
+        assert (part.image.image.w, part.image.image.h) == (2700, 60)
+        // A small step needs no other.
+        let _ = settle(mut v, mut frames, look_at(130.0, -1.0, 60.0, 5.0, 60.0))
+        assert v.gallery.parts.detail("photo-0") is .Some(same) && same.image.image.id == part.image.image.id
+        let _ = settle(mut v, mut frames, look_at(0.0, -1.0, 60.0, 5.0, 60.0))
+        assert v.gallery.parts.detail("photo-0") is .Some(next) && next.source.x == 0.0 && next.source.w == 2250.0
+        let _ = settle(mut v, mut frames, look_at(0.0, -1.0, 300.0, 5.0, 1.0))
+        assert v.gallery.parts.len() == 0
+    }
+}
+
+test "a large picture is unpacked once, whole, and then nothing is missing anywhere on it" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "own", false)?
+        defer running.close()
+        let board = photo_board(dir, 1, 6000, 60)?
+        board.cards[0].h = 3.0
+        let v = photo_view(running, board)?
+        defer BoardView.free(move v)
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        let _ = settle(mut v, mut frames, look_at(0.0, -1.0, 300.0, 5.0, 1.0))
+        let made = photo_counts(v).made
+        // All of it already while the camera is on its way to it.
+        let way = look_at(0.0, -1.0, 300.0, 5.0, 1.0)
+        let _ = settle(mut v, mut frames, Look { fast: true, next_scale: 5.0, into: .Some(model.Point.new(130.0, 1.0)), ..way })
+        assert v.gallery.sharp.edge("photo-0") == .Some(6000)
+        for x in [120.0f64, 0.0, 240.0] {
+            let _ = settle(mut v, mut frames, look_at(x, -1.0, 60.0, 5.0, 40.0))
+            assert v.gallery.sharp.edge("photo-0") == .Some(6000) && v.gallery.parts.len() == 0 && photo_counts(v).made == made + 1
+        }
+        assert v.gallery.sharp_image("photo-0") is .Some(s) && (s.whole.image.w, s.whole.image.h) == (6000, 60)
+        // Nor when it is asked to be smaller, for others beside it.
+        let less = render.TextureRequest { id: "photo-0", picture_id: 1, viewport: [6000, 60], edge: .Some(4096) }
+        assert v.part_needed(less, v.board.cards[0].rect(), look_at(120.0, -1.0, 60.0, 5.0, 40.0)) is .Nothing
+    }
+}
+
+test "the camera is expected where its last steps lead" {
+    let a = model.Camera { x: 100.0, y: 50.0, z: 0.5 }
+    let panned = moved_on(a, model.Camera { x: 90.0, y: 54.0, z: 0.5 }, 3.0)
+    assert std.f64.abs(panned.x - 60.0) < 0.001 && std.f64.abs(panned.y - 66.0) < 0.001 && panned.z == 0.5
+    // Zoomed about a point, which stays where it is.
+    let at = model.Point.new(700.0, 300.0)
+    let b = model.zoom_at(a, at, 0.6)
+    let on = moved_on(a, b, 2.0)
+    let there = model.zoom_at(b, at, 0.6 * 1.44)
+    assert zoomed_in_to(a, b) is .Some(p) && std.f64.abs(p.x - (at.x - a.x) / a.z) < 0.01 && std.f64.abs(p.y - (at.y - a.y) / a.z) < 0.01
+    assert zoomed_in_to(b, a) is .None && zoomed_in_to(a, panned) is .None
+    assert std.f64.abs(on.z - there.z) < 0.001 && std.f64.abs(on.x - there.x) < 0.01 && std.f64.abs(on.y - there.y) < 0.01
+    let most = moved_on(a, model.zoom_at(a, at, 5.0), 9.0)
+    let end = model.zoom_at(a, at, model.MAX_ZOOM)
+    assert most.z == model.MAX_ZOOM && std.f64.abs(most.x - end.x) < 0.01 && std.f64.abs(most.y - end.y) < 0.01
+}
+
+test "a pasted file that turns out to be damaged is said to be, until it is saved again" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.Fs.make_dir_all("$dir/board")?
+        let running = server_in("$dir/board", "paste", true)?
+        defer running.close()
+        let v = photo_view(running, model.Board {})?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        // Two hundred at once, and one that ends after it said how large it is.
+        let paths: Vec<str> = []
+        for i in 0..200u64 {
+            paths.push("$dir/shot-$i.png")
+            std.sys.Fs.write(paths[i], plain_png(40, 20))?
+        }
+        std.sys.Fs.write("$dir/half.png", plain_png(400, 100)[..33].to_vec())?
+        paths.push("$dir/half.png")
+        v.paste_files(mut ui, paths)
+        assert v.board.cards.len() == 201 && v.toast.is_none() && v.board.cards[200].w == v.board.cards[200].h * 4.0
+        assert photo_counts(v) == PhotoCounts {}
+        v.sync_manager()
+        assert photo_counts(v) == PhotoCounts {} && v.manager.card_images.is_empty()
+
+        let look = look_at(-100000.0, -100000.0, 200000.0, 200000.0, 0.01)
+        assert settle(mut v, mut frames, look) > 0
+        let half = v.board.cards[200].id.clone()
+        assert v.gallery.tiles.slot_count() == 200 && v.gallery.broken.len() == 1 && v.gallery.broken.contains(half)
+        assert v.manager.load_error(half).is_some() && v.gallery.tiles_flying == 0
+        let tried = photo_counts(v)
+        assert settle(mut v, mut frames, look) == 1 && photo_counts(v) == tried
+
+        // One on the web is not fetched.
+        let own = v.board.cards[0].image.clone()
+        v.board.cards[0].image = .Some("https://example.com/a.png")
+        v.dirty = true
+        v.sync_manager()
+        assert v.gallery.broken.contains(v.board.cards[0].id) && v.gallery.tiles.slot_count() == 199
+        v.board.cards[0].image = own
+        v.dirty = true
+        v.sync_manager()
+        let _ = settle(mut v, mut frames, look)
+        assert !v.gallery.broken.contains(v.board.cards[0].id) && v.gallery.tiles.slot_count() == 200
+
+        let copied = v.board.cards[200].image ?? ""
+        std.sys.Fs.write(copied, plain_png(400, 100))?
+        assert v.manager.reload_path(canonical(copied), v.board) == 1
+        let _ = settle(mut v, mut frames, look)
+        assert v.gallery.tiles.slot_count() == 201 && v.gallery.broken.is_empty() && v.manager.load_error(half).is_none()
+    }
+}
+
+test "with very many pictures the tiles are small, and larger where they are drawn larger" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "crowd", false)?
+        defer running.close()
+        // Six hundred cards of four files: how many cards there are is what counts here.
+        let board = photo_board(dir, 4, 330, 220)?
+        for i in 4..600u64 {
+            let card = board.cards[i % 4].clone()
+            card.id = "photo-$i"
+            card.x = (i % 20).to_f64() * 320.0
+            card.y = (i / 20).to_f64() * 220.0
+            board.cards.push(card)
+        }
+        let v = photo_view(running, model.Board { cards: board.cards[..500].to_vec() })?
+        defer BoardView.free(move v)
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        let (all, some) = (look_at(-10.0, -10.0, 6400.0, 6700.0, 0.2), look_at(-10.0, -10.0, 1280.0, 880.0, 0.7))
+        let _ = settle(mut v, mut frames, all)
+        assert !v.gallery.many && v.gallery.tiles.slot_count() == 500 && v.gallery.tiles.page_count() == 8
+
+        // A hundred more while two of them are being made: these come out as large ones.
+        v.manager.bump("photo-1")
+        v.manager.bump("photo-2")
+        let _ = v.collect_photos(mut frames)
+        v.ask_photos(all)
+        v.board = board.clone()
+        v.dirty = true
+        v.sync_manager()
+        let _ = settle(mut v, mut frames, all)
+        assert v.gallery.many && v.gallery.tiles.slot_count() == 600 && v.gallery.tiles.page_count() == 3 && v.gallery.tiles_flying == 0
+        assert v.gallery.large.slot_count() == 0 && v.gallery.tile_width("photo-1") == 120
+
+        // Sixteen are close enough for large ones. No texture is made for them.
+        let _ = settle(mut v, mut frames, some)
+        assert v.gallery.large.slot_count() == 16 && v.gallery.tile_width("photo-0") == 248 && v.gallery.tile_width("photo-19") == 120
+        assert v.gallery.sharp.len() == 0 && v.gallery.large.page_count() == 1
+        let _ = settle(mut v, mut frames, all)
+        assert v.gallery.large.slot_count() == 0 && v.gallery.tiles.slot_count() == 600
+    }
+}
+
+/// Artboards 480 by 270 in a row, each of a page of its own with one stylesheet for all.
+priv fn page_cards(dir: str, n: u64) -> model.Board needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let board = model.Board {}
+    std.sys.Fs.write("$dir/look.css", std.bytes.of_str("h1 { color: red }"))?
+    for i in 0..n {
+        let html = "<!doctype html><html><head><title>Page $i</title><link rel=\"stylesheet\" href=\"look.css\"></head><body><h1>Title $i</h1></body></html>\n"
+        std.sys.Fs.write("$dir/page-$i.html", std.bytes.of_str(html))?
+        board.cards.push(artboard_card("page-$i", "$dir/page-$i.html", i.to_f64() * 500.0, 0.0, .Some(i.to_u32() + 1)))
+    }
+    board
+}
+
+test "a board of many pages opens without laying one out, and those somebody is close to are drawn whole" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "pages", false)?
+        defer running.close()
+        let board = page_cards(dir, 40)?
+        let frames = Frames.on(0, 0, "cpu")
+        defer frames.free()
+        let (all, two) = (look_at(-10.0, -10.0, 20100.0, 300.0, 0.1), look_at(-10.0, -10.0, 1000.0, 300.0, 1.0))
+        for again in [false, true] {
+            let v = photo_view(running, board)?
+            defer BoardView.free(move v)
+            assert v.manager.many && v.manager.doc_count() == 0 && v.manager.pictures.is_empty() && photo_counts(v) == PhotoCounts {}
+            let _ = settle(mut v, mut frames, all)
+            assert v.gallery.tiles.slot_count() == 40 && v.manager.pictures.is_empty() && v.manager.thumbnails.is_empty()
+            assert photo_counts(v) == (if again { PhotoCounts { from_disk: 40 } } else { PhotoCounts { made: 40 } })
+            let _ = v.manager.sync_board_cards(v.board, dir)
+            assert v.manager.revision("page-3") == .Some(doc.content_revision(text_of("$dir/page-3.html")?))
+            let _ = settle(mut v, mut frames, all)
+            assert v.gallery.tiles_flying == 0 && v.gallery.pages_flying == 0
+
+            let _ = settle(mut v, mut frames, two)
+            assert v.manager.pictures.len() == 2 && v.manager.pictures.contains("page-0") && v.manager.pictures.contains("page-1") && v.manager.doc_count() == 0
+            if !again { continue }
+
+            // The stylesheet is in all of them, a page in itself alone.
+            let before = photo_counts(v)
+            assert v.manager.reload_path("$dir/page-9.html", v.board) == 1
+            let _ = settle(mut v, mut frames, all)
+            assert photo_counts(v) == PhotoCounts { from_disk: before.from_disk + 1, ..before }
+            std.sys.Fs.write("$dir/look.css", std.bytes.of_str("h1 { color: green; font-size: 99px }"))?
+            assert v.manager.reload_path("$dir/look.css", v.board) == 40
+            let _ = settle(mut v, mut frames, all)
+            assert photo_counts(v) == PhotoCounts { from_disk: before.from_disk + 1, made: before.made + 40 }
+
+            // Clicked, one is read here, and has a new tile once it was changed.
+            assert v.manager.hit_test("page-5", model.Point.new(20.0, 40.0)).is_some() && v.manager.doc_count() == 1
+            std.sys.Fs.write("$dir/page-5.html", std.bytes.of_str("<!doctype html><title>Other</title><h1>Other</h1>"))?
+            assert v.manager.reload_path("$dir/page-5.html", v.board) == 1
+            let _ = settle(mut v, mut frames, all)
+            assert v.gallery.tiles.slot_count() == 40 && v.gallery.card("page-5").shown == v.manager.edition("page-5")
+
+            // One that is gone is said to be, and is there again with its file.
+            std.sys.Fs.remove("$dir/page-8.html")?
+            let _ = v.manager.reload_path("$dir/page-8.html", v.board)
+            let _ = settle(mut v, mut frames, all)
+            assert v.gallery.tiles.get("page-8").is_some()
+
+            // Four are read here again.
+            v.board.cards.truncate(4)
+            v.dirty = true
+            v.sync_manager()
+            assert !v.manager.many && v.manager.pictures.len() == 4 && v.manager.thumbnails.len() == 2 && v.gallery.tiles.slot_count() == 4
+        }
+    }
+}
+
+test "a pool that is closed does nothing more" {
+    provide { std.sys.Host, mac.ImageIo, mac.Metal, sk.Lib } {
+        let pool = PhotoPool.new()
+        for i in 0..40u64 {
+            assert pool.submit(PhotoJob { owner: 1, id: "$i", edition: 1, path: "/nowhere", work: .Tile(248), data_dir: "/nowhere", folder: "/nowhere", device: 0 })
+        }
+        pool.close()
+        pool.work(|| ())
+        assert !pool.has_results()
+        assert !pool.submit(PhotoJob { owner: 1, id: "late", edition: 1, path: "/nowhere", work: .Tile(248), data_dir: "/nowhere", folder: "/nowhere", device: 0 })
+        PhotoPool.release(move pool)
+    }
+}
+
+test "of more sharp images than fit all are made less sharp" {
+    let whole: Vec<render.TextureRequest> = []
+    for i in 0..18u64 { whole.push(render.TextureRequest { id: "$i", picture_id: 1, viewport: [4000, 3000], edge: if i == 0 { .Some(512) } else { .Some(2048) } }) }
+    fit_edges(mut whole, false)
+    assert whole[0].edge == .Some(512)
+    for r in whole[1..] { assert r.edge == .Some(1024) }
+    // The one that is being zoomed in to stays as it is
+    whole[0] = render.TextureRequest { id: "0", picture_id: 1, viewport: [6000, 4000], edge: .Some(6000) }
+    for i in 1..18u64 { whole[i].edge = .Some(2048) }
+    fit_edges(mut whole, true)
+    assert whole[0].edge == .Some(6000)
+    for r in whole[1..] { assert r.edge == .Some(1024) }
+    whole.truncate(5)
+    whole[1].edge = .Some(4096)
+    fit_edges(mut whole, true)
+    assert whole[0].edge == .Some(6000) && whole[1].edge == .Some(2048)
+    for i in 0..5u64 { whole[i].edge = .Some(2048) }
+    fit_edges(mut whole, false)
+    for r in whole { assert r.edge == .Some(2048) }
+}

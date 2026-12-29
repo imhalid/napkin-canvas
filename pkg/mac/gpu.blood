@@ -54,6 +54,7 @@ pub shareable extern service Metal {
     fn find_own_obj_opt(to: Obj, s: Sel, a: Obj, b: Option<Addr>) -> Option<Owned> = "objc_msgSend"
     fn describe_texture(to: Obj, s: Sel, format: u64, w: u64, h: u64, mips: bool) -> Option<Obj> = "objc_msgSend"
     fn replace(to: Obj, s: Sel, move r: Region3, level: u64, @ptr bytes: [u8], row: u64) = "objc_msgSend"
+    fn replace_from(to: Obj, s: Sel, move r: Region3, level: u64, from: Addr, row: u64) = "objc_msgSend"
     fn replace_words(to: Obj, s: Sel, move r: Region3, level: u64, @ptr words: [u32], row: u64) = "objc_msgSend"
     fn copy_texture(
         to: Obj,
@@ -85,6 +86,37 @@ pub shareable extern service Metal {
     fn device() -> Option<Owned> = "MTLCreateSystemDefaultDevice"
     fn store_bytes(to: Addr, @ptr from: [u8], bytes: u64) -> Addr = "memcpy"
     fn load_bytes(@ptr mut out: [u8], from: Addr, bytes: u64) -> Addr = "memcpy"
+
+    // The same on Linux, in `native/vulkan.c`
+    @target(os: "linux") fn vk_device() -> u64 = "nkv_new_device"
+    @target(os: "linux") fn vk_queue(device: u64) -> u64 = "nkv_new_queue"
+    @target(os: "linux") fn vk_library(device: u64, @ptr words: [u32], n: u64) -> u64 = "nkv_new_library"
+    @target(os: "linux") fn vk_pipeline(library: u64, @ptr vertex: [u8], vertex_len: u64, @ptr fragment: [u8], fragment_len: u64, format: u32, blend: u32) -> u64 = "nkv_new_pipeline"
+    @target(os: "linux") fn vk_buffer(device: u64, bytes: u64) -> u64 = "nkv_new_buffer"
+    @target(os: "linux") fn vk_room(buffer: u64, mut bytes: u64) -> Option<Addr> = "nkv_room"
+    @target(os: "linux") fn vk_texture(device: u64, format: u32, w: u32, h: u32, mips: u32, target: u32) -> u64 = "nkv_new_texture"
+    @target(os: "linux") fn vk_write(texture: u64, x: u32, y: u32, w: u32, h: u32, @ptr bytes: [u8], len: u64) -> u32 = "nkv_write"
+    @target(os: "linux") fn vk_write_words(texture: u64, x: u32, y: u32, w: u32, h: u32, @ptr words: [u32], len: u64) -> u32 = "nkv_write"
+    @target(os: "linux") fn vk_read(texture: u64, x: u32, y: u32, w: u32, h: u32, @ptr mut out: [u8], len: u64) -> u32 = "nkv_read"
+    @target(os: "linux") fn vk_free(object: u64) = "nkv_free"
+    @target(os: "linux") fn vk_is_lost(object: u64) -> bool = "nkv_is_lost"
+    @target(os: "linux") fn vk_lose(device: u64) = "nkv_lose"
+    @target(os: "linux") fn vk_max_size(device: u64) -> u32 = "nkv_max_size"
+    @target(os: "linux") fn vk_memory(device: u64) -> u64 = "nkv_memory"
+    @target(os: "linux") fn vk_commands(queue: u64) -> u64 = "nkv_new_commands"
+    @target(os: "linux") fn vk_pass(commands: u64, target: u64, clear: u32, r: f64, g: f64, b: f64, a: f64) -> u64 = "nkv_new_pass"
+    @target(os: "linux") fn vk_use_pipeline(pass: u64, pipeline: u64) = "nkv_pipeline"
+    @target(os: "linux") fn vk_use_buffer(pass: u64, buffer: u64, at: u64, slot: u32) = "nkv_buffer"
+    @target(os: "linux") fn vk_small(pass: u64, @ptr bytes: [u8], len: u64, slot: u32) = "nkv_small"
+    @target(os: "linux") fn vk_use_texture(pass: u64, texture: u64, slot: u32) = "nkv_texture"
+    @target(os: "linux") fn vk_quads(pass: u64, first: u32, count: u32) = "nkv_quads"
+    @target(os: "linux") fn vk_end_pass(pass: u64) = "nkv_end_pass"
+    @target(os: "linux") fn vk_make_mips(commands: u64, texture: u64) = "nkv_make_mips"
+    @target(os: "linux") fn vk_copy_whole(commands: u64, from: u64, to: u64) -> u32 = "nkv_copy_whole"
+    @target(os: "linux") fn vk_commit(commands: u64) = "nkv_commit"
+    @target(os: "linux") fn vk_wait(commands: u64) = "nkv_wait"
+    @target(os: "linux") fn vk_state(commands: u64) -> u32 = "nkv_state"
+    @target(os: "linux") fn vk_time_ns(commands: u64) -> u64 = "nkv_time_ns"
 }
 
 // Outside this package objects of Metal are numbers, 0 for none.

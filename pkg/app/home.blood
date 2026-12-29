@@ -1,4 +1,5 @@
-/// The home screen: the boards on this machine's list, one card each.
+/// The home screen: the boards on this machine's list, one card each. Over an open board it is the
+/// picker, a short list of them.
 ///
 /// `Shelf` has the boards and `Loader` looks at their folders; `Home` adds the pointer, the keys,
 /// the card menu and the New board dialog. What the person picks is left in `request` for the shell.
@@ -15,9 +16,11 @@ priv const LINE_SCROLL_POINTS: f64 = 40.0
 /// What the app needs to answer an event.
 pub bundle AppServices = {
     Drawing,
+    mac.ImageIo,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Net,
     std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
@@ -29,14 +32,14 @@ pub enum Request {
     Open(model.BoardRecord)
     /// Go back to the board that is open behind.
     Back
+    /// From the picker to the home screen.
+    All
+    /// Install the newer version.
+    Update
 }
 
 /// A message, and when it went up.
 priv struct Toast { text: str, since_ns: u64 }
-
-/// The board that stays open while the home screen shows.
-@derive(Eq)
-pub struct Behind { folder: str, name: str }
 
 /// The New board dialog: what is typed, and the folder the board's folder goes in.
 priv struct NewBoard {
@@ -72,12 +75,16 @@ pub struct Home {
     scroll: f64 = 0.0
     cursor: model.Point = model.Point { x: 0.0, y: 0.0 }
     pressed: Option<str> = .None
-    cursor_shown: mac.CursorIcon = .Default
-    targets: Vec<render.HudHitTarget> = []
+    /// `None` while the pointer is over something else in the window.
+    cursor_shown: Option<mac.CursorIcon> = .None
+    pub targets: Vec<render.HudHitTarget> = []
     toast: Option<Toast> = .None
     /// The boards whose pictures are loaded, by folder.
     pictured: Vec<str> = []
-    behind: Option<Behind> = .None
+    /// Folders of the boards open in tabs. With any there is one to go back to.
+    open: Vec<str> = []
+    /// Shown as the picker.
+    pub picker: bool = false
     pub request: Option<Request> = .None
     /// The folder panel that is open.
     picking: Option<(u64, Picking)> = .None
@@ -95,9 +102,10 @@ pub fn Home.free(move h: Home) needs { sk.Lib } {
     std.sync.Shared.release_with(move loader, { move l => l.release() })
 }
 
-/// The board behind is closed, and there is nothing to go back to.
-pub fn Home.close_behind(mut h: Home) needs { mac.Sys } {
-    h.behind = .None
+/// Takes the folders of the boards open in tabs as they are now.
+pub fn Home.set_open(mut h: Home, open: Vec<str>) needs { mac.Sys } {
+    if h.open == open { return }
+    h.open = open.clone()
     mac.request_redraw()
 }
 
@@ -106,22 +114,24 @@ pub fn Home.show_toast(mut h: Home, text: str) needs { mac.Sys, mac.Waker } {
     mac.request_redraw()
 }
 
-/// Takes the window and shows the boards as they are now. `behind` is the board that stays open
-/// meanwhile.
-pub fn Home.enter(mut h: Home, modifiers: mac.ModifiersState, theme: render.ThemeMode, behind: Option<Behind>) needs { AppServices } {
-    mac.set_title("Napkin Canvas")
-    mac.set_cursor(.Default)
-    h.cursor_shown = .Default
+/// Takes the window and shows the boards as they are now, over the board in `front` as the picker.
+/// `open` are the folders of the boards open in tabs.
+pub fn Home.enter(mut h: Home, modifiers: mac.ModifiersState, theme: render.ThemeMode, front: str, open: Vec<str>, picker: bool) needs { AppServices } {
+    if !picker { mac.set_title("Napkin Canvas") }
+    h.picker = picker
     h.modifiers = modifiers
     h.theme = theme
-    // Coming from a board, the keyboard starts on that board.
-    h.shelf.selected = if behind is .Some(b) { .Some(b.folder.clone()) } else { .None }
-    h.behind = behind.clone()
+    h.open = open.clone()
+    // The picker is for going elsewhere; on the home screen the keyboard starts on the board in front.
+    h.shelf.without = if picker { front.clone() } else { "" }
+    h.shelf.picking = picker
+    h.shelf.moved = false
+    h.shelf.selected = if picker || front.is_empty() { .None } else { .Some(front.clone()) }
     h.request = .None
     h.scroll = 0.0
     // On for as long as the screen shows: typing always goes somewhere.
     mac.set_ime_allowed(true)
-    mac.set_ime_cursor_area(40.0, 40.0, 240.0, 20.0)
+    place_ime(40.0, 40.0, 240.0, 20.0)
     h.refresh()
     h.scroll_to_selection()
 }
@@ -133,6 +143,7 @@ pub fn Home.leave(mut h: Home) -> mac.ModifiersState needs { mac.Sys } {
     h.menu = .None
     h.pressed = .None
     h.toast = .None
+    h.cursor_shown = .None
     h.filter = src.InlineTextEditor.plain("filter", "")
     h.shelf.set_filter("")
     std.mem.replace(mut h.modifiers, mac.ModifiersState.from_bits(0))
@@ -152,7 +163,8 @@ fn Home.ask(h: Home, what: Ask) { std.sync.Shared.with(h.loader, { l => l.ask(wh
 
 fn Home.layout(h: Home) -> render.HomeLayout needs { mac.Sys } {
     let (w, height) = viewport()
-    render.HomeLayout.new((w.to_f32(), height.to_f32()), h.shelf.visible().len())
+    let (size, count) = ((w.to_f32(), height.to_f32()), h.shelf.visible().len())
+    if h.picker { render.HomeLayout.picker(size, count) } else { render.HomeLayout.new(size, count) }
 }
 
 // ---- events
@@ -162,7 +174,10 @@ pub fn Home.on_wake(mut h: Home) needs { mac.Sys, sk.Lib } {
     while std.sync.Shared.with(h.loader, { l => l.try_recv() }) is .Some(found) {
         mac.request_redraw()
         match found {
-            .Summary(summary) => if h.shelf.find(summary.record.folder) is .Some(i) { h.shelf.entries[i].summary = .Some(summary) }
+            .Summary(summary) => if h.shelf.find(summary.record.folder) is .Some(i) {
+                h.shelf.entries[i].summary = .Some(summary)
+                h.shelf.keep_selection_visible()
+            }
             .Picture(folder, picture) => {
                 let at = h.shelf.find(folder)
                 // One scrolled away meanwhile is not kept in memory.
@@ -184,7 +199,10 @@ pub fn Home.on_event(mut h: Home, mut ui: render.Ui, event: mac.Event) needs { A
         }
         .ScaleFactorChanged { .. } => mac.request_redraw()
         .PointerMoved { x, y } => h.on_pointer_moved(model.Point.new(x, y))
-        .PointerLeft { .. } => h.on_pointer_moved(model.Point.new(-1.0, -1.0))
+        .PointerLeft { .. } => {
+            h.on_pointer_moved(model.Point.new(-1.0, -1.0))
+            h.cursor_shown = .None
+        }
         .PointerButton { state, button, x, y, .. } => {
             if button != .Left { return }
             if state == .Pressed { h.on_pointer_pressed(model.Point.new(x, y)) } else { h.on_pointer_released(mut ui, model.Point.new(x, y)) }
@@ -219,22 +237,27 @@ fn Home.target_at(h: Home, at: model.Point) -> Option<str> {
 fn Home.on_pointer_moved(mut h: Home, at: model.Point) needs { mac.Sys } {
     let before = h.target_at(h.cursor)
     h.cursor = at
+    if h.cursor_shown.is_none() {
+        mac.set_cursor(.Default)
+        h.cursor_shown = .Some(.Default)
+    }
     h.update_cursor()
     if h.target_at(at) != before { mac.request_redraw() }
 }
 
 fn Home.update_cursor(mut h: Home) needs { mac.Sys } {
+    let .Some(before) = h.cursor_shown else { return }
     let icon: mac.CursorIcon = .Pointer
     match h.target_at(h.cursor) {
         .Some(id) => {
             if id == render.HOME_FILTER || id == render.HOME_DIALOG_NAME { icon = .Text }
-            if id == render.HOME_SCRIM || id == render.HOME_DIALOG || id == render.HOME_MENU { icon = .Default }
+            if id == render.HOME_SCRIM || id == render.HOME_DIALOG || id == render.HOME_MENU || id == render.PICKER { icon = .Default }
         }
         .None => icon = .Default
     }
-    if icon != h.cursor_shown {
+    if icon != before {
         mac.set_cursor(icon)
-        h.cursor_shown = icon
+        h.cursor_shown = .Some(icon)
     }
 }
 
@@ -279,7 +302,9 @@ priv fn index_after(id: str, prefix: str) -> Option<u64> {
 
 fn Home.on_click(mut h: Home, mut ui: render.Ui, id: str) needs { AppServices } {
     mac.request_redraw()
-    if id == render.HOME_BACK { h.request = .Some(.Back) }
+    if id == render.PICKER_ALL { h.request = .Some(.All) }
+    if id == render.HOME_UPDATE { h.request = .Some(.Update) }
+    if id == render.HOME_SCRIM && h.picker && h.dialog.is_none() { h.request = .Some(.Back) }
     if id == render.HOME_NEW { h.start_new_board(mut ui) }
     if id == render.HOME_OPEN_FOLDER { h.pick_folder(.BoardToOpen) }
     if id == render.HOME_EXAMPLE { h.open_example() }
@@ -310,7 +335,7 @@ fn Home.on_menu(mut h: Home, id: str, index: u64) needs { AppServices } {
     let record = h.shelf.entries[at].record.clone()
     if id == render.HOME_MENU_WINDOW { h.open_card(index, true) }
     if id == render.HOME_MENU_REVEAL {
-        try { launch(reveal_command(record.folder))? } catch { why => h.show_toast("Could not show the folder: ${io_text(why)}") }
+        try { launch(reveal_command(record.folder, true))? } catch { why => h.show_toast("Could not show the folder: ${io_text(why)}") }
     }
     if id == render.HOME_MENU_COPY { h.put_on_clipboard(record.folder, "Copied ${record.folder}") }
     if id == render.HOME_MENU_REMOVE {
@@ -387,13 +412,16 @@ fn Home.create_board(mut h: Home) needs { AppServices } {
     h.dialog = .Some(dialog)
 }
 
+priv const NO_PANEL: str = "The desktop has no folder dialog: install xdg-desktop-portal and its backend, or drop the folder here"
+
 /// Opens the system's folder panel on this window; the answer is a `DialogClosed`.
 fn Home.pick_folder(mut h: Home, picking: Picking) needs { AppServices } {
     if h.picking.is_some() { return }
+    if Quiet.asked() != .No { return h.show_toast("A quiet window opens no panel") }
     let start = model.home_dir() ?? ""
     if picking == .PlaceForNew && h.dialog is .Some(d) && is_dir(d.place) { start = d.place.clone() }
     let title = if picking == .BoardToOpen { "Open a folder of artboards" } else { "Where to keep the new board" }
-    if mac.pick_folder(title, start) is .Some(token) { h.picking = .Some((token, picking)) }
+    if mac.pick_folder(title, start) is .Some(token) { h.picking = .Some((token, picking)) } else if std.os.target() is .Linux { h.show_toast(NO_PANEL) }
 }
 
 fn Home.on_picked(mut h: Home, token: u64, path: Option<str>) needs { AppServices } {
@@ -401,6 +429,7 @@ fn Home.on_picked(mut h: Home, token: u64, path: Option<str>) needs { AppService
     if asked != token { return }
     h.picking = .None
     let .Some(folder) = path else { return }
+    if folder.is_empty() { return h.show_toast(NO_PANEL) }
     if picking == .BoardToOpen { return h.open_folder(folder) }
     if h.dialog.take() is .Some(dialog) {
         dialog.place = folder.clone()
@@ -425,7 +454,8 @@ fn Home.on_key(mut h: Home, mut ui: render.Ui, key: mac.Key, letter: str, text: 
             if h.shelf.selected_index() is .Some(index) { h.open_card(index, primary) }
             return
         }
-        if h.dialog.is_none() && named is .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown {
+        // In the one column of the picker, left and right go through what is typed.
+        if h.dialog.is_none() && (named is .ArrowUp | .ArrowDown || !h.picker && named is .ArrowLeft | .ArrowRight) {
             h.menu = .None
             let (dx, dy): (i64, i64) = match named {
                 .ArrowLeft => (-1, 0)
@@ -444,10 +474,10 @@ fn Home.on_key(mut h: Home, mut ui: render.Ui, key: mac.Key, letter: str, text: 
 }
 
 /// Steps out one level: menu, dialog, filter, then back to the board behind.
-fn Home.on_escape(mut h: Home) {
+pub fn Home.on_escape(mut h: Home) {
     if h.menu.take().is_some() || h.dialog.take().is_some() { return }
-    if h.filter.display_text().is_empty() {
-        if h.behind.is_some() { h.request = .Some(.Back) }
+    if h.picker || h.filter.display_text().is_empty() {
+        if !h.open.is_empty() { h.request = .Some(.Back) }
     } else {
         h.filter = src.InlineTextEditor.plain("filter", "")
         h.apply_filter()
@@ -455,7 +485,7 @@ fn Home.on_escape(mut h: Home) {
 }
 
 fn Home.on_shortcut(mut h: Home, mut ui: render.Ui, letter: str, shift: bool) needs { AppServices } {
-    if shift && letter == "l" { h.theme = h.theme.toggled() }
+    if shift && letter == "l" && !h.picker { h.theme = h.theme.toggled() }
     if letter == "z" { return h.edit(mut ui, { mut e => { let _ = if shift { e.redo() } else { e.undo() } } }) }
     if shift { return }
     match letter {
@@ -487,7 +517,7 @@ fn Home.edit(mut h: Home, mut ui: render.Ui, change: |mut src.InlineTextEditor| 
         h.dialog = .Some(dialog)
     } else {
         // The first-run screen has no filter to type into.
-        if h.shelf.entries.is_empty() { return }
+        if h.shelf.entries.is_empty() && !h.picker { return }
         change(mut h.filter)
         h.menu = .None
         h.apply_filter()
@@ -528,41 +558,38 @@ fn Home.sync_pictures(mut h: Home) needs { mac.Sys, sk.Lib } {
     h.ask(.Pictures(asks))
 }
 
-/// Brings everything a frame shows up to date, and draws one.
-pub fn Home.redraw(mut h: Home, mut frames: Frames, mut ui: render.Ui) needs { AppServices } {
+/// Brings everything a frame shows up to date.
+pub fn Home.refresh_frame(mut h: Home) needs { AppServices } {
     if h.toast is .Some(t) && mac.now_ns() - t.since_ns >= TOAST_NS { h.toast = .None }
     h.scroll = h.scroll.clamp(0.0, h.layout().max_scroll)
     h.sync_pictures()
     h.wall_ms = model.now_ms() - mac.now_ns() / 1_000_000
-    h.draw(mut frames, mut ui)
 }
 
 /// Draws a frame of what is known. Called from the live-resize handler too, which has no other
-/// services.
-pub fn Home.draw(mut h: Home, mut frames: Frames, mut ui: render.Ui) needs { Drawing } {
-    let now_ms = mac.now_ns() / 1_000_000
-    ui.now_ms = now_ms
+/// services. `update` is what the pill of the update says, or empty.
+pub fn Home.draw(mut h: Home, mut c: gfx.Canvas, mut ui: render.Ui, update: str) needs { Drawing } {
     let hovered = h.target_at(h.cursor)
-    let .Some(frame) = frames.begin() else { return mac.request_redraw() }
-    let targets = h.paint(mut frame.canvas, mut ui, h.wall_ms + now_ms, hovered)
-    frames.finish(move frame, ui)
-    h.targets = targets
+    h.targets = h.paint(mut c, mut ui, h.wall_ms + ui.now_ms, hovered, update)
     // What is under the pointer may have changed with the frame.
     if h.target_at(h.cursor) != hovered { mac.request_redraw() }
     h.update_cursor()
 }
 
-priv fn Home.paint(h: Home, mut c: gfx.Canvas, mut ui: render.Ui, wall_ms: u64, hovered: Option<str>) -> Vec<render.HudHitTarget> needs { mac.Sys, sk.Lib } {
+priv fn Home.paint(h: Home, mut c: gfx.Canvas, mut ui: render.Ui, wall_ms: u64, hovered: Option<str>, update: str) -> Vec<render.HudHitTarget> needs { mac.Sys, sk.Lib } {
     let shown = h.shelf.visible()
     let opening = if h.request is .Some(.Open(record)) { record.folder.clone() } else { "" }
-    let behind = if h.behind is .Some(b) { b.folder.clone() } else { "" }
     let details: Vec<str> = []
     for i in shown {
         let e = h.shelf.entries[i]
-        details.push(if e.record.folder == opening { "Opening…" } else if e.summary is .Some(s) { s.detail(wall_ms) } else { "" })
+        details.push(if e.record.folder == opening {
+            "Opening…"
+        } else if h.picker {
+            if h.open.contains(e.record.folder) { "Open now" } else { model.ago(e.record.opened_ms, wall_ms) }
+        } else if e.summary is .Some(s) { s.detail(wall_ms) } else { "" })
     }
     let cards: Vec<render.HomeCard> = []
-    for i in 0..shown.len() { cards.push(card_of(h.shelf.entries[shown[i]], details[i], behind)) }
+    for i in 0..shown.len() { cards.push(card_of(h.shelf.entries[shown[i]], details[i], h.open.contains(h.shelf.entries[shown[i]].record.folder))) }
     let filter_text = h.filter.display_text()
     let name_text = if h.dialog is .Some(d) { d.name.display_text() } else { "" }
     let (w, height) = viewport()
@@ -577,16 +604,16 @@ priv fn Home.paint(h: Home, mut c: gfx.Canvas, mut ui: render.Ui, wall_ms: u64, 
         scroll: h.scroll.to_f32(),
         menu: h.menu,
         dialog: if h.dialog is .Some(d) { .Some(dialog_of(d, name_text)) } else { .None },
-        back: if h.behind is .Some(b) { .Some(b.name) } else { .None },
         connect: h.connect,
         toast: if h.toast is .Some(t) { .Some(t.text) } else { .None },
+        update: if update.is_empty() { .None } else { .Some(update) },
     }
-    render.draw_home(mut c, view, mut ui)
+    if h.picker { render.draw_picker(mut c, view, mut ui) } else { render.draw_home(mut c, view, mut ui) }
 }
 
-priv fn card_of(e: Entry, detail: str, behind: str) -> render.HomeCard from { e, detail } {
+priv fn card_of(e: Entry, detail: str, open_now: bool) -> render.HomeCard from { e, detail } {
     render.HomeCard {
-        name: e.name, folder: e.place, detail, missing: e.is_gone(), blank: e.picture is .Blank, open_now: e.record.folder == behind,
+        name: e.name, folder: e.place, detail, missing: e.is_gone(), blank: e.picture is .Blank, open_now,
         preview: if e.picture is .Ready(image) { .Some(image) } else { .None },
     }
 }
@@ -604,7 +631,7 @@ priv fn dialog_of(d: NewBoard, name: str) -> render.HomeDialog from { d, name } 
 pub fn Home.next_deadline(h: Home, now: u64) -> Option<u64> {
     let toast_ends: Option<u64> = .None
     if h.toast is .Some(t) && t.since_ns + TOAST_NS > now { toast_ends = .Some(t.since_ns + TOAST_NS) }
-    if h.shelf.entries.is_empty() && h.dialog.is_none() { return toast_ends }
+    if h.shelf.entries.is_empty() && h.dialog.is_none() && !h.picker { return toast_ends }
     let blink = now + CARET_NS
     .Some(if toast_ends is .Some(at) { std.num.min(at, blink) } else { blink })
 }

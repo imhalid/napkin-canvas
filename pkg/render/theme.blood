@@ -50,7 +50,10 @@ pub struct Theme {
     pub area_border: gfx.Color
     /// Wires and arrows between cards.
     pub wire: gfx.Color
-    /// Floating toolbar / minimap / project pill.
+    /// The row of tabs at the top of the window, and the tab in front.
+    pub strip_bg: gfx.Color
+    pub strip_tab: gfx.Color
+    /// Floating toolbar / minimap / panels.
     pub hud_bg: gfx.Color
     pub hud_border: gfx.Color
     pub danger: gfx.Color
@@ -81,6 +84,8 @@ pub const Theme.DARK: Theme = Theme {
     area_bg: hex8(0xffffff, 0x08),
     area_border: gfx.rgb(0x55575e),
     wire: gfx.rgb(0x9a95f5),
+    strip_bg: gfx.rgb(0x151618),
+    strip_tab: gfx.rgb(0x33353a),
     hud_bg: hex8(0x2b2d31, 0xf8),
     hud_border: gfx.rgb(0x3f4148),
     danger: gfx.rgb(0xef4444),
@@ -107,6 +112,8 @@ pub const Theme.LIGHT: Theme = Theme {
     area_bg: hex8(0x18191c, 0x08),
     area_border: gfx.rgb(0xc9c9c3),
     wire: gfx.rgb(0x4a44c4),
+    strip_bg: gfx.rgb(0xe6e6e2),
+    strip_tab: gfx.rgb(0xffffff),
     hud_bg: hex8(0xffffff, 0xf2),
     hud_border: gfx.rgb(0xe4e4e0),
     danger: gfx.rgb(0xdc2626),
@@ -234,6 +241,8 @@ pub struct Ui {
     /// Shadow masks the frame before may still show.
     priv old_masks: Vec<sk.Image>
     priv live: Vec<LivePage>
+    /// Artboards this frame drew as vectors.
+    replays: u64 = 0
 }
 
 @derive(Copy)

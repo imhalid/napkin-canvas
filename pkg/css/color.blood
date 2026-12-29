@@ -263,6 +263,12 @@ priv fn convert(c: Cv, to: CS) -> Cv {
     let out = Cv { cs: to, x: r.x, y: r.y, z: r.z, a: c.a }
     // A missing component stays missing where the other space has one like it.
     if c.x.is_nan() || c.y.is_nan() || c.z.is_nan() {
+        // Neither how light nor how strong it is: then another space does not know either.
+        if c.y.is_nan() && (if c.cs is .Hsl | .Hwb { c.z.is_nan() } else { c.x.is_nan() && (is_polar(c.cs) || c.z.is_nan()) }) {
+            if !(to is .Hsl | .Hwb) { out.x = std.f64.NAN }
+            out.y = std.f64.NAN
+            if !(to is .Lch | .Oklch) { out.z = std.f64.NAN }
+        }
         let from = kinds(c.cs)
         let into = kinds(to)
         let had: [f64; 3] = [c.x, c.y, c.z]
@@ -276,16 +282,18 @@ priv fn convert(c: Cv, to: CS) -> Cv {
     out
 }
 
+/// What is missing is 0 where the colour is shown.
+priv fn no_gaps(c: Cv) -> Cv { Cv { x: zero(c.x), y: zero(c.y), z: zero(c.z), ..c } }
 priv fn cv_of(c: Color) -> Cv {
     Cv { cs: .Srgb, x: c.r.to_f64(), y: c.g.to_f64(), z: c.b.to_f64(), a: c.a.to_f64() }
 }
 /// `color_of` with the trace of colour that a conversion leaves on greys.
 priv fn color_as_is(c: Cv) -> Color {
-    let s = convert(c, .Srgb)
+    let s = convert(no_gaps(c), .Srgb)
     Color { r: zero(s.x).to_f32(), g: zero(s.y).to_f32(), b: zero(s.z).to_f32(), a: std.f64.clamp(zero(s.a), 0.0, 1.0).to_f32() }
 }
 priv fn color_of(c: Cv) -> Color {
-    let s = convert(c, .Srgb)
+    let s = convert(no_gaps(c), .Srgb)
     Color { r: snap(zero(s.x)), g: snap(zero(s.y)), b: snap(zero(s.z)), a: std.f64.clamp(zero(s.a), 0.0, 1.0).to_f32() }
 }
 /// Rounding noise of a conversion must not make white 1.0000001.
@@ -461,7 +469,7 @@ priv fn system_color(w: W, dark: bool) -> Option<u32> {
         .Accentcolor => (0x0075ff, 0x0075ff)
         .Accentcolortext => (0xffffff, 0xffffff)
         .Activecaption | .Appworkspace | .Background | .Inactivecaption | .Infobackground | .Menu | .Scrollbar | .Window => (0xffffff, 0x121212)
-        .WebkitFocusRingColor => (0x67adff, 0x67adff)
+        .WebkitFocusRingColor => (0x005fcc, 0x99c8ff)
         _ => { return .None }
     }
     .Some(if dark { pair.1 } else { pair.0 })
@@ -767,9 +775,10 @@ priv fn color_fn(mut d: Db, f: W, depth: u32) -> Cv fails { Bad } {
             p2 = if p2 is .None { share_or(mut d) } else { p2 }
             let b = p2 ?? (1.0 - (p1 ?? 0.5))
             let a = p1 ?? (1.0 - b)
-            if a < 0.0 || b < 0.0 || a > 1.0 || b > 1.0 || a + b == 0.0 {
+            if a < 0.0 || b < 0.0 || a > 1.0 || b > 1.0 {
                 fail Bad {}
             }
+            if a + b == 0.0 { return Cv { cs, x: 0.0, y: 0.0, z: 0.0, a: 0.0 } }
             let r = blend_cv(c1, c2, b / (a + b), cs, how)
             if a + b < 1.0 {
                 r.a *= a + b
@@ -806,7 +815,7 @@ priv fn share_or(mut d: Db) -> Option<f64> {
     if t.kind == .Function && is_math(t.word) {
         let r = math_value(mut d) catch { Bad {} => { return .None } }
         if r.0 is .Pct(p) {
-            return .Some(p.to_f64())
+            return .Some(std.f64.clamp(p.to_f64(), 0.0, 1.0))
         }
     }
     .None

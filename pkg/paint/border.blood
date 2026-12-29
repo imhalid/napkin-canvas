@@ -610,7 +610,34 @@ priv fn draw_outline(cx: Cx, mut c: gfx.Canvas, id: u32) needs { sk.Lib } {
     outline_frame(mut c, st, frame_of(cx, id))
 }
 
+/// `outline: auto`: Chrome's focus ring, two pixels in the colour of the outline and one around them that sets it off.
+/// It has a width of its own, and corners that are never sharp. A border lends it a pixel.
+priv fn focus_ring(mut c: gfx.Canvas, st: css.Style, f: Frame) needs { sk.Lib } {
+    let k = std.f32.max(1.0, st.zoom)
+    let b = f.border
+    let bordered = std.f32.min(std.f32.min(b[0], b[1]), std.f32.min(b[2], b[3])) >= k
+    let at = std.f32.max(st.outline_offset - (if bordered { k } else { 0.0 }), k - std.f32.min(f.w, f.h) / 2.0)
+    let around = gfx.rgb(if st.dark { 0x101010 } else { 0xffffff })
+    if is_bent(f) || f.edges is .Paths { .. } {
+        fill_between(mut c, ring_line(f, at + k * 2.0, k), ring_line(f, at + k, k), gfx.Paint.fill(around))
+        fill_between(mut c, ring_line(f, at + k, k), ring_line(f, at - k, k), gfx.Paint.fill(sk_color(st.outline.color)))
+        return
+    }
+    fill_ring(mut c, ring_line(f, at + k * 2.0, k), ring_line(f, at + k, k), around)
+    fill_ring(mut c, ring_line(f, at + k, k), ring_line(f, at - k, k), sk_color(st.outline.color))
+}
+priv fn ring_line(f: Frame, by: f32, k: f32) -> Contour {
+    if is_bent(f) || f.edges is .Paths { .. } { return contour(f, [- by, - by, - by, - by]) }
+    let r = outline_radii(f.radii, by)
+    for i in 0u64..8 { r[i] = std.f32.max(r[i], 2.4 * k) }
+    rounded(inflate(frame_rect(f), by), r)
+}
+
 priv fn outline_frame(mut c: gfx.Canvas, st: css.Style, f: Frame) needs { sk.Lib } {
+    if st.outline.style is .Auto {
+        focus_ring(mut c, st, f)
+        return
+    }
     let w = st.outline.width
     // A negative offset goes no further than the middle, in each direction.
     let out = std.f32.max(st.outline_offset, - std.f32.min(f.w, f.h) / 2.0) + w

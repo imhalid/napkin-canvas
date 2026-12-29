@@ -259,3 +259,26 @@ test "text covers the box in its line that it follows, and is covered by the one
         assert t.is_element(l.boxes[top[0].to_u64()].node, "span")
     }
 }
+
+test "outline: auto is a ring of its own width, with a line around it that sets it off" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        for (wide, lent) in [(0.0f32, 0u64), (9.0, 0), (9.0, 1)] {
+            let p = page()
+            let _ = p.add(1, 0.0, 0.0, 100.0, 100.0, solid(ink(0.0, 0.0, 1.0)))
+            let st = solid(ink(0.0, 1.0, 0.0))
+            st.outline = css.Edge { width: wide, style: .Auto, color: ink(1.0, 0.0, 0.0) }
+            if lent == 1 {
+                let e = css.Edge { width: 1.0, style: .Solid, color: ink(0.0, 0.0, 0.0) }
+                st.border = [e, e, e, e]
+            }
+            let _ = p.add(1, 20.0, 20.0, 60.0, 60.0, st)
+            let px = shot(p)
+            // The border lends it a pixel, so all of it is one further in.
+            assert at(px, 17 + lent, 50) == (0, 0, 255) && at(px, 18 + lent, 50) == (255, 255, 255)
+            assert at(px, 19 + lent, 50) == (255, 0, 0) && at(px, 20 + lent, 50) == (255, 0, 0)
+            assert at(px, 22, 50) == (0, 255, 0)
+            // Corners are never sharp.
+            assert at(px, 18 + lent, 18 + lent).0 < 128
+        }
+    }
+}

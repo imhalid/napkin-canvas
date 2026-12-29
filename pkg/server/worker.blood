@@ -134,6 +134,8 @@ priv enum Work {
     ExportPdf { pages: Vec<Page>, out_path: str, compression: pdf.PdfCompression }
     Warm(Vec<Page>)
     Invalidate(str)
+    /// Drop what was loaded for the board in this folder.
+    Leave(str)
     InvalidateAll
     Fonts { dir: str, query: Option<str> }
     Count
@@ -158,26 +160,74 @@ priv struct Reply {
 }
 
 priv enum Job {
-    /// `file` is the artboard it is about, or empty.
-    Asked { work: Work, file: str, reply: Reply }
+    /// `file` is the artboard it is about, or empty. `guard` learns of what a patch writes.
+    Asked { work: Work, file: str, guard: Option<watcher.SelfWriteGuard>, reply: Reply }
     Told(Work)
 }
 
-/// The queues of the workers. Whoever holds one runs them with [[server.DocWorkers.run]] and gives
-/// it back with [[server.DocWorkers.release]] when that has ended.
+/// The queues of the workers, which every board of a server gives its jobs to. A handle: one of them
+/// runs the workers with [[server.DocWorkers.run]], and every one ends in
+/// [[server.DocWorkers.release]].
 pub struct DocWorkers {
-    priv queues: Vec<std.sync.Channel<Job>>
+    priv crew: std.sync.Shared<Crew>
+    /// The other ends of the queues.
+    priv sinks: Vec<std.sync.Sink<Job>>
     priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
-    /// Held while a big shot is drawn.
-    priv big: std.sync.Semaphore
     /// Once raised no job is begun, and an export ends at its next page.
     priv halt: web.Stop
 }
 
-pub fn DocWorkers.new(count: u64) -> DocWorkers {
+priv struct Crew {
+    queues: Vec<std.sync.Channel<Job>>
+    /// Held while a big shot is drawn.
+    big: std.sync.Semaphore
+}
+
+pub fn DocWorkers.new(count: u64) -> DocWorkers { DocWorkers.stopped_by(count, web.Stop.new()) }
+
+/// Workers that halt with whatever else `stop` ends.
+fn DocWorkers.stopped_by(count: u64, move stop: web.Stop) -> DocWorkers {
     let queues = Vec.new_linear<std.sync.Channel<Job>>()
     for _ in 0..std.num.max(count, 1) { queues.push_linear(std.sync.Channel.new(QUEUED_JOBS)) }
-    DocWorkers { desk: std.sync.Shared.new_mutex(Desk.new(queues.len_linear())), queues, big: std.sync.Semaphore.new(1), halt: web.Stop.new() }
+    let desk = std.sync.Shared.new_mutex(Desk.new(queues.len_linear()))
+    let sinks = sinks_of(queues)
+    DocWorkers { crew: std.sync.Shared.new(Crew { queues: move queues, big: std.sync.Semaphore.new(1) }), sinks, desk, halt: move stop }
+}
+
+priv fn sinks_of(queues: Vec<std.sync.Channel<Job>>) -> Vec<std.sync.Sink<Job>> {
+    let out = Vec.new_linear<std.sync.Sink<Job>>()
+    for i in 0..queues.len_linear() { out.push_linear(queues[i].sink()) }
+    out
+}
+
+pub fn DocWorkers.share(w: DocWorkers) -> DocWorkers {
+    DocWorkers { crew: w.crew.share(), sinks: std.sync.Shared.with(w.crew, { c => sinks_of(c.queues) }), desk: w.desk.share(), halt: w.halt.share() }
+}
+
+/// Jobs waiting for `worker`.
+fn DocWorkers.queued(w: DocWorkers, worker: u64) -> u64 { std.sync.Shared.with(w.crew, { c => c.queues[worker].len() }) }
+
+/// The next job of `worker`, waiting up to `ns` for it, or as long as it takes at `std.u64.MAX`:
+/// then nothing looks at a clock meanwhile.
+fn DocWorkers.next_job(w: DocWorkers, worker: u64, ns: u64) -> Result<Job, std.sync.RecvTimeoutError> {
+    std.sync.Shared.with(w.crew, { c =>
+        if ns < std.u64.MAX { return c.queues[worker].recv_timeout(ns) }
+        match move (try c.queues[worker].recv()) {
+            .Ok(job) => .Ok(move job)
+            .Err(_) => .Err(.Closed)
+        }
+    })
+}
+
+/// Queues `job` for `worker`; false when it has stopped.
+priv fn DocWorkers.give(w: DocWorkers, worker: u64, move job: Job) -> bool {
+    match move w.sinks[worker].send(move job) {
+        .Ok(_) => true
+        .Err(unsent) => {
+            drop_unsent(move unsent)
+            false
+        }
+    }
 }
 
 /// How many workers to run here: a second one keeps pages coming while a long export runs, and more
@@ -189,14 +239,13 @@ pub fn doc_worker_count() -> u64 needs { sk.Lib, std.os.Libc } {
 }
 
 /// Runs `count` workers until [[server.DocWorkers.shutdown]], the first on the calling task.
-/// `guard` learns of every file a patch writes.
-pub fn DocWorkers.run(w: DocWorkers, count: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn DocWorkers.run(w: DocWorkers, count: u64) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     scope {
         let spares = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let open = std.num.clamp(count, 1, w.queues.len())
-        for i in 1..open { spares.push_linear(fork { run_spare_worker(w, i, guard) }) }
+        let open = std.num.clamp(count, 1, w.sinks.len())
+        for i in 1..open { spares.push_linear(fork { run_spare_worker(w, i) }) }
         w.at_desk { d => d.open = open }
-        run_first_worker(w, guard)
+        run_first_worker(w)
         Vec.drain_with(move spares, { move t => std.tasks.Task.join_ok(move t) })
     }
 }
@@ -212,23 +261,33 @@ fn DocWorkers.awake(w: DocWorkers) -> Vec<u64> {
     }
 }
 
-/// Makes the workers halt with whatever else `stop` ends.
-fn DocWorkers.halt_with(mut w: DocWorkers, move stop: web.Stop) { std.mem.replace(mut w.halt, move stop).release() }
-
 /// Ends every worker after the job it is doing. Those waiting for a queued one are told so.
 pub fn DocWorkers.shutdown(w: DocWorkers) {
     w.halt.stop()
-    for i in 0..w.queues.len() { w.queues[i].close() }
+    std.sync.Shared.with(w.crew, { c => for i in 0..c.queues.len() { c.queues[i].close() } })
 }
 
 pub fn DocWorkers.release(move w: DocWorkers) {
-    let DocWorkers { queues, desk, big: _, halt } = move w
+    let DocWorkers { crew, sinks, desk, halt } = move w
+    Vec.drain_with(move sinks, { move s => std.sync.Sink.release(move s) })
     std.sync.Shared.release_mutex(move desk)
     halt.release()
+    std.sync.Shared.release_with(move crew, { move c => drop_crew(move c) })
+}
+
+priv fn drop_crew(move c: Crew) {
+    let Crew { queues, big: _ } = move c
     Vec.drain_with(move queues, { move q => std.sync.Channel.close_drain(move q, { move job => drop_job(move job) }) })
 }
 
-priv fn drop_job(move job: Job) { if move job is .Asked { work: _, file: _, reply } { drop_reply(move reply) } }
+priv fn drop_job(move job: Job) {
+    if move job is .Asked { work: _, file: _, guard, reply } {
+        drop_guard(move guard)
+        drop_reply(move reply)
+    }
+}
+
+priv fn drop_guard(move guard: Option<watcher.SelfWriteGuard>) { if move guard is .Some(g) { g.release() } }
 
 priv fn drop_reply(move r: Reply) {
     let Reply { to, gone } = move r
@@ -247,20 +306,16 @@ priv const PATCH_GRACE_NS: u64 = 1_000_000_000
 /// Gives `work`, about the artboard `file` or none, to a worker and waits for the answer. When `live` turns false the job is
 /// skipped if it has not begun, and this fails: the caller has gone or the server is stopping.
 priv fn DocWorkers.ask(w: DocWorkers, file: str, move work: Work, live: () -> bool) -> Outcome fails { ServerError } {
-    w.ask_at(w.at_desk { d => d.place(file) }, file, move work, live)?
+    w.ask_at(w.at_desk { d => d.place(file) }, file, move work, .None, live)?
 }
 
-priv fn DocWorkers.ask_at(w: DocWorkers, worker: u64, file: str, move work: Work, live: () -> bool) -> Outcome fails { ServerError } {
+priv fn DocWorkers.ask_at(w: DocWorkers, worker: u64, file: str, move work: Work, move guard: Option<watcher.SelfWriteGuard>, live: () -> bool) -> Outcome fails { ServerError } {
     let answer: std.sync.Channel<Outcome> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move answer)
     let gone = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move gone)
     let writes = work is .Patch { .. }
-    let job = Job.Asked { work: move work, file: file.clone(), reply: Reply { to: answer.sink(), gone: gone.share() } }
-    if move w.queues[worker].send(move job) is .Err(unsent) {
-        drop_unsent(move unsent)
-        fail stopped()
-    }
+    if !w.give(worker, Job.Asked { work: move work, file: file.clone(), guard: move guard, reply: Reply { to: answer.sink(), gone: gone.share() } }) { fail stopped() }
     let patience = ASK_SLICE_NS
     loop {
         match move answer.recv_timeout(patience) {
@@ -288,7 +343,7 @@ priv fn drop_unsent(move unsent: std.sync.SendError<Job>) {
 }
 
 priv fn DocWorkers.tell(w: DocWorkers, worker: u64, move work: Work) {
-    if move w.queues[worker].send(Job.Told(move work)) is .Err(unsent) { drop_unsent(move unsent) }
+    let _ = w.give(worker, Job.Told(move work))
 }
 
 /// Elements of the artboard: all of them, those matching `selector`, or the stack under `point`
@@ -321,12 +376,13 @@ needs { std.sys.Fs } fails { ServerError } {
 }
 
 /// Applies `patch` to the file as a minimal byte-span diff. Refuses with 409 when
-/// `expected_revision` is stale. Marks the worker's guard before the atomic write, so the
-/// workspace watcher does not echo the change.
-pub fn DocWorkers.patch(w: DocWorkers, page: Page, move patch: src.StylePatch, expected_revision: Option<str>, live: () -> bool) -> PatchOutput
+/// `expected_revision` is stale. Marks `guard` before the atomic write, so the watcher of that board
+/// does not echo the change.
+pub fn DocWorkers.patch(w: DocWorkers, guard: watcher.SelfWriteGuard, page: Page, move patch: src.StylePatch, expected_revision: Option<str>, live: () -> bool) -> PatchOutput
 needs { std.sys.Fs } fails { ServerError } {
     let work = Work.Patch { page: page.clone(), patch, expected_revision: expected_revision.clone() }
-    match move w.ask(resolved_or_same(page.path), move work, live)? {
+    let file = resolved_or_same(page.path)
+    match move w.ask_at(w.at_desk { d => d.place(file) }, file, move work, .Some(guard.share()), live)? {
         .Patched(out) => out
         _ => fail stopped()
     }
@@ -365,6 +421,9 @@ pub fn DocWorkers.warm(w: DocWorkers, pages: Vec<Page>) {
 /// Drops every cached document and screenshot backed by or depending on `path`.
 pub fn DocWorkers.invalidate(w: DocWorkers, path: str) { for i in w.awake() { w.tell(i, Work.Invalidate(path.clone())) } }
 
+/// Drops everything loaded for the board in `folder`.
+fn DocWorkers.leave(w: DocWorkers, folder: str) { for i in w.awake() { w.tell(i, Work.Leave(folder.clone())) } }
+
 pub fn DocWorkers.invalidate_all(w: DocWorkers) { for i in w.awake() { w.tell(i, Work.InvalidateAll) } }
 
 /// Loaded documents over all workers.
@@ -372,7 +431,7 @@ pub fn DocWorkers.cached_docs(w: DocWorkers) -> u64 fails { ServerError } {
     let total: u64 = 0
     for i in w.awake() {
         w.at_desk { d => d.waiting[i] += 1 }
-        if w.ask_at(i, "", Work.Count, { => true })? is .Counted(n) { total += n }
+        if w.ask_at(i, "", Work.Count, .None, { => true })? is .Counted(n) { total += n }
     }
     total
 }

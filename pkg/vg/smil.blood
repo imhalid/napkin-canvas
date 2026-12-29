@@ -1,7 +1,8 @@
 /// SVG's own animations on a page that stands still: https://svgwg.org/specs/animations/
 ///
-/// As with those of CSS, one that ends has ended, and one that never does is at its start. What they
-/// show is written into the attributes they animate before the page is styled.
+/// As with those of CSS, one that ends has ended, and one that never does is at its start. If that leaves
+/// a picture with nothing in it, as frames shown once each do, all of its animations are at their start.
+/// What they show is written into the attributes they animate before the page is styled.
 namespace vg
 
 /// More animations than this in one document are left out.
@@ -66,12 +67,68 @@ pub fn settle(mut t: dom.Tree) {
     for i in 0..clips.len() { waits.push((clips[i].begin, i)) }
     waits.sort()
     for (_, i) in waits { order.push(i) }
+    play(mut t, mut time, clips, order, Map.new())
+    let blank: Map<u32, bool> = Map.new()
+    for c in clips {
+        let top = picture_of(t, c.target)
+        if top != dom.NONE && !blank.contains(top) { blank.insert(top, !draws_any(t, top)) }
+    }
+    if blank.values().any(|b| b) {
+        t = time.t.clone()
+        play(mut t, mut time, clips, order, blank)
+    }
+}
+
+/// The `<svg>` that `id` is in and that is in no other.
+priv fn picture_of(t: dom.Tree, id: u32) -> u32 {
+    let top = dom.NONE
+    let k = id
+    while k != dom.NONE {
+        if t.nodes[k.to_u64()].ns == .Svg && t.nodes[k.to_u64()].tag == "svg" { top = k }
+        k = t.nodes[k.to_u64()].parent
+    }
+    top
+}
+/// What an attribute or the element's own `style` says; rules of style sheets are not known yet.
+priv fn own_word(t: dom.Tree, id: u32, name: str) -> str {
+    let out = said(t, id, name)
+    let css: str = (t.attr(id, "style") ?? "").to_owned()
+    for d in css.split(";") {
+        let at = d.find(":") ?? 0
+        if at == 0 { continue }
+        if std.text.trim(d[0..at]) == name { out = std.text.trim(d[at + 1..]).clone() }
+    }
+    out
+}
+/// Whether there is a shape in `top` that nothing hides.
+priv fn draws_any(t: dom.Tree, top: u32) -> bool {
+    let next: Vec<(u32, bool)> = [(top, true)]
+    while next.try_pop() is .Some((id, seen)) {
+        let n: view dom.Node = t.nodes[id.to_u64()]
+        if n.kind != .Element { continue }
+        if n.tag is "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter" | "style" | "script" { continue }
+        if own_word(t, id, "display") == "none" { continue }
+        if number(own_word(t, id, "opacity")) is .Some(v) { if v <= 0.0 { continue } }
+        let shows = match own_word(t, id, "visibility") {
+            "hidden" | "collapse" => false
+            "visible" => true
+            _ => seen
+        }
+        if shows && n.tag is "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "text" | "image" | "use" | "foreignObject" { return true }
+        for c in t.children(id) { next.push((c, shows)) }
+    }
+    false
+}
+
+/// Writes down what the animations show; those in the pictures of `early` are at their start.
+priv fn play(mut t: dom.Tree, mut time: Timing, clips: Vec<Clip>, order: Vec<u64>, early: Map<u32, bool>) {
     let room = MOST_ADDED
     for i in order {
         let c = clips[i]
         let node = c.node
         let tag: str = t.nodes[node.to_u64()].tag.clone()
-        let .Some(p) = progress(mut time, node, c.begin) else { continue }
+        let first = !early.is_empty() && (early.get_cloned(picture_of(time.t, c.target)) ?? false)
+        let .Some(p) = (if first { progress_at_start(time.t, node, c.begin) } else { progress(mut time, node, c.begin) }) else { continue }
         if tag == "animateMotion" {
             let css = motion_style(time.t, time.ids, node, p)
             if !css.is_empty() && css.len() <= room {
@@ -226,6 +283,17 @@ priv fn progress(mut w: Timing, id: u32, begin: f64) -> Option<f64> {
     if one >= NEVER { return .Some(0.0) }
     let laps = long / one
     .Some(if laps - laps.floor() < 0.000001 { 1.0 } else { laps - laps.floor() })
+}
+
+/// The same at the moment the page opens.
+priv fn progress_at_start(t: dom.Tree, id: u32, begin: f64) -> Option<f64> {
+    let one = lap(t, id)
+    let since = 0.0 - begin
+    if since < 0.0 { return .None }
+    if one >= NEVER { return .Some(0.0) }
+    if since >= lasts(t, id) { return if said(t, id, "fill") == "freeze" { .Some(1.0) } else { .None } }
+    let laps = since / one
+    .Some(laps - laps.floor())
 }
 
 priv fn transform_kind(kind: str) -> str {

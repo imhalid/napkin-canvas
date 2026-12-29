@@ -408,12 +408,17 @@ priv fn same_key(all: Vec<u32>, at: u64, key: Vec<u32>) -> bool {
     true
 }
 
+priv fn has_capital(name: [u8]) -> bool {
+    for c in name { if c >= 'A' && c <= 'Z' { return true } }
+    false
+}
 /// Declarations of an SVG element's attributes, one run for each.
 priv fn svg_runs(mut d: Db, t: dom.Tree, mut w: Walk, e: u32, outer: bool, mut runs: Vec<Run>) {
     let i = e.to_u64()
     for k in 0..t.nodes[i].attrs.len() {
         let p = prop_of(t.nodes[i].attrs[k].name)
-        if p == P_NONE || !(is_svg_attribute(p) || (outer && (p == P_WIDTH || p == P_HEIGHT)) || (is_geometry(p, t.nodes[i].tag) && t.nodes[i].attrs[k].value.contains("("))) {
+        // Names in XML are not `FiLl`.
+        if p == P_NONE || has_capital(t.nodes[i].attrs[k].name) || !(is_svg_attribute(p) || (outer && (p == P_WIDTH || p == P_HEIGHT)) || (is_geometry(p, t.nodes[i].tag) && t.nodes[i].attrs[k].value.contains("("))) {
             continue
         }
         let key: str = "$p ${t.nodes[i].attrs[k].value}"
@@ -483,6 +488,7 @@ priv fn styles_of(t: dom.Tree, input: Input, font_math: bool) -> (Styles, bool) 
     }
     rank_layers(mut d)
     settle_counters(mut d)
+    settle_fonts(mut d)
     let doc = scan(d, t)
     d.any_cq = d.any_cq || doc.cq
     let index = index_rules(d)
@@ -510,6 +516,7 @@ priv fn styles_of(t: dom.Tree, input: Input, font_math: bool) -> (Styles, bool) 
         e.letters = e.letters || s.pseudo == .FirstLetter
     }
     walk(mut e, t, doc, mut w, mut f)
+    copies(mut e, t, mut doc, mut w)
     if w.owners.len() > 0 {
         first_parts(mut e, t, mut w)
     }
@@ -528,6 +535,48 @@ priv fn styles_of(t: dom.Tree, input: Input, font_math: bool) -> (Styles, bool) 
     }
     styles.all.reverse()
     (styles, again)
+}
+
+/// Styles in what a `<use>` copies. There a selector sees only the copy, not what is around the original:
+/// `svg path` does not match a path in it. https://svgwg.org/svg2-draft/struct.html#UseStyleInheritance
+priv fn copies(mut e: Eng, t: dom.Tree, mut doc: Doc, mut w: Walk) {
+    let looks = false
+    for s in e.d.simples { looks = looks || s is .Then(_) | .Nth { .. } }
+    if !looks { return }
+    let wanted: Set<str> = Set.new()
+    for i in doc.order {
+        if t.nodes[i.to_u64()].ns != .Svg || t.nodes[i.to_u64()].tag != "use" { continue }
+        let link = std.text.trim(t.attr(i, "href") ?? (t.attr(i, "xlink:href") ?? ""))
+        if link.starts_with("#") { wanted.insert(link[1..].clone()) }
+    }
+    if wanted.is_empty() { return }
+    let tops: Vec<u32> = []
+    for i in doc.order {
+        let k = i.to_u64()
+        if t.nodes[k].ns != .Svg { continue }
+        let .Some(id) = t.attr(i, "id") else { continue }
+        if !wanted.remove(id) { continue }
+        doc.elems[k].cut = true
+        doc.elems[k].place = 1
+        doc.elems[k].last = 1
+        doc.elems[k].typed = 1
+        doc.elems[k].last_typed = 1
+        tops.push(i)
+    }
+    let before = e.out.entries.clone()
+    for top in tops {
+        // Those in another one have had their turn.
+        if e.out.copies.contains(top) { continue }
+        let at = top
+        while at != dom.NONE {
+            if t.nodes[at.to_u64()].kind == .Element && t.nodes[at.to_u64()].ns == .Svg {
+                open(mut e, t, doc, mut w, at)
+                e.out.copies.insert(at, e.out.entries[at.to_u64()])
+            }
+            at = dom.Tree.next_preorder(t, at, top)
+        }
+    }
+    e.out.entries = before
 }
 
 /// The root goes the way `<body>` does; what its children inherited stays as it was.
@@ -958,7 +1007,7 @@ priv fn group_for(e: Eng, doc: Doc, at: u32) -> u32 {
         if e.out.all[k].outside != .Contents && found == NONE {
             let fixes = !e.out.all[k].transforms.is_empty() || !e.out.all[k].filters.is_empty() || !e.out.all[k].backdrop.is_empty() || e.out.all[k].perspective.is_some() || e.out.all[k].preserve_3d || e.out.all[k].holds_all || e.out.all[k].contain & (CONTAIN_LAYOUT | CONTAIN_PAINT) != 0
             let root = doc.elems[p.to_u64()].parent == NONE
-            if fixes || !(how is .Absolute | .Fixed) || how is .Absolute && (root || !(e.out.all[k].position is .Static)) {
+            if fixes || !(how is .Absolute | .Fixed) || how is .Absolute && (root || e.out.all[k].holds_abs || !(e.out.all[k].position is .Static)) {
                 how = e.out.all[k].position
                 if e.out.scroller_of(p) is .Some(i) && e.out.scrollers[i].group != NONE { found = i.to_u32() }
             }
@@ -1149,7 +1198,7 @@ priv fn finish(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
             if on != NONE { e.out.scrollers[k].live_buttons[i] = generate(mut e, t, mut f, on, at, .NextBlock, depth) }
         }
     }
-    close_counters(mut f, depth)
+    close_counters(mut f, at, depth)
 }
 /// Runs the counters of a pseudo-element and gives it its content; a style of its own when that
 /// depends on the place.

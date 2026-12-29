@@ -221,7 +221,6 @@ fn Fixture.state(f: Fixture, theme: Theme, camera: model.Camera, viewport: (f32,
         artboard_pictures: f.pictures,
         artboard_images: f.images,
         card_images: f.card_images,
-        project_name: "Демо · Проект",
         fps: 118.6,
     }
 }
@@ -231,6 +230,7 @@ struct NoArt {
     pictures: Map<str, sk.Recorded> = Map.new()
     images: Map<str, Blit> = Map.new()
     card_images: Map<str, CardImage> = Map.new()
+    details: Map<str, ArtboardDetail> = Map.new()
     selected: Vec<str> = []
     agents: Vec<model.AgentPresence> = []
     claims: Vec<model.Claim> = []
@@ -250,7 +250,6 @@ fn empty_state(board: model.Board, theme: Theme, art: NoArt) -> SceneState from 
         artboard_pictures: art.pictures,
         artboard_images: art.images,
         card_images: art.card_images,
-        project_name: "",
     }
 }
 
@@ -567,6 +566,323 @@ test "the board's helpers" {
         let seen = visible_world_rect(at_camera(100.0, 50.0, 0.5), (800.0, 600.0))
         assert seen == model.Rect.new(-200.0, -100.0, 1600.0, 1200.0)
         assert text_width(mut ui, font, "Ж") > 0.0
+        ui.free()
+    }
+}
+
+/// The cards alone: no grid, no panels, and nothing where there is no card.
+fn world_of(state: SceneState, mut ui: Ui) -> gfx.Picture needs { sk.Lib } {
+    let c = frame_canvas(state.viewport, 1.0)
+    let z = state.camera.z.to_f32()
+    c.translate(state.camera.x.to_f32(), state.camera.y.to_f32())
+    c.scale(z, z)
+    draw_world(SceneFrame.of(state, c.matrix()), mut c, mut ui)
+    c.finish()
+}
+
+fn shoot_world(state: SceneState, mut ui: Ui) -> Shot needs { sk.Lib } {
+    let (w, h) = (state.viewport.0.to_i32(), state.viewport.1.to_i32())
+    Shot { targets: [], px: shot.pixels_of_picture(world_of(state, mut ui), ui.images, w, h), w: w.to_u64() }
+}
+
+/// What is drawn, in order, a letter for each run of the same: shadows, faces and other filled shapes, borders, text.
+fn steps(p: gfx.Picture) -> str {
+    let out = ""
+    for o in p.ops {
+        let step = match o {
+            .Image { .. } => "s"
+            .RRect { paint, .. } | .Path { paint, .. } | .Oval { paint, .. } => if p.paints[paint.to_u64()].style == gfx.FILL { "f" } else { "b" }
+            .Glyphs { .. } => "t"
+            _ => continue
+        }
+        if !out.ends_with(step) { out.push(step) }
+    }
+    out
+}
+
+/// Calls to the graphics card, by the rule of `gpu.Lists.took`: a new one for letters after shapes, for shapes after
+/// letters, and for another image than the last one read. A plain shape goes with any image.
+fn draw_calls(p: gfx.Picture) -> u64 {
+    let calls: u64 = 0
+    let letters = false
+    let image: u32 = 0
+    for o in p.ops {
+        let reads: u32 = match o {
+            .Image { image: k, .. } => p.images[k.to_u64()].image.id
+            .RRect { paint, .. } | .Path { paint, .. } | .Oval { paint, .. } => if p.paints[paint.to_u64()].shader is .Image { image: i, .. } { i.id } else { 0 }
+            .Glyphs { .. } => 0
+            _ => continue
+        }
+        let text = o is .Glyphs { .. }
+        if calls == 0 || text != letters || (reads != 0 && image != 0 && reads != image) {
+            calls += 1
+            image = 0
+        }
+        if reads != 0 { image = reads }
+        letters = text
+    }
+    calls
+}
+
+/// Red, green and blue thirds, side by side or below each other.
+fn thirds(w: i32, h: i32) -> sk.Image needs { sk.Lib } {
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32()))
+    let (x, y) = if w > h { (w.to_f32() / 3.0, 0.0f32) } else { (0.0f32, h.to_f32() / 3.0) }
+    c.clear(RED)
+    c.draw_rect(x, y, w.to_f32(), h.to_f32(), gfx.Paint.fill(GREEN))
+    c.draw_rect(x * 2.0, y * 2.0, w.to_f32(), h.to_f32(), gfx.Paint.fill(BLUE))
+    shot.image_of_picture(c.finish(), sk.Handles.new(), w, h)
+}
+
+test "an image card shows the middle of its image within round corners" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let board = model.Board { cards: [
+            at_rect(.Image, "wide", 0.0, 0.0, 200.0, 100.0), at_rect(.Image, "tall", 250.0, 0.0, 100.0, 200.0), at_rect(.Image, "missing", 400.0, 0.0, 100.0, 100.0),
+        ] }
+        let art = NoArt {}
+        art.card_images.insert("wide", CardImage { full: thirds(300, 100) })
+        art.card_images.insert("tall", CardImage { full: thirds(100, 300) })
+        let state = empty_state(board, Theme { surface: RED, ..Theme.DARK }, art)
+        state.camera = at_camera(100.0, 100.0, 2.0)
+        state.viewport = (1200.0, 700.0)
+        let s = shoot_world(state, mut ui)
+
+        // A quarter of the outer thirds is cut off on either side: 100 px of them are left, and 200 of the middle.
+        for (at, color) in [(4u64, RED), (96, RED), (104, GREEN), (296, GREEN), (304, BLUE), (396, BLUE)] {
+            assert s.close(100 + at, 200, color)
+            assert s.close(700, 100 + at, color)
+        }
+        // In the corners there is only the black of the shadow, and a bit further in there is the card.
+        for (l, t, w, h) in [(100u64, 100u64, 400u64, 200u64), (600, 100, 200, 400), (900, 100, 200, 200)] {
+            for (x, y, inside_x, inside_y) in [(l, t, l + 7, t + 7), (l + w - 1, t, l + w - 8, t + 7), (l, t + h - 1, l + 7, t + h - 8), (l + w - 1, t + h - 1, l + w - 8, t + h - 8)] {
+                let i = (y * s.w + x) * 4
+                assert s.px[i] == 0 && s.px[i + 1] == 0 && s.px[i + 2] == 0
+                let i = (inside_y * s.w + inside_x) * 4
+                assert std.num.max(s.px[i], s.px[i + 2]) > 200
+            }
+        }
+        // Without an image: the card's own face, and a mountain on it.
+        assert s.close(930, 200, RED)
+        assert !s.close(985, 215, RED)
+        for i in art.card_images.values_view() { i.free() }
+        ui.free()
+    }
+}
+
+test "a part of a sheet covers a card like an image of its own" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let sheet = thirds(300, 100)
+        let c = frame_canvas((240.0, 140.0), 1.0)
+        // The green third, twice as wide as it is high: its upper and lower quarter are cut off
+        let dst = SkRect.xywh(20.0, 20.0, 200.0, 100.0)
+        put_rrect(mut c, dst, 10.0, cover_paint(ui.images.image(sheet), .Some(gfx.Rect.xywh(100.0, 0.0, 100.0, 100.0)), dst, gfx.LINEAR))
+        let half = Shot { targets: [], px: shot.pixels_of_picture(c.finish(), ui.images, 240, 140), w: 240 }
+        for (x, y) in [(23u64, 70u64), (120, 22), (120, 117), (216, 70)] { assert half.close(x, y, GREEN) }
+        assert half.px[(20 * 240 + 20) * 4 + 3] == 0
+        sheet.free()
+        ui.free()
+    }
+}
+
+/// `n` image cards in rows of 20.
+fn image_board(n: u64, w: f64) -> model.Board {
+    let board = model.Board {}
+    for i in 0..n {
+        let c = at_rect(.Image, "i$i", (i % 20).to_f64() * (w + 40.0), (i / 20).to_f64() * 260.0, w, 200.0)
+        c.title = .Some("Photo $i")
+        c.code = .Some("${i}A")
+        board.cards.push(c)
+    }
+    board
+}
+
+test "three hundred image cards take one call for each image and few for all the rest" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let board = image_board(300, 320.0)
+        let own = NoArt {}
+        let shared = NoArt {}
+        let one = solid_image(8, 8, GREEN)
+        let colors = [RED, GREEN, BLUE]
+        for i in 0..300u64 {
+            own.card_images.insert("i$i", CardImage { full: solid_image(8, 8, colors[i % 3]) })
+            shared.card_images.insert("i$i", CardImage { full: one })
+        }
+        let state = empty_state(board, Theme.DARK, own)
+        state.camera = at_camera(0.0, 0.0, 0.2)
+        state.viewport = (1440.0, 900.0)
+        let p = world_of(state, mut ui)
+        let shadows: u64 = 0
+        for o in p.ops { if o is .Image { .. } { shadows += 1 } }
+        assert shadows == 300
+        assert steps(p) == "sfb"
+        assert draw_calls(p) == 301
+        assert draw_calls(world_of(SceneState { card_images: shared.card_images, ..state }, mut ui)) == 2
+
+        let s = shoot_world(state, mut ui)
+        for i in 0..300u64 { assert s.close(i % 20 * 72 + 32, i / 20 * 52 + 20, colors[i % 3]) }
+        for i in own.card_images.values_view() { i.free() }
+        one.free()
+        ui.free()
+    }
+}
+
+/// A tile for every card, of one colour each, in an order of its own.
+fn tiles_for(board: model.Board, by_cpu: bool, colors: [gfx.Color]) -> ThumbAtlas needs { sk.Lib } {
+    let tiles = ThumbAtlas.new(by_cpu)
+    let n = board.cards.len()
+    for k in 0..n {
+        let i = k * 7 % n
+        let image = solid_image(24, 15, colors[i % colors.len()])
+        let _ = tiles.put(board.cards[i].id, 24, 15, image.bgra())
+        image.free()
+    }
+    tiles
+}
+
+test "three hundred cards with tiles take one call for each page of them" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let colors = [RED, GREEN, BLUE]
+        let art = NoArt {}
+        let waiting: Map<str, SharpImage> = Map.new()
+        for kind in [model.CardKind.Image, .Artboard] {
+            let board = image_board(300, 320.0)
+            for i in 0..300u64 { board.cards[i].kind = kind }
+            let state = empty_state(board, Theme.DARK, art)
+            state.camera = at_camera(0.0, 0.0, 0.2)
+            state.viewport = (1440.0, 900.0)
+            let shared = tiles_for(board, false, colors)
+            assert shared.page_count() == 5
+            let faces = SceneState { tiles: .Some(shared), sharp_images: .Some(waiting), artboard_details: .Some(art.details), ..state }
+            let p = world_of(faces, mut ui)
+            // The pages, and for artboards two kinds of shadows, pills and titles.
+            assert draw_calls(p) <= (if kind is .Artboard { 10u64 } else { 6 })
+
+            // Whoever draws without a graphics card has the same tiles as images of their own.
+            let own = tiles_for(board, true, colors)
+            let s = shoot_world(SceneState { tiles: .Some(own), ..faces }, mut ui)
+            for i in 0..300u64 { assert s.close(i % 20 * 72 + 32, i / 20 * 52 + 20, colors[i % 3]) }
+            own.clear()
+            shared.clear()
+        }
+        ui.free()
+    }
+}
+
+test "an image card shows the sharpest image there is, and a plain face until there is one" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let board = model.Board { cards: [
+            at_rect(.Image, "tile", 0.0, 0.0, 200.0, 200.0), at_rect(.Image, "whole", 300.0, 0.0, 200.0, 200.0), at_rect(.Image, "part", 600.0, 0.0, 200.0, 200.0),
+            at_rect(.Image, "waits", 0.0, 300.0, 200.0, 200.0), at_rect(.Image, "broken", 300.0, 300.0, 200.0, 200.0),
+        ] }
+        let tiles = ThumbAtlas.new(true)
+        let (wide, green, red) = (thirds(240, 80), solid_image(64, 64, GREEN), solid_image(50, 50, RED))
+        for id in ["tile", "whole", "part"] { let _ = tiles.put(id, 240, 80, wide.bgra()) }
+        let larger = ThumbAtlas.new(true)
+        let _ = larger.put("tile", 50, 50, red.bgra())
+        let sharp: Map<str, SharpImage> = Map.new()
+        sharp.insert("whole", SharpImage { whole: Blit.of(green), size: (64.0, 64.0) })
+        // The left upper quarter of the image, which is twice as wide as the card shows
+        let part = ArtboardDetail { image: Blit.of(red), source: sk.Rect { x: 100.0, y: 0.0, w: 100.0, h: 100.0 }, scale: 0.5, picture_id: 1 }
+        sharp.insert("part", SharpImage { whole: Blit.of(green), part: .Some(part), size: (400.0, 200.0) })
+        let broken: Set<str> = Set.new()
+        let _ = broken.insert("broken")
+        let art = NoArt {}
+        let state = empty_state(board, Theme { surface: BLUE, ..Theme.DARK }, art)
+        state.tiles = .Some(tiles)
+        state.sharp_images = .Some(sharp)
+        state.broken_images = .Some(broken)
+        state.camera = at_camera(20.0, 20.0, 1.0)
+        state.viewport = (1000.0, 600.0)
+        let s = shoot_world(state, mut ui)
+        // The middle third of the tile covers the card
+        for (x, y) in [(30u64, 120u64), (120, 120), (210, 120)] { assert s.close(x, y, GREEN) }
+        for (x, y) in [(330u64, 120u64), (510, 200)] { assert s.close(x, y, GREEN) }
+        for (x, y, color) in [(630u64, 40u64, RED), (712, 112, RED), (728, 60, GREEN), (650, 128, GREEN), (810, 200, GREEN)] { assert s.close(x, y, color) }
+        for (x, y) in [(30u64, 420u64), (105, 435)] { assert s.close(x, y, BLUE) }
+        assert !s.close(405, 435, BLUE)
+        // A large tile goes before the small one
+        state.large_tiles = .Some(larger)
+        assert shoot_world(state, mut ui).close(120, 120, RED)
+        for i in [wide, green, red] { i.free() }
+        tiles.clear()
+        larger.clear()
+        ui.free()
+    }
+}
+
+/// Which of the 40 cards of an `image_board` are red below their middle.
+fn red_ones(s: Shot) -> u64 {
+    let n: u64 = 0
+    for i in 0..40u64 { if s.close(i % 20 * 72 + 32, i / 20 * 52 + 30, RED) { n += 1 } }
+    n
+}
+
+test "only a few artboards without an image are drawn as vectors in a frame" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let board = image_board(40, 320.0)
+        for i in 0..40u64 { board.cards[i].kind = .Artboard }
+        let art = NoArt {}
+        let red = red_picture()
+        for card in board.cards { art.pictures.insert(card.id.clone(), red) }
+        let state = empty_state(board, Theme { surface: BLUE, ..Theme.DARK }, art)
+        state.camera = at_camera(0.0, 0.0, 0.2)
+        state.viewport = (1440.0, 900.0)
+        assert red_ones(shoot_world(state, mut ui)) == 40
+        state.artboard_details = .Some(art.details)
+        ui.begin_frame()
+        assert red_ones(shoot_world(state, mut ui)) == MOST_REPLAYS
+        red.free()
+        ui.free()
+    }
+}
+
+test "image cards leave out what is too small to be seen, sooner while the camera moves" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let art = NoArt {}
+        // Card width, zoom, and what is drawn at rest and on the move.
+        for (w, z, rest, moving) in [
+            (320.0f64, 1.0f64, "sfbft", "sfbft"), (320.0, 0.58, "sfbt", "sfbt"), (320.0, 0.57, "sfb", "sfb"), (320.0, 0.19, "sfb", "fb"), (320.0, 0.11, "fb", "fb"),
+            (100.0, 0.7, "sfbft", "sfb"),
+        ] {
+            let board = image_board(40, w)
+            let state = empty_state(board, Theme.DARK, art)
+            state.camera = at_camera(0.0, 0.0, z)
+            assert steps(world_of(state, mut ui)) == rest
+            state.fast_camera = true
+            assert steps(world_of(state, mut ui)) == moving
+        }
+        ui.free()
+    }
+}
+
+test "nothing of an image card shows through one that lies on it" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let below = at_rect(.Image, "below", 0.0, 0.0, 200.0, 200.0)
+        below.title = .Some("A title that goes on under the card above it")
+        // The last one touches neither, and is drawn together with the first.
+        let board = model.Board { cards: [below, at_rect(.Image, "above", 100.0, 100.0, 200.0, 200.0), at_rect(.Image, "apart", 400.0, 0.0, 200.0, 200.0)] }
+        let art = NoArt {}
+        let (red, green) = (solid_image(8, 8, RED), solid_image(8, 8, GREEN))
+        art.card_images.insert("below", CardImage { full: red })
+        art.card_images.insert("above", CardImage { full: green })
+        art.card_images.insert("apart", CardImage { full: red })
+        let state = empty_state(board, Theme { border: BLUE, text_muted: BLUE, ..Theme.DARK }, art)
+        state.camera = at_camera(20.0, 20.0, 1.0)
+        assert steps(world_of(state, mut ui)) == "sfbtsfbt"
+        let s = shoot_world(state, mut ui)
+        for y in 130..310u64 { for x in 130..310u64 { assert s.close(x, y, GREEN) } }
+        // Its shadow falls on the lower card.
+        assert s.close(60, 60, RED) && s.px[(170 * s.w + 117) * 4] < s.px[(60 * s.w + 60) * 4] - 8
+        red.free()
+        green.free()
         ui.free()
     }
 }

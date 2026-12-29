@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<g visibility="hidden"><rect x="20" y="20" width="100" height="100" fill="teal"/><set attributeName="visibility" to="visible" begin="0s" dur="1000s"/></g>
+<g visibility="hidden"><circle cx="100" cy="100" r="60" fill="crimson"/><set attributeName="visibility" to="visible" begin="1000s" dur="1000s"/></g>
+<g display="none"><circle cx="150" cy="150" r="30" fill="gold"/><set attributeName="display" to="inline" begin="0s" dur="1000s"/></g>
+<g><path d="M20 140h60v40h-60z" fill="navy"/><animate attributeName="opacity" from="1" to="0" dur="1000s" fill="freeze"/></g>
+</svg>

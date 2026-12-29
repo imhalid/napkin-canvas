@@ -1,24 +1,77 @@
 /// `shape-outside`: outlines of floats, as straight pieces.
 namespace layout
 
+/// How many outlines the document is asked for at most.
+priv const MOST_ASKS: u64 = 4096
+/// An outline of more pieces is folded into so many rows, or it would be slow to go along.
+priv const MOST_PIECES: u64 = 512
+priv const MOST_ROWS: f32 = 1024.0
+
 /// The outline that lines run along, from the corner of the border box; `.None` for a plain float.
-priv fn float_outline(e: Eng, s: css.Styles, c: u64, w: f32, h: f32, cw: f32) -> Option<Vec<[f32; 4]>> {
+priv fn float_outline(mut e: Eng, s: css.Styles, c: u64, w: f32, h: f32, cw: f32) -> Option<Vec<[f32; 4]>> {
     let k = e.boxes[c].style.to_u64()
-    if e.boxes[c].anonymous || !s.all[k].shape_on || !(s.all[k].shape_image is .None) {
-        return .None
-    }
+    if e.boxes[c].anonymous || !s.all[k].shape_on { return .None }
+    let f = e.nd[c].facing
+    // The shape is meant on the page.
+    let (pw, ph) = if f == FLAT { (w, h) } else { (h, w) }
+    let margin = turn_widths(e.boxes[c].margin_w, f, FLAT)
+    let padding = turn_widths(e.boxes[c].padding_w, f, FLAT)
+    let border = turn_widths(e.boxes[c].border_w, f, FLAT)
+    let picture = !(s.all[k].shape_image is .None)
     let g: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     for i in 0..4 {
-        let p = e.boxes[c].padding_w[i]
-        let b = e.boxes[c].border_w[i]
-        g[i] = match s.all[k].shape_box {
-            .Margin => -e.boxes[c].margin_w[i]
-            .Padding => b
-            .Content => b + p
+        g[i] = match (if picture { css.Area.Content } else { s.all[k].shape_box }) {
+            .Margin => -margin[i]
+            .Padding => border[i]
+            .Content => border[i] + padding[i]
             _ => 0.0
         }
     }
-    let r = Rect { x: g[3], y: g[0], w: max(0.0, w - g[1] - g[3]), h: max(0.0, h - g[0] - g[2]) }
+    let r = Rect { x: g[3], y: g[0], w: max(0.0, pw - g[1] - g[3]), h: max(0.0, ph - g[0] - g[2]) }
+    let m = max(0.0, s.px(s.all[k].shape_margin, cw) ?? 0.0)
+    let lines: Vec<[f32; 4]> = []
+    if picture || s.all[k].shape is .Path { .. } | .Commands { .. } {
+        let ask = css.Outline { style: k.to_u32(), w: r.w, h: r.h, down: f != FLAT, replaced: e.nd[c].disp == .Replaced }
+        let .Some(known) = outline_like(s.outlines, ask) else {
+            if e.asks.len() < MOST_ASKS && outline_like(e.asks, ask) is .None { e.asks.push(ask) }
+            return .None
+        }
+        for q in s.outlines[known].lines { lines.push([q[0] + r.x, q[1] + r.y, q[2] + r.x, q[3] + r.y]) }
+    } else {
+        let points = shape_points(s, k, r) ?? return .None
+        let n = points.len()
+        for i in 0..n {
+            let q = points[if i + 1 == n { 0 } else { i + 1 }]
+            lines.push([points[i].0, points[i].1, q.0, q.1])
+        }
+    }
+    if f != FLAT {
+        for q in mut lines {
+            let (ax, ay) = into_point(q[0], q[1], f, pw, ph)
+            let (bx, by) = into_point(q[2], q[3], f, pw, ph)
+            q = [ax, ay, bx, by]
+        }
+    }
+    if lines.len() > (if m > 0.0 { MOST_PIECES / 4 } else { MOST_PIECES * 4 }) { return .Some(folded(lines, m)) }
+    .Some(if m > 0.0 { widened(lines, m) } else { lines })
+}
+
+priv fn outline_like(all: Vec<css.Outline>, a: css.Outline) -> Option<u64> {
+    for i in 0..all.len() {
+        let b = all[i]
+        if b.style == a.style && b.w == a.w && b.h == a.h && b.down == a.down && b.replaced == a.replaced { return .Some(i) }
+    }
+    .None
+}
+
+/// A point on the page, from the corner of a box `w` by `h` there, in frame `f`.
+priv fn into_point(x: f32, y: f32, f: u8, w: f32, h: f32) -> (f32, f32) {
+    let r = into(Rect { x, y, w: 0.0, h: 0.0 }, f, w, h)
+    (r.x, r.y)
+}
+
+/// Corners of a shape in the box `r`.
+priv fn shape_points(s: css.Styles, k: u64, r: Rect) -> Option<Vec<(f32, f32)>> {
     let points: Vec<(f32, f32)> = []
     match s.all[k].shape {
         .None => rounded_outline(mut points, r, fitted(s, s.all[k].radius, r.w, r.h, r.w, r.h))
@@ -40,31 +93,9 @@ priv fn float_outline(e: Eng, s: css.Styles, c: u64, w: f32, h: f32, cw: f32) ->
             let q = Rect { x: r.x + l, y: r.y + t, w: r.w - l - right, h: r.h - t - b }
             rounded_outline(mut points, q, fitted(s, radii, r.w, r.h, q.w, q.h))
         }
-        .Circle { radius, extent, at } => {
-            let x = s.px(at.x, r.w) ?? 0.0
-            let y = s.px(at.y, r.h) ?? 0.0
-            let (rx, ry) = reach(extent, x, y, r.w, r.h)
-            let d = if radius is .Some(l) { s.px(l, std.f32.hypot(r.w, r.h) / 1.4142135) ?? 0.0 } else {
-                match extent {
-                    .ClosestSide => min(rx, ry)
-                    .FarthestSide => max(rx, ry)
-                    _ => std.f32.hypot(rx, ry)
-                }
-            }
-            arc(mut points, r.x + x, r.y + y, d, d, 0.0, 4.0)
-        }
-        .Ellipse { radii, extent, at } => {
-            let x = s.px(at.x, r.w) ?? 0.0
-            let y = s.px(at.y, r.h) ?? 0.0
-            let (rx, ry) = reach(extent, x, y, r.w, r.h)
-            if radii is .Some(p) {
-                rx = s.px(p.x, r.w) ?? 0.0
-                ry = s.px(p.y, r.h) ?? 0.0
-            } else if extent == .ClosestCorner || extent == .FarthestCorner {
-                rx *= 1.4142135
-                ry *= 1.4142135
-            }
-            arc(mut points, r.x + x, r.y + y, rx, ry, 0.0, 4.0)
+        .Circle { .. } | .Ellipse { .. } => {
+            let o = s.oval(s.all[k].shape, r.w, r.h) ?? [0.0, 0.0, 0.0, 0.0]
+            arc(mut points, r.x + o[0], r.y + o[1], o[2], o[3], 0.0, 4.0)
         }
         .Polygon { points: ps, .. } => {
             for p in ps {
@@ -73,41 +104,78 @@ priv fn float_outline(e: Eng, s: css.Styles, c: u64, w: f32, h: f32, cw: f32) ->
         }
         _ => return .None
     }
-    let out: Vec<[f32; 4]> = []
-    let m = max(0.0, s.px(s.all[k].shape_margin, cw) ?? 0.0)
-    let n = points.len()
-    for i in 0..n {
-        let (ax, ay) = points[i]
-        let (bx, by) = points[if i + 1 == n { 0 } else { i + 1 }]
-        if m <= 0.0 {
-            out.push([ax, ay, bx, by])
-            continue
-        }
-        // Grown by a disc: both sides of the edge moved out, and the disc around its start.
-        let long = std.f32.hypot(bx - ax, by - ay)
-        if long > 0.0 {
-            let ux = (by - ay) / long * m
-            let uy = (ax - bx) / long * m
-            out.push([ax + ux, ay + uy, bx + ux, by + uy])
-            out.push([ax - ux, ay - uy, bx - ux, by - uy])
-        }
-        let disc: Vec<(f32, f32)> = []
-        arc(mut disc, ax, ay, m, m, 0.0, 4.0)
-        for j in 0..disc.len() {
-            let q = disc[if j + 1 == disc.len() { 0 } else { j + 1 }]
-            out.push([disc[j].0, disc[j].1, q.0, q.1])
-        }
-    }
-    .Some(out)
+    .Some(points)
 }
 
-/// Distances from a centre to the nearest or farthest sides.
-priv fn reach(extent: css.Extent, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
-    let l = std.f32.abs(x)
-    let r = std.f32.abs(w - x)
-    let t = std.f32.abs(y)
-    let b = std.f32.abs(h - y)
-    if extent == .ClosestSide || extent == .ClosestCorner { (min(l, r), min(t, b)) } else { (max(l, r), max(t, b)) }
+/// An outline grown by a disc: both sides of each piece moved out, and the disc around its start.
+priv fn widened(lines: Vec<[f32; 4]>, m: f32) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    let disc: Vec<(f32, f32)> = []
+    arc(mut disc, 0.0, 0.0, m, m, 0.0, 4.0)
+    for q in lines {
+        let long = std.f32.hypot(q[2] - q[0], q[3] - q[1])
+        if long > 0.0 {
+            let ux = (q[3] - q[1]) / long * m
+            let uy = (q[0] - q[2]) / long * m
+            out.push([q[0] + ux, q[1] + uy, q[2] + ux, q[3] + uy])
+            out.push([q[0] - ux, q[1] - uy, q[2] - ux, q[3] - uy])
+        }
+        for j in 0..disc.len() {
+            let d = disc[if j + 1 == disc.len() { 0 } else { j + 1 }]
+            out.push([q[0] + disc[j].0, q[1] + disc[j].1, q[0] + d.0, q[1] + d.1])
+        }
+    }
+    out
+}
+
+/// How far an outline of many pieces reaches in every pixel of its height, grown by `m`.
+priv fn folded(lines: Vec<[f32; 4]>, m: f32) -> Vec<[f32; 4]> {
+    let top = std.f32.INFINITY
+    let end = -std.f32.INFINITY
+    for q in lines {
+        top = min(top, min(q[1], q[3]))
+        end = max(end, max(q[1], q[3]))
+    }
+    top = std.f32.floor(max(top, -100000.0))
+    end = min(end, 100000.0)
+    if !(end > top) { return [] }
+    let step = max(1.0, max(end - top, min(m, 100000.0)) / MOST_ROWS)
+    let n = std.f32.ceil((end - top) / step).to_i64()
+    let rows: Vec<(f32, f32)> = Vec.filled(n.to_u64(), (std.f32.INFINITY, -std.f32.INFINITY))
+    for q in lines {
+        let (x1, y1, x2, y2) = if q[1] <= q[3] { (q[0], q[1], q[2], q[3]) } else { (q[2], q[3], q[0], q[1]) }
+        let first = std.num.max(0, std.f32.floor((y1 - top) / step).to_i64())
+        let last = std.num.min(n - 1, std.f32.floor((y2 - top) / step).to_i64())
+        // What ends on the edge of a row is not in it.
+        if last > first && top + last.to_f32() * step >= y2 { last -= 1 }
+        for i in first..last + 1 {
+            let a = max(y1, top + i.to_f32() * step)
+            let b = min(y2, top + (i + 1).to_f32() * step)
+            let xa = if y2 > y1 { x1 + (x2 - x1) * (a - y1) / (y2 - y1) } else { x1 }
+            let xb = if y2 > y1 { x1 + (x2 - x1) * (b - y1) / (y2 - y1) } else { x2 }
+            let at = i.to_u64()
+            rows[at] = (min(rows[at].0, min(xa, xb)), max(rows[at].1, max(xa, xb)))
+        }
+    }
+    let more = std.f32.floor(min(m, 100000.0) / step).to_i64()
+    let out: Vec<[f32; 4]> = []
+    for i in -more..n + more {
+        let lo = std.f32.INFINITY
+        let hi = -std.f32.INFINITY
+        for j in std.num.max(0i64, i - more)..std.num.min(n, i + more + 1) {
+            let r = rows[j.to_u64()]
+            if r.0 > r.1 { continue }
+            let d = (i - j).to_f32() * step
+            let wide = std.f32.sqrt(max(0.0, m * m - d * d))
+            lo = min(lo, r.0 - wide)
+            hi = max(hi, r.1 + wide)
+        }
+        if lo > hi { continue }
+        let (a, b) = (top + i.to_f32() * step, top + (i + 1).to_f32() * step)
+        out.push([lo, a, lo, b])
+        out.push([hi, a, hi, b])
+    }
+    out
 }
 
 /// Quarter turns `from` to `to` of an ellipse, clockwise from the right.

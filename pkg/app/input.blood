@@ -54,6 +54,8 @@ priv const MOMENTUM_STALE_NS: u64 = 80_000_000
 priv const NUDGE_COALESCE_NS: u64 = 1_000_000_000
 /// Screen distance a Shape-tool press must travel to draw a shape.
 priv const SHAPE_DRAG_MIN: f64 = 5.0
+/// A dragged card comes to a line this close to it, in screen points.
+priv const SNAP_REACH: f64 = 6.0
 /// Screen distance between recorded ink points.
 priv const INK_MIN_STEP: f64 = 2.0
 
@@ -234,6 +236,8 @@ pub struct CanvasInteraction {
     /// Resize grip under the pointer (for the cursor).
     pub hovered_handle: Option<ResizeHandle> = .None
     pub drag: Option<DragAction> = .None
+    /// What the cards being moved or resized line up with where they are now.
+    pub guides: Vec<render.SnapGuide> = []
     /// Pan fling speed in screen points per 1/120 s frame; see `tick_momentum`.
     pub velocity: model.Point = model.Point { x: 0.0, y: 0.0 }
     /// What the Pen, Shape and Text tools draw with.
@@ -247,6 +251,8 @@ pub struct CanvasInteraction {
     priv pending_undo: Option<model.Board> = .None
     /// Selection a Shift/Cmd marquee adds to.
     priv marquee_base: Vec<str> = []
+    /// While copies are dragged: the cards they were made of, selected again when the drag is given up.
+    priv copied: Vec<str> = []
     priv last_pan_ns: Option<u64> = .None
     priv last_nudge: Option<Nudge> = .None
 }
@@ -406,6 +412,7 @@ priv fn enter_artboard(mut it: CanvasInteraction, board: model.Board, card_id: s
     it.hovered_handle = .None
     it.tool = .Select
     it.drag = .None
+    it.guides.clear()
     it.press = .None
     cmds.push(.EnterArtboardEdit(card.id.clone()))
 }
@@ -783,27 +790,14 @@ priv fn update_drag(mut it: CanvasInteraction, screen: model.Point, world: model
         .MoveCards { start_world, origins } => {
             if moved {
                 begin_board_change(mut it, board)
-                for origin in origins {
-                    if board.card_index(origin.id) is .Some(i) {
-                        board.cards[i].x = std.f64.round(origin.at.x + world.x - start_world.x)
-                        board.cards[i].y = std.f64.round(origin.at.y + world.y - start_world.y)
-                    }
-                }
+                move_cards(mut it, origins, world.x - start_world.x, world.y - start_world.y, mut board)
             }
             .MoveCards { start_world, origins: move origins }
         }
         .ResizeCard { card_id, handle, start_world, orig } => {
             if moved {
                 begin_board_change(mut it, board)
-                if board.card_index(card_id) is .Some(i) {
-                    let kind = board.cards[i].kind
-                    // Text scales with its card, so its card keeps its shape too.
-                    let keep = it.shift_held || kind is .Artboard | .Image | .Text
-                    let rect = round_rect(resized_rect(
-                        orig, handle, world.x - start_world.x, world.y - start_world.y, keep, min_card_size(kind),
-                    ))
-                    set_rect(mut board.cards[i], rect)
-                }
+                resize_dragged(mut it, card_id, handle, orig, world.x - start_world.x, world.y - start_world.y, mut board)
             }
             .ResizeCard { card_id: move card_id, handle, start_world, orig }
         }
@@ -855,6 +849,79 @@ priv fn update_drag(mut it: CanvasInteraction, screen: model.Point, world: model
         }
     }
     it.drag = .Some(move next)
+}
+
+/// How far a dragged card is drawn to a line, in world units. Cmd turns that off.
+priv fn snap_reach(it: CanvasInteraction) -> f64 {
+    if it.cmd_held { 0.0 } else { SNAP_REACH / std.f64.max(it.camera.z, 1.0e-6) }
+}
+
+/// The boxes of the cards that stay where they are while `moving` are dragged.
+priv fn resting_rects(board: model.Board, moving: Set<str>) -> Vec<model.Rect> {
+    let out: Vec<model.Rect> = []
+    for card in board.cards {
+        if !moving.contains(card.id) && has_finite_sides(card.rect()) { out.push(card.rect()) }
+    }
+    out
+}
+
+/// Puts the dragged cards `dx`, `dy` from where they were, on whole units, and from there on the lines of
+/// the others. They keep their places among themselves. Shift keeps them on one axis.
+priv fn move_cards(mut it: CanvasInteraction, origins: [Origin], dx: f64, dy: f64, mut board: model.Board) {
+    let moving: Set<str> = Set.new()
+    let boxes: Vec<model.Rect> = []
+    for origin in origins {
+        let .Some(card) = board.card(origin.id) else { continue }
+        let _ = moving.insert(origin.id.clone())
+        let box = model.Rect.new(origin.at.x, origin.at.y, card.w, card.h)
+        if has_finite_sides(box) { boxes.push(box) }
+    }
+    let .Some(from) = model.bounds(boxes) else { return }
+    let to = model.Rect.new(std.f64.round(from.x + dx), std.f64.round(from.y + dy), from.w, from.h)
+    let began: Option<model.Point> = if it.shift_held { .Some(model.Point.new(from.x, from.y)) } else { .None }
+    let snap = snap_move(to, resting_rects(board, moving), snap_reach(it), began)
+    for origin in origins {
+        if board.card_index(origin.id) is .Some(i) {
+            board.cards[i].x = to.x + snap.delta.x + (origin.at.x - from.x)
+            board.cards[i].y = to.y + snap.delta.y + (origin.at.y - from.y)
+        }
+    }
+    it.guides = snap.guides.clone()
+}
+
+/// Gives the card the size that `handle`, dragged by `dx`, `dy`, makes of `orig`, with its edges on those of
+/// the others.
+priv fn resize_dragged(mut it: CanvasInteraction, id: str, handle: ResizeHandle, orig: model.Rect, dx: f64, dy: f64, mut board: model.Board) {
+    let .Some(i) = board.card_index(id) else { return }
+    let kind = board.cards[i].kind
+    // Text scales with its card, so its card keeps its shape too.
+    let keep = it.shift_held || kind is .Artboard | .Image | .Text
+    let least = min_card_size(kind)
+    let target = resized_rect(orig, handle, dx, dy, keep, least)
+    let moving: Set<str> = Set.new()
+    let _ = moving.insert(id.clone())
+    let (snapped, guides) = snap_resize(orig, target, handle, resting_rects(board, moving), snap_reach(it), keep)
+    if guides.is_empty() || snapped.w < least.0 || snapped.h < least.1 {
+        it.guides = []
+        set_rect(mut board.cards[i], round_rect(target))
+        return
+    }
+    // Whole units where that leaves the edges on their lines.
+    let whole = round_rect(snapped)
+    set_rect(mut board.cards[i], if is_on_guides(whole, guides) { whole } else { snapped })
+    it.guides = guides
+}
+
+/// Whether `r` has an edge on each of the lines.
+priv fn is_on_guides(r: model.Rect, guides: [render.SnapGuide]) -> bool {
+    for g in guides {
+        let on = match g.axis {
+            .Vertical => is_same_place(r.x, g.at) || is_same_place(r.right(), g.at)
+            .Horizontal => is_same_place(r.y, g.at) || is_same_place(r.bottom(), g.at)
+        }
+        if !on { return false }
+    }
+    true
 }
 
 priv fn set_rect(mut card: model.Card, rect: model.Rect) {
@@ -927,6 +994,8 @@ priv fn release_at(
     let world = model.to_world(it.camera, screen)
     let press = it.press.take()
     let taken = it.drag.take()
+    it.guides.clear()
+    it.copied.clear()
     let .Some(drag) = move taken else {
         if press is .Some(press) { place_card(mut it, press.tool, world, mut board, mut history, mut cmds) }
         return
@@ -1071,9 +1140,46 @@ priv fn note_input(kind: model.CardKind, w: f64, world: model.Point) -> model.Ca
     model.CardAddInput.new(kind).at(std.f64.round(world.x - w / 2.0), std.f64.round(world.y - 20.0)).sized(w, 160.0).exact()
 }
 
+/// Whether a move to `screen` begins to drag the selected cards.
+pub fn CanvasInteraction.starts_moving_cards(it: CanvasInteraction, screen: model.Point) -> bool {
+    it.drag is .Some(.MoveCards { .. }) && it.press is .Some(p) && !p.moved && dist(p.screen, screen) >= DRAG_THRESHOLD
+}
+
+/// Whether what is being dragged are copies, which are not on the board for good yet.
+pub fn CanvasInteraction.is_dragging_copies(it: CanvasInteraction) -> bool { !it.copied.is_empty() }
+
+/// Has the drag that just began move `copies`, which lie on the cards they were made of, in place of those.
+/// They are on `board` already and were not on `before`: from there to where they are let go is one step.
+pub fn CanvasInteraction.drag_copies(mut it: CanvasInteraction, copies: [str], board: model.Board, before: model.Board) {
+    let start: Option<model.Point> = if it.drag is .Some(.MoveCards { start_world, .. }) { .Some(start_world) } else { .None }
+    let .Some(start_world) = start else { return }
+    it.copied = it.selected_cards.clone()
+    it.selected_cards = copies.to_vec()
+    it.pending_undo = .Some(before.clone())
+    it.drag = .Some(.MoveCards { start_world, origins: moving_cards(it, board) })
+}
+
+/// Forgets the drag that began, with nothing moved.
+pub fn CanvasInteraction.drop_drag(mut it: CanvasInteraction) {
+    it.drag = .None
+    it.press = .None
+    it.pending_undo = .None
+    it.guides.clear()
+    it.copied.clear()
+}
+
 /// Abandons the drag in progress, putting moved and resized cards back.
 priv fn cancel_drag(mut it: CanvasInteraction, mut board: model.Board) {
     let taken = it.drag.take()
+    it.guides.clear()
+    if !it.copied.is_empty() {
+        // The copies go, and what they were made of is selected as before.
+        it.selected_cards = std.mem.take(mut it.copied)
+        if it.pending_undo.take() is .Some(earlier) { board = move earlier }
+        it.press = .None
+        it.hovered_card = .None
+        return
+    }
     match move taken {
         .Some(.MoveCards { origins, .. }) => {
             for origin in origins {
@@ -1206,6 +1312,8 @@ priv fn plain_key(
         nudge(mut it, 0.0, -step, mut board, mut history, mut cmds)
     } else if k == "arrowdown" {
         nudge(mut it, 0.0, step, mut board, mut history, mut cmds)
+    } else if !shift && (k == "]" || k == "[") {
+        restack_selection(mut it, k == "]", mut board, mut history, mut cmds)
     } else if k == "=" || k == "+" {
         it.zoom_by(KEY_ZOOM_STEP, viewport)
     } else if k == "-" {
@@ -1282,9 +1390,27 @@ priv fn delete_selection(
     }
     it.drag = .None
     it.pending_undo = .None
+    it.guides.clear()
     it.selected_cards.clear()
     it.hovered_card = .None
     it.hovered_handle = .None
+}
+
+/// `]` puts the selected cards over all others, `[` under them.
+priv fn restack_selection(
+    mut it: CanvasInteraction,
+    front: bool,
+    mut board: model.Board,
+    mut history: model.History<model.BoardStep>,
+    mut cmds: Vec<AppCommand>,
+) {
+    if it.active_artboard_id.is_some() || it.drag.is_some() { return }
+    let earlier = board.clone()
+    let restacked = if front { bring_to_front(mut board, it.selected_cards) } else { send_to_back(mut board, it.selected_cards) }
+    if !restacked { return }
+    history.push(model.BoardStep.between(earlier, board))
+    it.last_nudge = .None
+    cmds.push(.SaveBoard)
 }
 
 priv fn nudge(
@@ -1340,6 +1466,7 @@ priv fn after_history_jump(mut it: CanvasInteraction, board: model.Board) {
     it.last_nudge = .None
     it.drag = .None
     it.pending_undo = .None
+    it.guides.clear()
     it.selected_cards.retain({ id => board.card_index(id).is_some() })
     if it.hovered_card is .Some(id) && board.card_index(id).is_none() { it.hovered_card = .None }
 }

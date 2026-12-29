@@ -1,0 +1,232 @@
+/// The lines that show while a card is moved or resized, where it lines up with others and where the
+/// gaps between them are the same, what shows while files are held over the board, and the menu of the
+/// cards that are selected.
+///
+/// All of them are drawn in screen space, over what `draw_canvas_scene` has painted.
+namespace render
+
+/// Background of the menu of a card (swallows clicks that miss its rows).
+pub const CARD_MENU: str = "card-menu"
+pub const CARD_MENU_DUPLICATE: str = "card-menu:duplicate"
+pub const CARD_MENU_COPY: str = "card-menu:copy"
+pub const CARD_MENU_COPY_PNG: str = "card-menu:copy-png"
+pub const CARD_MENU_FRONT: str = "card-menu:front"
+pub const CARD_MENU_BACK: str = "card-menu:back"
+pub const CARD_MENU_TIDY: str = "card-menu:tidy"
+pub const CARD_MENU_ALIGN_LEFT: str = "card-menu:align-left"
+pub const CARD_MENU_ALIGN_TOP: str = "card-menu:align-top"
+pub const CARD_MENU_REVEAL: str = "card-menu:reveal"
+pub const CARD_MENU_COPY_PATH: str = "card-menu:copy-path"
+pub const CARD_MENU_DELETE: str = "card-menu:delete"
+
+// ---- snap guides
+
+/// Which way a line runs.
+@derive(Copy, Eq, Show)
+pub enum GuideAxis {
+    Horizontal
+    Vertical
+}
+
+/// A line in world units: on the x (a vertical one) or the y (a horizontal one) `at`, between `from`
+/// and `to` on the other axis.
+@derive(Copy, Eq)
+pub struct SnapGuide {
+    pub axis: GuideAxis
+    pub at: f64
+    pub from: f64
+    pub to: f64
+    /// The distance the line measures. `.None` where it shows what cards are lined up on.
+    pub gap: Option<f64> = .None
+}
+
+/// How far the ticks at the ends of a line reach to both sides, in screen px.
+priv const GUIDE_TICK: f32 = 3.0
+priv const GUIDE_LABEL_H: f32 = 16.0
+
+/// The part of a guide that can be seen, in screen px.
+@derive(Copy)
+priv struct GuideLine {
+    flat: bool
+    at: f32
+    from: f32
+    to: f32
+}
+
+/// Draws the guides over the board. `c` is in screen space, as for `draw_hud`, not under the camera.
+pub fn draw_snap_guides(mut c: gfx.Canvas, mut ui: Ui, theme: Theme, camera: model.Camera, viewport: (f32, f32), guides: [SnapGuide]) needs { sk.Lib } {
+    let line: gfx.Paint = gfx.Paint.stroke(theme.guide, 1.0)
+    for g in guides {
+        let .Some(l) = guide_line(g, camera, viewport) else { continue }
+        if l.flat {
+            c.draw_line(l.from, l.at, l.to, l.at, line)
+            c.draw_line(l.from, l.at - GUIDE_TICK, l.from, l.at + GUIDE_TICK, line)
+            c.draw_line(l.to, l.at - GUIDE_TICK, l.to, l.at + GUIDE_TICK, line)
+        } else {
+            c.draw_line(l.at, l.from, l.at, l.to, line)
+            c.draw_line(l.at - GUIDE_TICK, l.from, l.at + GUIDE_TICK, l.from, line)
+            c.draw_line(l.at - GUIDE_TICK, l.to, l.at + GUIDE_TICK, l.to, line)
+        }
+    }
+    // Over every line.
+    for g in guides {
+        let .Some(gap) = g.gap else { continue }
+        let .Some(l) = guide_line(g, camera, viewport) else { continue }
+        if gap.is_finite() { draw_gap_label(mut c, mut ui, theme.guide, l, "${gap.round().to_i64()}") }
+    }
+}
+
+/// `.None` for a guide of which nothing is in the window.
+priv fn guide_line(g: SnapGuide, camera: model.Camera, viewport: (f32, f32)) -> Option<GuideLine> {
+    if !(g.at.is_finite() && g.from.is_finite() && g.to.is_finite()) { return .None }
+    let flat: bool = g.axis is .Horizontal
+    let a: Pt = Pt.of(world_to_screen(camera, if flat { model.Point.new(g.from, g.at) } else { model.Point.new(g.at, g.from) }))
+    let b: Pt = Pt.of(world_to_screen(camera, if flat { model.Point.new(g.to, g.at) } else { model.Point.new(g.at, g.to) }))
+    let along: f32 = side_or_zero(if flat { viewport.0 } else { viewport.1 })
+    let across: f32 = side_or_zero(if flat { viewport.1 } else { viewport.0 })
+    let at: f32 = if flat { a.y } else { a.x }
+    if !(at >= 0.0 && at <= across) { return .None }
+    // An end outside of the window is brought to where its tick does not show.
+    let outside: f32 = GUIDE_TICK * 2.0
+    let from: f32 = std.f32.clamp(if flat { a.x } else { a.y }, 0.0 - outside, along + outside)
+    let to: f32 = std.f32.clamp(if flat { b.x } else { b.y }, 0.0 - outside, along + outside)
+    if !(to > from) { return .None }
+    // On the middle of a pixel, or a line of one px covers half of two.
+    .Some(GuideLine { flat, at: at.floor() + 0.5, from: from.floor() + 0.5, to: to.floor() + 0.5 })
+}
+
+/// The size of a gap in a pill: on its line where some of that is left to see at both sides, else beside it.
+priv fn draw_gap_label(mut c: gfx.Canvas, mut ui: Ui, color: gfx.Color, l: GuideLine, label: view str) needs { sk.Lib } {
+    let font: sk.Font = ui_font(ui, 10.0, .Bold)
+    let w: f32 = std.f32.max(text_width(mut ui, font, label) + 10.0, 20.0)
+    let along: f32 = if l.flat { w } else { GUIDE_LABEL_H }
+    let across: f32 = if l.flat { GUIDE_LABEL_H } else { w }
+    let middle: f32 = (l.from + l.to) / 2.0
+    let at: f32 = if l.to - l.from >= along + 12.0 { l.at } else { l.at + across / 2.0 + 6.0 }
+    let cx: f32 = if l.flat { middle } else { at }
+    let cy: f32 = if l.flat { at } else { middle }
+    let r: SkRect = SkRect.xywh(cx - w / 2.0, cy - GUIDE_LABEL_H / 2.0, w, GUIDE_LABEL_H)
+    draw_pill(mut c, r, color, .None)
+    put_centered(mut c, mut ui, font, label, r.cx(), r.cy(), PURE_WHITE)
+}
+
+// ---- files over the board
+
+/// Between the edge of the window and the frame that says that files can be let go of.
+priv const DROP_EDGE: f32 = 6.0
+priv const DROP_PILL_H: f32 = 34.0
+
+/// Says what happens to `count` files from the Finder that are held over the board. `c` is in screen space.
+pub fn draw_drop_hint(mut c: gfx.Canvas, mut ui: Ui, theme: Theme, viewport: (f32, f32), count: u32) needs { sk.Lib } {
+    let wide: f32 = side_or_zero(viewport.0)
+    let high: f32 = side_or_zero(viewport.1)
+    if count == 0 || wide < DROP_EDGE * 4.0 || high < DROP_EDGE * 4.0 { return }
+    let frame: SkRect = SkRect.xywh(DROP_EDGE, DROP_EDGE, wide - DROP_EDGE * 2.0, high - DROP_EDGE * 2.0)
+    put_box(mut c, frame, 12.0, theme.accent.fade(0.08), theme.accent.fade(0.7))
+    let font: sk.Font = ui_font(ui, 13.0, .Bold)
+    let label: str = if count == 1 { "Drop 1 file to add to board" } else { "Drop $count files to add to board" }
+    let w: f32 = text_width(mut ui, font, label) + 36.0
+    // Out of the way of what the files are dropped on, and under the buttons at the top.
+    let r: SkRect = SkRect.xywh(((wide - w) / 2.0).floor(), HUD_MARGIN + BAR_H + 12.0, w, DROP_PILL_H)
+    draw_panel(mut c, theme, r, DROP_PILL_H / 2.0)
+    put_centered(mut c, mut ui, font, label, r.cx(), r.cy(), theme.text)
+}
+
+// ---- the menu of a card
+
+priv const CARD_MENU_W: f32 = 224.0
+/// Between the menu and the edges of the window.
+priv const CARD_MENU_MARGIN: f32 = 8.0
+/// The line between two groups of rows, with the room around it.
+priv const CARD_MENU_SPLIT: f32 = 9.0
+/// Rows come down to this in a window too low for the menu.
+priv const CARD_MENU_LEAST_ROW: f32 = 18.0
+
+/// The open menu of the selected cards.
+pub struct CardMenu {
+    /// Where it was asked for, in screen px.
+    pub at: (f32, f32)
+    pub selected_count: u64
+    pub can_copy_png: bool
+    /// There is a file to show and to copy the path of.
+    pub has_file: bool
+    /// Id of the target under the pointer.
+    pub hovered: Option<str> = .None
+}
+
+priv struct CardMenuRow {
+    id: str
+    label: str
+    /// Its shortcut.
+    key: str = ""
+    /// Begins a group.
+    split: bool = false
+}
+
+/// The same with Shift: `⇧⌘C`, `Cmd+Shift+C` or `Ctrl+Shift+C`.
+priv fn shift_command_key(ui: Ui, key: view str) -> str needs { sk.Lib } {
+    if std.os.target() is .Linux { "Ctrl+Shift+$key" } else if typeface_covers(ui, ui_typeface(ui, false), "⇧⌘") { "⇧⌘$key" } else { "Cmd+Shift+$key" }
+}
+
+/// Only what can be done with these cards.
+priv fn card_menu_rows(ui: Ui, menu: CardMenu) -> Vec<CardMenuRow> needs { sk.Lib } {
+    let rows: Vec<CardMenuRow> = [
+        CardMenuRow { id: CARD_MENU_DUPLICATE, label: "Duplicate", key: command_key(ui, "D") },
+        CardMenuRow { id: CARD_MENU_COPY, label: "Copy", key: command_key(ui, "C") },
+    ]
+    if menu.can_copy_png { rows.push(CardMenuRow { id: CARD_MENU_COPY_PNG, label: "Copy as PNG", key: shift_command_key(ui, "C") }) }
+    rows.push(CardMenuRow { id: CARD_MENU_FRONT, label: "Bring to front", key: "]", split: true })
+    rows.push(CardMenuRow { id: CARD_MENU_BACK, label: "Send to back", key: "[" })
+    if menu.selected_count >= 2 {
+        rows.push(CardMenuRow { id: CARD_MENU_TIDY, label: "Tidy up", split: true })
+        rows.push(CardMenuRow { id: CARD_MENU_ALIGN_LEFT, label: "Align left" })
+        rows.push(CardMenuRow { id: CARD_MENU_ALIGN_TOP, label: "Align top" })
+    }
+    if menu.has_file {
+        let reveal: str = if std.os.target() is .MacOs { "Show in Finder" } else { "Show folder" }
+        rows.push(CardMenuRow { id: CARD_MENU_REVEAL, label: reveal, split: true })
+        rows.push(CardMenuRow { id: CARD_MENU_COPY_PATH, label: "Copy file path" })
+    }
+    let delete_key: str = if typeface_covers(ui, ui_typeface(ui, false), "⌫") { "⌫" } else { "Del" }
+    rows.push(CardMenuRow { id: CARD_MENU_DELETE, label: "Delete", key: delete_key, split: true })
+    rows
+}
+
+/// Draws the menu with its corner at `menu.at`, or as near to that as it fits into the window, and adds
+/// its hit targets. `c` is in screen space. (`draw_card_menu` is the menu of a card on the home screen.)
+pub fn draw_card_context_menu(mut c: gfx.Canvas, mut ui: Ui, theme: Theme, viewport: (f32, f32), menu: CardMenu, mut out: Vec<HudHitTarget>) needs { sk.Lib } {
+    let rows: Vec<CardMenuRow> = card_menu_rows(ui, menu)
+    let around: f32 = MENU_PAD * 2.0
+    for row in rows { if row.split { around += CARD_MENU_SPLIT } }
+    let count: f32 = rows.len().to_f32()
+    let wide: f32 = side_or_zero(viewport.0)
+    let high: f32 = side_or_zero(viewport.1)
+    let room: f32 = high - CARD_MENU_MARGIN * 2.0 - around
+    let row_h: f32 = std.f32.clamp((room / count).floor(), CARD_MENU_LEAST_ROW, MENU_ROW_H)
+    let height: f32 = around + row_h * count
+    let x: f32 = std.f32.max(std.f32.min(menu.at.0, wide - CARD_MENU_W - CARD_MENU_MARGIN), CARD_MENU_MARGIN).floor()
+    let y: f32 = std.f32.max(std.f32.min(menu.at.1, high - height - CARD_MENU_MARGIN), CARD_MENU_MARGIN).floor()
+    let panel: SkRect = SkRect.xywh(x, y, CARD_MENU_W, height)
+    draw_solid_panel(mut c, theme, panel, 10.0)
+    out.push(hit(CARD_MENU, panel))
+
+    let font: sk.Font = ui_font(ui, 12.5, .Regular)
+    let at: f32 = y + MENU_PAD
+    for row in rows {
+        if row.split {
+            let middle: f32 = at + CARD_MENU_SPLIT / 2.0
+            c.draw_line(x + MENU_PAD, middle, x + CARD_MENU_W - MENU_PAD, middle, gfx.Paint.stroke(theme.hud_border, 1.0))
+            at += CARD_MENU_SPLIT
+        }
+        let r: SkRect = SkRect.xywh(x + MENU_PAD, at, CARD_MENU_W - MENU_PAD * 2.0, row_h)
+        let ink: gfx.Color = if row.id == CARD_MENU_DELETE { theme.danger } else { theme.text }
+        if is_owned(menu.hovered, row.id) { put_rrect(mut c, r, 6.0, gfx.Paint.fill(ink.fade(0.08))) }
+        put_text(mut c, mut ui, font, row.label, r.l + 10.0, r.cy(), ink)
+        if !row.key.is_empty() {
+            let key_w: f32 = text_width(mut ui, font, row.key)
+            put_text(mut c, mut ui, font, row.key, r.r - 10.0 - key_w, r.cy(), theme.text_muted)
+        }
+        out.push(hit(row.id, r))
+        at += row_h
+    }
+}

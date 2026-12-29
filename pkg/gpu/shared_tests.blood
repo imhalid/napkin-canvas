@@ -1,0 +1,95 @@
+/// What the graphics card is told about images that share a texture, without one.
+namespace gpu
+
+/// Nothing here is for the CPU to draw.
+priv layer NoCpu: Cpu {
+    fn glyph(font: gfx.Font, id: u16, m: [f32; 4], sub: (u32, u32), p: gfx.Paint) -> Strike { NO_STRIKE }
+    fn outline(font: gfx.Font, id: u16) -> Option<gfx.Path> { .None }
+    fn draw(p: gfx.Picture, m: gfx.Matrix, w: i32, h: i32) -> Vec<u8> { [] }
+    fn image(i: gfx.Image, most: i32) -> Option<Pixels> { .None }
+}
+
+priv const PAGE: Texture = Texture { raw: 1, w: 2048, h: 2048, real_w: 2048, real_h: 2048, shared: true }
+
+/// The lists of one frame of 1200 by 800 px, with textures of these numbers.
+priv fn listed(p: gfx.Picture, textures: [Texture]) -> Lists needs { Metal, Cpu } {
+    let g = Gpu { device: 0, queue: 0, most: 16384, pipes: [], blank: 0, slots: [], pen: gfx.new_stroker(), dashed: gfx.Path.new() }
+    for t in textures { g.images.insert(t.raw.to_u32(), Held { t, used: 0, bytes: 0, own: true }) }
+    let all = gfx.Rect.xywh(0.0, 0.0, 1200.0, 800.0)
+    g.l.open.push(Pass { target: 1, w: 1200, h: 800 })
+    g.l.clips.push(Clip { rect: four(all) })
+    g.l.clip_pages.push(NO_PAGE)
+    g.play(p, Now { m: gfx.IDENTITY, clip: 0, box: all })
+    assert !g.l.lost && g.by_hand == ByHand {}
+    std.mem.replace(mut g.l, Lists {})
+}
+priv fn round(r: gfx.Rect) -> [f32; 12] { [r.l, r.t, r.width(), r.height(), 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] }
+priv fn over(page: gfx.Image, src: gfx.Rect, dst: gfx.Rect) -> gfx.Paint {
+    let (kx, ky) = (dst.width() / src.width(), dst.height() / src.height())
+    let place = gfx.scale_translate(kx, ky, dst.l - src.l * kx, dst.t - src.t * ky)
+    gfx.Paint { shader: gfx.Shader.image(page, gfx.TILE_CLAMP, gfx.TILE_CLAMP, gfx.MIPMAP, place), ..gfx.Paint.fill(gfx.BLACK) }
+}
+
+test "the smaller sizes of a shared texture are read as far as its images stay apart" {
+    let src = gfx.Rect.xywh(260.0, 516.0, 248.0, 140.0)
+    for (across, own) in [(496.0f32, 0.0f32), (248.0, 0.0), (120.0, 0.57), (60.0, 1.57), (30.0, 2.57), (8.0, 4.48), (0.5, 8.48)] {
+        let place = gfx.scale_translate(across / 248.0, across / 248.0, 3.0, 5.0)
+        for sampling in [gfx.MIPMAP, gfx.MIPMAP_NEAREST, gfx.LINEAR] {
+            let .Some(shared) = image_ink(PAGE, place, sampling, gfx.TILE_CLAMP, middles(src), 1.0) else { assert false; return }
+            let .Some(alone) = image_ink(Texture { shared: false, ..PAGE }, place, sampling, gfx.TILE_CLAMP, middles(src), 1.0) else { assert false; return }
+            let want = if sampling == gfx.LINEAR { 0.0 } else if sampling == gfx.MIPMAP { own } else { own.round() }
+            assert std.f32.abs(alone.info[2] - want) < 0.01
+            assert shared.info[2] == std.f32.min(alone.info[2], SHARED_LEVEL)
+            assert shared.part == [260.5, 516.5, 507.5, 655.5] && shared.shared && !alone.shared
+        }
+    }
+    // Less than a pixel is read in its middle
+    assert middles(gfx.Rect.xywh(10.0, 20.0, 0.5, 1.0)) == gfx.Rect { l: 10.25, t: 20.5, r: 10.25, b: 20.5 }
+}
+
+test "three hundred cards from five pages are five draws that keep to their own image" {
+    provide { Metal, NoCpu } {
+        for way in ["rounded", "part", "image"] {
+            let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 1200.0, 800.0))
+            let want: Vec<gfx.Rect> = []
+            for i in 0..300u64 {
+                let page = gfx.Image { id: 1 + (i / 64).to_u32(), w: 2048, h: 2048 }
+                let src = gfx.Rect.xywh((i % 8).to_f32() * 256.0 + 4.0, (i / 8 % 8).to_f32() * 256.0 + 4.0, 248.0, 140.0)
+                let dst = gfx.Rect.xywh((i % 20).to_f32() * 60.0 + 0.3, (i / 20).to_f32() * 50.0 + 0.7, 50.0, 28.0)
+                want.push(src.outset(-0.5, -0.5))
+                if way == "rounded" {
+                    c.draw_rrect(round(dst), over(page, src, dst))
+                    continue
+                }
+                let how = gfx.Paint { aa: 0, ..gfx.Paint.fill(gfx.BLACK) }
+                c.save()
+                c.clip_rrect(round(dst))
+                if way == "part" { c.draw_image_part(page, src, dst, gfx.MIPMAP, how) } else { c.draw_image(page, src, dst, gfx.MIPMAP, how) }
+                c.restore()
+            }
+            let pages: Vec<Texture> = []
+            for id in 1..=5u64 { pages.push(Texture { raw: id, ..PAGE }) }
+            let l = listed(c.finish(), pages)
+            assert l.shapes.len() == 300 && l.open[0].batches.len() == 5
+            for i in 0..5u64 {
+                let b = l.open[0].batches[i]
+                assert b.image == i + 1 && b.count == if i < 4 { 64 } else { 44 }
+            }
+            for i in 0..300u64 {
+                for (a, b) in [(l.shapes[i].part[0], want[i].l), (l.shapes[i].part[1], want[i].t), (l.shapes[i].part[2], want[i].r), (l.shapes[i].part[3], want[i].b)] { assert std.f32.abs(a - b) < 0.02 }
+                assert l.shapes[i].info[2] <= SHARED_LEVEL
+            }
+        }
+    }
+}
+
+test "an image with a texture of its own is read as before" {
+    provide { Metal, NoCpu } {
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 1200.0, 800.0))
+        let whole = gfx.Rect.xywh(0.0, 0.0, 2048.0, 2048.0)
+        let dst = gfx.Rect.xywh(10.0, 10.0, 64.0, 64.0)
+        c.draw_rrect(round(dst), over(gfx.Image { id: 1, w: 2048, h: 2048 }, whole, dst))
+        let l = listed(c.finish(), [Texture { shared: false, ..PAGE }])
+        assert l.shapes.len() == 1 && l.shapes[0].part == [-FAR, -FAR, FAR, FAR] && l.shapes[0].info[2] > 4.0
+    }
+}

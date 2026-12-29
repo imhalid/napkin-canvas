@@ -82,13 +82,11 @@ test "documents are kept, counted and dropped" {
     provide { sk.Lib, Machine } {
         let failure = in_temp { root: str =>
             let workers = DocWorkers.new(1)
-            let guard = watcher.SelfWriteGuard.new()
             let outcome: Result<(), Trouble> = scope {
                 let asking = fork { count_documents(workers, root) }
-                workers.run(1, guard)
+                workers.run(1)
                 std.tasks.Task.join_ok(move asking)
             }
-            guard.release()
             workers.release()
             said(move outcome)
         }
@@ -123,9 +121,7 @@ test "jobs nobody waits for are dropped, at the front of the queue and at shutdo
     provide { sk.Lib, Machine } {
         let failure = in_temp { root: str =>
             let workers = DocWorkers.new(1)
-            let guard = watcher.SelfWriteGuard.new()
-            let outcome: Result<(), Trouble> = try drop_unwanted(workers, guard, root)
-            guard.release()
+            let outcome: Result<(), Trouble> = try drop_unwanted(workers, root)
             workers.release()
             said(move outcome)
         }
@@ -133,7 +129,7 @@ test "jobs nobody waits for are dropped, at the front of the queue and at shutdo
     }
 }
 
-priv fn drop_unwanted(workers: DocWorkers, guard: watcher.SelfWriteGuard, root: str)
+priv fn drop_unwanted(workers: DocWorkers, root: str)
 needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
     let pages: Vec<Page> = []
     for i in 0..5 {
@@ -146,12 +142,12 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails 
 
     // The client leaves while its job is queued.
     must(try_export(workers, pages, "$root/gone.pdf", false) == "The document worker has stopped", "no answer for who left")?
-    must(me.turn(workers, 0, guard, 1000), "a job in the queue")?
+    must(me.turn(workers, 0, 1000), "a job in the queue")?
     must(!(std.sys.Fs.exists("$root/gone.pdf") ?? true) && me.docs.len() == 0, "nothing done for a client that left")?
 
     // The client leaves during the export.
     let asked: u64 = 0
-    let halfway = me.perform(.ExportPdf { pages: pages.clone(), out_path: "$root/half.pdf", compression: .Lossless }, workers, guard, { =>
+    let halfway = me.perform(.ExportPdf { pages: pages.clone(), out_path: "$root/half.pdf", compression: .Lossless }, workers, { =>
         asked += 1
         asked <= 2
     })
@@ -164,9 +160,9 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails 
     scope {
         let one = fork { try_inspect(workers, pages[0]) }
         let two = fork { try_export(workers, pages, "$root/two.pdf", true) }
-        while workers.queues[0].len() < 2 { pause(5) }
+        while workers.queued(0) < 2 { pause(5) }
         workers.shutdown()
-        while me.turn(workers, 0, guard, 0) {}
+        while me.turn(workers, 0, 0) {}
         said.push(std.tasks.Task.join_ok(move one))
         said.push(std.tasks.Task.join_ok(move two))
     }
@@ -178,20 +174,18 @@ test "a stop ends the export that is running" {
     provide { sk.Lib, Machine } {
         let failure = in_temp { root: str =>
             let workers = DocWorkers.new(1)
-            let guard = watcher.SelfWriteGuard.new()
             let outcome: Result<(), Trouble> = try {
                 write_file("$root/page.html", page_html("Page", "Heading", "Body"))?
                 let pages: Vec<Page> = []
                 for i in 0..200 { pages.push(Page { path: "$root/page.html", viewport: [800, 600 + i.to_u32()] }) }
                 let answer = scope {
                     let asking = fork { stop_while_exporting(workers, pages, "$root/deck.pdf") }
-                    workers.run(1, guard)
+                    workers.run(1)
                     std.tasks.Task.join_ok(move asking)
                 }
                 must(answer == "The document worker has stopped", "the shutdown answer, not `$answer`")?
                 must(!(std.sys.Fs.exists("$root/deck.pdf") ?? true), "no file")?
             }
-            guard.release()
             workers.release()
             said(move outcome)
         }
@@ -203,7 +197,7 @@ priv fn stop_while_exporting(workers: DocWorkers, pages: Vec<Page>, to: str) -> 
     scope {
         let exporting = fork { try_export(workers, pages, to, true) }
         // Given to the worker, and taken by it.
-        while workers.at_desk({ d => d.waiting[0] }) == 0 || workers.queues[0].len() > 0 { pause(1) }
+        while workers.at_desk({ d => d.waiting[0] }) == 0 || workers.queued(0) > 0 { pause(1) }
         workers.shutdown()
         std.tasks.Task.join_ok(move exporting)
     }

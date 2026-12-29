@@ -125,63 +125,63 @@ priv fn read_key(token: str, kind: str, text: str, client: str) -> Option<Key> {
 
 /// Whether the request comes with a key of this server, even one that has run out: such a client
 /// is told so, whatever the size of what it sends.
-priv fn known_to_mcp(state: AppState, request: web.Request) -> bool {
-    let .Some(token) = state.config.token else { return true }
+priv fn known_to_mcp(boards: Boards, request: web.Request) -> bool {
+    let .Some(token) = boards.config.token else { return true }
     if web.is_authorized(request, token) { return true }
     let .Some(text) = web.bearer(request) else { return false }
     read_key(token, "a", text, "").is_some()
 }
 
-priv fn may_use_mcp(state: AppState, request: web.Request) -> bool needs { std.sys.Clock } {
-    let .Some(token) = state.config.token else { return true }
+priv fn may_use_mcp(boards: Boards, request: web.Request) -> bool needs { std.sys.Clock } {
+    let .Some(token) = boards.config.token else { return true }
     if web.is_authorized(request, token) { return true }
     let .Some(text) = web.bearer(request) else { return false }
     let .Some(key) = read_key(token, "a", text, "") else { return false }
     if key.until_ms <= model.now_ms() { return false }
-    !std.sync.Shared.with_mutex(state.logins.table) { mut l => l.grants.any({ g => g.id == key.grant && g.revoked }) }
+    !std.sync.Shared.with_mutex(boards.logins.table) { mut l => l.grants.any({ g => g.id == key.grant && g.revoked }) }
 }
 
 /// The refusal that leads a client to the sign-in.
-priv fn sign_in_first(state: AppState, request: web.Request) -> web.Response {
+priv fn sign_in_first(boards: Boards, request: web.Request) -> web.Response {
     let reply = web.Response.error(401, "Authentication required")
     let why = if web.bearer(request).is_some() { "error=\"invalid_token\", " } else { "" }
-    reply.add_header("www-authenticate", "Bearer ${why}resource_metadata=\"${own_url(state, request)}/.well-known/oauth-protected-resource/mcp\"")
+    reply.add_header("www-authenticate", "Bearer ${why}resource_metadata=\"${own_url(boards, request)}/.well-known/oauth-protected-resource/mcp\"")
     reply
 }
 
 // ----- the routes -----------------------------------------------------------------------
 
 /// This server's address as the client knows it.
-priv fn own_url(state: AppState, request: web.Request) -> str {
-    if state.config.public_url is .Some(url) { return url.clone() }
+priv fn own_url(boards: Boards, request: web.Request) -> str {
+    if boards.config.public_url is .Some(url) { return url.clone() }
     let scheme = if web.is_https_request(request, .None) { "https" } else { "http" }
     "$scheme://${request.header("host") ?? "127.0.0.1"}"
 }
 
-priv fn oauth(state: AppState, request: web.Request, mut exchange: web.Exchange) needs { std.sys.Clock, std.sys.Random } {
+priv fn oauth(boards: Boards, request: web.Request, mut exchange: web.Exchange) needs { std.sys.Clock, std.sys.Random } {
     // An open server has nothing to sign in to.
-    let .Some(token) = state.config.token else {
+    let .Some(token) = boards.config.token else {
         exchange.reply(web.not_found())
         return
     }
     let path = request.path
     if path == "/oauth/authorize" {
         if request.is_method("POST") {
-            exchange.reply(allow(state, token, request))
+            exchange.reply(allow(boards, token, request))
         } else if allowed(request, "GET", mut exchange) {
-            exchange.reply(ask(state, request))
+            exchange.reply(ask(boards, request))
         }
         return
     }
     if path == "/oauth/register" || path == "/oauth/token" {
-        if allowed(request, "POST", mut exchange) { exchange.reply(if path == "/oauth/token" { exchange_code(state, token, request) } else { register(request) }) }
+        if allowed(request, "POST", mut exchange) { exchange.reply(if path == "/oauth/token" { exchange_code(boards, token, request) } else { register(request) }) }
         return
     }
-    if allowed(request, "GET", mut exchange) { exchange.reply(if path == "/.well-known/oauth-authorization-server" { sign_in_metadata(state, request) } else { resource_metadata(state, request) }) }
+    if allowed(request, "GET", mut exchange) { exchange.reply(if path == "/.well-known/oauth-authorization-server" { sign_in_metadata(boards, request) } else { resource_metadata(boards, request) }) }
 }
 
-priv fn resource_metadata(state: AppState, request: web.Request) -> web.Response {
-    let url = own_url(state, request)
+priv fn resource_metadata(boards: Boards, request: web.Request) -> web.Response {
+    let url = own_url(boards, request)
     let o = Obj.new()
     o.text("resource", "$url/mcp")
     o.text("resource_name", "Napkin Canvas")
@@ -190,8 +190,8 @@ priv fn resource_metadata(state: AppState, request: web.Request) -> web.Response
     web.Response.json(200, o.finish())
 }
 
-priv fn sign_in_metadata(state: AppState, request: web.Request) -> web.Response {
-    let url = own_url(state, request)
+priv fn sign_in_metadata(boards: Boards, request: web.Request) -> web.Response {
+    let url = own_url(boards, request)
     let o = Obj.new()
     o.text("issuer", url)
     o.text("authorization_endpoint", "$url/oauth/authorize")
@@ -272,7 +272,7 @@ priv fn register(request: web.Request) -> web.Response needs { std.sys.Clock, st
 priv struct Asked { client: str, redirect: str, host: str, state: str, challenge: str, resource: str }
 
 /// The parameters of a sign-in, or the answer to a request that is none.
-priv fn read_asked(state: AppState, request: web.Request) -> Result<Asked, web.Response> {
+priv fn read_asked(boards: Boards, request: web.Request) -> Result<Asked, web.Response> {
     let redirect = request.param("redirect_uri") ?? ""
     let .Some(host) = trusted_host(redirect) else {
         return .Err(page(400, "Cannot sign in", "This link would send your sign-in to an address this canvas does not know. Do not type your token anywhere it leads to.", ""))
@@ -291,21 +291,21 @@ priv fn read_asked(state: AppState, request: web.Request) -> Result<Asked, web.R
         ("invalid_request", "client_id is required, and client_id and state are at most 2048 characters long")
     } else if asked.challenge.len() != 43 || request.param("code_challenge_method") != .Some("S256") {
         ("invalid_request", "PKCE with code_challenge_method S256 is required")
-    } else if !is_our_resource(state, request, asked.resource) {
-        ("invalid_target", "resource must be ${own_url(state, request)}/mcp")
+    } else if !is_our_resource(boards, request, asked.resource) {
+        ("invalid_target", "resource must be ${own_url(boards, request)}/mcp")
     } else {
         return .Ok(asked)
     }
-    .Err(back(state, request, asked, [("error", wrong.0), ("error_description", wrong.1)]))
+    .Err(back(boards, request, asked, [("error", wrong.0), ("error_description", wrong.1)]))
 }
 
-priv fn is_our_resource(state: AppState, request: web.Request, said: str) -> bool {
-    let url = own_url(state, request)
+priv fn is_our_resource(boards: Boards, request: web.Request, said: str) -> bool {
+    let url = own_url(boards, request)
     said.is_empty() || said == "$url/mcp" || said == "$url/mcp/" || said == url || said == "$url/"
 }
 
 /// Sends the browser back to the client.
-priv fn back(state: AppState, request: web.Request, asked: Asked, said: Vec<(str, str)>) -> web.Response {
+priv fn back(boards: Boards, request: web.Request, asked: Asked, said: Vec<(str, str)>) -> web.Response {
     let url = asked.redirect.clone()
     let mark = if url.contains("?") { "&" } else { "?" }
     for pair in said {
@@ -318,25 +318,25 @@ priv fn back(state: AppState, request: web.Request, asked: Asked, said: Vec<(str
         std.url.encode_component(mut url, asked.state)
     }
     url.push("&iss=")
-    std.url.encode_component(mut url, own_url(state, request))
+    std.url.encode_component(mut url, own_url(boards, request))
     let reply = web.Response.new(303)
     reply.add_header("location", url)
     reply.add_header("cache-control", "no-store")
     reply
 }
 
-priv fn ask(state: AppState, request: web.Request) -> web.Response {
-    match move read_asked(state, request) {
+priv fn ask(boards: Boards, request: web.Request) -> web.Response {
+    match move read_asked(boards, request) {
         .Ok(asked) => sign_in_page(200, asked, "")
         .Err(reply) => reply
     }
 }
 
 /// The sign-in page was sent back with a token.
-priv fn allow(state: AppState, token: str, request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
+priv fn allow(boards: Boards, token: str, request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
     let form = request.clone()
     form.query = std.text.from_utf8_lossy(request.body.view_of())
-    let asked = match move read_asked(state, form) {
+    let asked = match move read_asked(boards, form) {
         .Ok(found) => found
         .Err(reply) => return reply
     }
@@ -344,24 +344,24 @@ priv fn allow(state: AppState, token: str, request: web.Request) -> web.Response
     let secret = "${fresh_hex()}${fresh_hex()}"
     let now = model.now_ms()
     let code = Code { secret: secret.clone(), client: asked.client.clone(), redirect: asked.redirect.clone(), challenge: asked.challenge.clone(), until_ms: now + CODE_MS }
-    std.sync.Shared.with_mutex(state.logins.table) { mut l =>
+    std.sync.Shared.with_mutex(boards.logins.table) { mut l =>
         if l.codes.len() >= MAX_CODES { let _ = l.codes.try_remove(0) }
         l.codes.push(code.clone())
     }
-    back(state, request, asked, [("code", secret)])
+    back(boards, request, asked, [("code", secret)])
 }
 
 /// `POST /oauth/token`: a code, or the renewal key, for new keys.
-priv fn exchange_code(state: AppState, token: str, request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
+priv fn exchange_code(boards: Boards, token: str, request: web.Request) -> web.Response needs { std.sys.Clock, std.sys.Random } {
     let form = request.clone()
     form.query = std.text.from_utf8_lossy(request.body.view_of())
     let client = form.param("client_id") ?? ""
-    if !is_our_resource(state, request, form.param("resource") ?? "") { return oauth_error("invalid_target", "resource must be ${own_url(state, request)}/mcp") }
+    if !is_our_resource(boards, request, form.param("resource") ?? "") { return oauth_error("invalid_target", "resource must be ${own_url(boards, request)}/mcp") }
     let now = model.now_ms()
     match form.param("grant_type") ?? "" {
         "authorization_code" => {
             let secret = form.param("code") ?? ""
-            let found = std.sync.Shared.with_mutex(state.logins.table) { mut l => l.collect(secret, now) }
+            let found = std.sync.Shared.with_mutex(boards.logins.table) { mut l => l.collect(secret, now) }
             let .Some(code) = found else { return oauth_error("invalid_grant", "The code is wrong, used or older than two minutes") }
             if code.client != client || code.redirect != (form.param("redirect_uri") ?? "") { return oauth_error("invalid_grant", "The code was given to another client_id or redirect_uri") }
             let verifier = form.param("code_verifier") ?? ""
@@ -370,14 +370,14 @@ priv fn exchange_code(state: AppState, token: str, request: web.Request) -> web.
                 return oauth_error("invalid_grant", "code_verifier does not match the code_challenge")
             }
             let id = fresh_hex()
-            std.sync.Shared.with_mutex(state.logins.table) { mut l => l.keep(Grant { id: id.clone(), turn: 0, turned_ms: now, revoked: false }) }
+            std.sync.Shared.with_mutex(boards.logins.table) { mut l => l.keep(Grant { id: id.clone(), turn: 0, turned_ms: now, revoked: false }) }
             keys(token, id, 0, client, now)
         }
         "refresh_token" => {
             let old = read_key(token, "r", form.param("refresh_token") ?? "", client)
             let .Some(key) = old else { return oauth_error("invalid_grant", "The refresh token is not one of this canvas") }
             if key.until_ms <= now { return oauth_error("invalid_grant", "The refresh token has run out; sign in again") }
-            let turn = std.sync.Shared.with_mutex(state.logins.table) { mut l => l.renew(key.grant, key.turn, now) }
+            let turn = std.sync.Shared.with_mutex(boards.logins.table) { mut l => l.renew(key.grant, key.turn, now) }
             let .Some(next) = turn else { return oauth_error("invalid_grant", "The refresh token was used before; sign in again") }
             keys(token, key.grant, next, client, now)
         }

@@ -43,10 +43,10 @@ test "when the graphics card fails three times the CPU draws the window" {
             let target = mac.metal.new_texture(device, mac.PX_COLOR, 32, 16, 0, 1)
             let f = Frames.on(device, queue, way)
             if way == "refuse" {
-                for k in 1..MOST_FAILURES { assert !f.paint(device, queue, target, 32, 16, p, images) && f.failures == k && !f.is_by_cpu() && !f.lost && f.notice.is_none() }
+                for k in 1..MOST_FAILURES { assert !f.paint(device, queue, target, 32, 16, p, images) && f.failures == k && !f.is_by_cpu() && f.losses == 0 && f.notice.is_none() }
                 assert !f.paint(device, queue, target, 32, 16, p, images)
                 // What was uploaded is gone, and workers make plain images from now on
-                assert f.lost && f.device() == 0
+                assert f.losses == 1 && f.device() == 0
             }
             // Said once
             assert f.is_by_cpu() == (way != "") && f.notice.is_some() == (way != "")
@@ -65,6 +65,46 @@ test "when the graphics card fails three times the CPU draws the window" {
             mac.metal.free(target)
         }
         for o in [queue, device] { mac.metal.free(o) }
+        image.free()
+    }
+}
+
+test "a graphics card that goes away and comes back draws the window again" {
+    provide { gpu.Metal, sk.Lib } {
+        if !(std.os.target() is .Linux) { return }
+        let first = mac.metal.new_device()
+        if first == 0 { return }
+        let image = sk.Image.from_rgba(8, 8, true, Vec.zeroed_u8(8 * 8 * 4))
+        let images = sk.Handles.new()
+        let p = test_frame(images.image(image))
+        let queue = mac.metal.new_queue(first)
+        let target = mac.metal.new_texture(first, mac.PX_COLOR, 32, 16, 0, 1)
+        let f = Frames.on(first, queue, "")
+        assert f.paint(first, queue, target, 32, 16, p, images) && f.device() == first
+        // By a worker that is done only when the card is gone
+        let late = render.Painted.of(sk.Image.from_rgba(8, 8, true, Vec.zeroed_u8(8 * 8 * 4)), first, queue, false)
+        assert late is .Texture(_)
+        mac.metal.lose(first)
+        assert mac.metal.is_lost(first)
+        // Nothing to say: it goes on with the next device
+        while f.failures == 0 { let _ = f.paint(first, queue, target, 32, 16, p, images) }
+        assert f.losses == 1 && f.notice.is_none() && f.device() == 0
+
+        let second = mac.metal.new_device()
+        assert second != 0 && second != first && !mac.metal.is_lost(second)
+        let other_queue = mac.metal.new_queue(second)
+        let other = mac.metal.new_texture(second, mac.PX_COLOR, 32, 16, 0, 1)
+        f.move_to(second, other_queue)
+        assert f.device() == second && f.losses == 2 && f.failures == 0 && f.notice.is_none()
+        assert f.paint(second, other_queue, other, 32, 16, p, images)
+        f.move_to(second, other_queue)
+        assert f.losses == 2 && f.upload(late, false).is_none()
+        // What is left of the old device goes nowhere near the new one
+        let commands = mac.metal.new_commands(other_queue)
+        assert mac.metal.copy_whole(commands, target, other) == 0 && mac.metal.new_pass(commands, target, 1, 0.0, 0.0, 0.0, 0.0) == 0
+        mac.metal.free(commands)
+        f.free()
+        for o in [target, queue, first, other, other_queue, second] { mac.metal.free(o) }
         image.free()
     }
 }

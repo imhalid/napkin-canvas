@@ -174,3 +174,17 @@ test "a hyphen at the end of the text counts for its own word only" {
         assert prepare(mut f, s, 0, [.Text { style: 0, id: 1, text: "aaaaaa aa\u{ad}" }]).intrinsic().min == 60.0
     }
 }
+test "a font that is only for letters draws them, though the space comes from the next one" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let f = own_fonts()
+        let bytes = std.sys.Fs.read("pkg/txt/testdata/accents.ttf") catch { _ => [] }
+        let face = f.open_face(bytes)
+        f.add_web(face, css.FontFace { family: "Letters", sources: [], weight_min: 400.0, weight_max: 400.0, ranges: [(0x61, 0x7a)] })
+        // The same font for everything: its letters at another size show which one is used.
+        f.add_web(face, css.FontFace { family: "All", sources: [], weight_min: 400.0, weight_max: 400.0, size_adjust: 2.0 })
+        let s = sheet(["family=Letters|All;size=20"])
+        assert line(mut f, s, 0, "abc").width == 30.0
+        let g = line(mut f, s, 0, "ab cd")
+        assert g.runs.len() == 3 && g.width == 50.0
+    }
+}

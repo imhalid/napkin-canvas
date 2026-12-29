@@ -80,7 +80,7 @@ test "color-mix" {
     assert col("color-mix(in hsl, red, lime)") == "255 255 0"
     assert col("color-mix(in hsl longer hue, red, lime)") == "0 0 255"
     assert col("color-mix(in srgb, currentcolor, blue)") == "~127.5 0 127.5"
-    assert col("color-mix(in srgb, red 0%, blue 0%)") == "!"
+    assert col("color-mix(in srgb, red 0%, blue 0%)") == "0 0 0 / 0"
 }
 test "relative and light-dark" {
     assert col("rgb(from #102030 r g b / 50%)") == "16 32 48 / 0.5"
@@ -117,4 +117,18 @@ test "greys in a gradient" {
     assert is_tinted(tinted)
     assert !has_gaps(convert(tinted, .Oklch))
     assert has_gaps(convert(convert(tinted, .Srgb), .Oklch))
+}
+test "a colour that says neither how light nor how strong it is says so in every space" {
+    assert col("hwb(none none none)") == "255 0 0" && col("hwb(180 none none)") == "0 255 255"
+    // Hue 0 with no white and no black.
+    assert col("hwb(from hsl(180 none none) h w b)") == "255 0 0" && col("hwb(from rgb(none none none) h w b)") == "255 0 0"
+    assert col("hsl(from hwb(180 none none) h s l)") == "0 0 0" && col("lch(from hwb(none none none) l c h)") == "0 0 0"
+    // The other colour says it for both.
+    assert col("color-mix(in srgb, hwb(none none none), rgb(20 40 60))") == "20 40 60"
+    assert col("color-mix(in lab, hsl(none none none), rgb(20 40 60))") == "20 40 60"
+    assert col("rgb(from hwb(180 none 20%) r g b)") == "0 204 204"
+}
+test "a mix of nothing is transparent" {
+    assert col("color-mix(in srgb, red 0%, blue 0%)") == "0 0 0 / 0"
+    assert col("color-mix(in srgb, red calc(-10%), blue)") == "0 0 255" && col("color-mix(in srgb, red -10%, blue)") == "!"
 }

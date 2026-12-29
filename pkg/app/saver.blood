@@ -78,7 +78,7 @@ pub fn Saver.run(s: Saver, state: server.AppState, project: str, workspace: str,
         let open = true
         while open {
             let written: Vec<(str, str)> = []
-            let next = if unsaved.is_some() { s.jobs.recv_timeout(SAVE_RETRY_NS) } else { s.jobs.recv_timeout(std.u64.MAX) }
+            let next = if unsaved.is_some() { s.jobs.recv_timeout(SAVE_RETRY_NS) } else { next_of(s.jobs) }
             if next is .Err(why) && why is .Closed { open = false }
             while next is .Ok(job) {
                 match job {

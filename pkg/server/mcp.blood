@@ -13,9 +13,9 @@ priv struct OnTheWay {
     next: u64
 }
 
-priv fn mcp_message(state: AppState, request: web.Request, mut exchange: web.Exchange) needs { OpServices, std.sys.Net, std.sys.Poll } {
-    if !may_use_mcp(state, request) {
-        exchange.reply(sign_in_first(state, request))
+priv fn mcp_message(boards: Boards, request: web.Request, mut exchange: web.Exchange) needs { RouteServices, std.sys.Net, std.sys.Poll } {
+    if !may_use_mcp(boards, request) {
+        exchange.reply(sign_in_first(boards, request))
         return
     }
     // A client of a later protocol takes this for a server of an earlier one, and says `initialize`.
@@ -33,16 +33,22 @@ priv fn mcp_message(state: AppState, request: web.Request, mut exchange: web.Exc
         }
     }
     let named = filled(request.param("agent")) ?? request.header(AGENT_HEADER) ?? agent_of_session(request) ?? ""
-    let session = mcp.McpServer.over_http(state.config.public_url ?? "http://${request.header("host") ?? "127.0.0.1"}", filled(.Some(named)))
-        .with_default_project(filled(request.param("project")) ?? state.config.default_project)
+    let board = board_said(request)
+    let project = boards.config.default_project.clone()
+    if move (try boards.pick(board)) is .Ok(state) {
+        project = state.config.default_project.clone()
+        state.release()
+    }
+    let session = mcp.McpServer.over_http(boards.config.public_url ?? "http://${request.header("host") ?? "127.0.0.1"}", filled(.Some(named)))
+        .with_default_project(filled(request.param("project")) ?? project)
     let now = std.sys.Clock.now()
-    let period = state.config.mcp_keepalive_ms * 1_000_000
+    let period = boards.config.mcp_keepalive_ms * 1_000_000
     let reply = OnTheWay { streams: lower(request.header("accept") ?? "").contains("text/event-stream"), started: now, next: now + period }
     let answer = session.handle_with(message) { call =>
-        let caller = Caller { project: .Some(call.project.clone()), agent: call.agent.clone() }
+        let caller = Caller { project: .Some(call.project.clone()), agent: call.agent.clone(), board: board.clone() }
         let body = call.arguments.encode()
-        let done: Result<str, ServerError> = try state.run(call.op, caller, std.bytes.of_str(body), { => still_there(call, period, mut reply, mut exchange) })
-        match move done {
+        let done = boards.run(call.op, caller, std.bytes.of_str(body), { => still_there(call, period, mut reply, mut exchange) })
+        match done.outcome {
             .Ok(text) => mcp.call_result(mcp.parse_json(std.bytes.of_str(text)))
             .Err(why) => mcp.call_result(.Err(why.message.clone()))
         }

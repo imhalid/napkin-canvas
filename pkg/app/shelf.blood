@@ -1,5 +1,5 @@
-/// The boards on the home screen, which of them the name filter lets through, and which one the
-/// keyboard is on.
+/// The boards on the home screen or in the picker, which of them the name filter lets through, and
+/// which one the keyboard is on.
 namespace app
 
 /// The picture on a card.
@@ -30,19 +30,47 @@ pub fn Entry.set_picture(mut e: Entry, move picture: Picture) needs { sk.Lib } {
 /// Whether the folder is known to be gone.
 pub fn Entry.is_gone(e: Entry) -> bool { e.summary is .Some(s) && !s.exists }
 
+/// Whether the folder is known to be there.
+pub fn Entry.is_there(e: Entry) -> bool { e.summary is .Some(s) && s.exists }
+
 pub struct Shelf {
     pub entries: Vec<Entry> = []
     pub filter: str = ""
+    /// Folder of a board that is not shown.
+    pub without: str = ""
+    /// In the picker: only boards whose folder is known to be there, the best matches first.
+    pub picking: bool = false
+    /// The person has moved the selection: it is not to follow the first board any more.
+    pub moved: bool = false
     /// Folder of the board the keyboard is on. By folder, so that it stays on the same board when
     /// the list is read again.
     pub selected: Option<str> = .None
 }
 
-/// Whether a board's `name` matches what was typed: every word of it, in any order and case.
-priv fn name_matches(name: str, filter: str) -> bool {
-    let low = std.text.lower(name)
-    for word in std.text.split_whitespace(std.text.lower(filter)) { if !low.contains(word) { return false } }
-    true
+/// How well a board matches what was typed, every word of it in any order and case: 0 when words of its
+/// name begin with them, 1 when they are elsewhere in the name, 2 when one is only in the folder.
+/// `None` when it does not match.
+priv fn match_of(name: str, folder: str, filter: str) -> Option<u64> {
+    let (low, place) = (std.text.lower(name), std.text.lower(folder))
+    let worst: u64 = 0
+    for word in std.text.split_whitespace(std.text.lower(filter)) {
+        let how: u64 = if begins_a_word(low, word) { 0 } else if low.contains(word) { 1 } else if place.contains(word) { 2 } else { return .None }
+        worst = std.num.max(worst, how)
+    }
+    .Some(worst)
+}
+
+/// Whether a word of `text` begins with `start`.
+priv fn begins_a_word(text: str, start: str) -> bool {
+    let from: u64 = 0
+    while (try std.text.find_from(text, start, from)) is .Ok(at) {
+        // Inside a word another letter is before it; those beyond ASCII count as letters.
+        if at == 0 { return true }
+        let before = std.bytes.of_str(text)[at - 1]
+        if before < 128 && !std.text.is_ascii_alnum(before) { return true }
+        from = at + start.len()
+    }
+    false
 }
 
 /// Takes a freshly read list, keeping what is known about the boards still on it.
@@ -73,13 +101,21 @@ pub fn Shelf.set_filter(mut s: Shelf, filter: str) {
     s.filter = filter.clone()
     // The best match for what is being typed is the first one.
     s.selected = .None
+    s.moved = false
     s.keep_selection_visible()
 }
 
-/// Indexes into `entries` of the boards that match the filter.
+/// Indexes into `entries` of the boards that match the filter. The home screen keeps every card where
+/// it was and goes by the names; the picker has the best matches first and looks at the folders too.
 pub fn Shelf.visible(s: Shelf) -> Vec<u64> {
+    let found: [Vec<u64>; 3] = [[], [], []]
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        if s.picking && !e.is_there() || e.record.folder == s.without { continue }
+        if match_of(e.name, if s.picking { e.place } else { "" }, s.filter) is .Some(how) { found[if s.picking { how } else { 0 }].push(i) }
+    }
     let out: Vec<u64> = []
-    for i in 0..s.entries.len() { if name_matches(s.entries[i].name, s.filter) { out.push(i) } }
+    for group in found { for i in group { out.push(i) } }
     out
 }
 
@@ -111,14 +147,16 @@ pub fn Shelf.select(mut s: Shelf, index: u64) {
     }
 }
 
-/// The first board is selected when the selected one is not shown.
-priv fn Shelf.keep_selection_visible(mut s: Shelf) { if s.selected_index().is_none() { s.select(0) } }
+/// The first board is selected when the selected one is not shown, and in the picker until the person
+/// goes to another.
+fn Shelf.keep_selection_visible(mut s: Shelf) { if s.selected_index().is_none() || s.picking && !s.moved { s.select(0) } }
 
 /// Moves the selection by whole cards or rows of `columns`. A step off the end of the boards goes
 /// no further than the last one; a step off the top stays.
 pub fn Shelf.step(mut s: Shelf, columns: u64, dx: i64, dy: i64) {
     let count = s.visible().len()
     if count == 0 { return }
+    s.moved = true
     let .Some(at) = s.selected_index() else { return s.select(0) }
     let last = count - 1
     let to = at.to_i64() + dx + dy * columns.to_i64()

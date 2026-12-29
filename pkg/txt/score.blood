@@ -37,7 +37,7 @@ priv struct Filled {
 }
 
 /// The lines to use instead of the greedy ones, from the first on; none to change nothing.
-priv fn plan_lines(p: Prepared, wrap: css.Wrap, width: f32, indent: f32, bands: Vec<Band>, justified: bool) -> Vec<Planned> {
+priv fn plan_lines(p: Prepared, wrap: css.Wrap, width: f32, indent: f32, bands: Vec<Band>, shapes: Vec<Vec<[f32; 4]>>, justified: bool) -> Vec<Planned> {
     let out: Vec<Planned> = []
     let balance = wrap is .Balance
     if !balance && !(wrap is .Pretty) { return out }
@@ -61,7 +61,7 @@ priv fn plan_lines(p: Prepared, wrap: css.Wrap, width: f32, indent: f32, bands: 
     if !bands.is_empty() {
         for i in 0..MOST_BALANCED {
             let y = p.looks[0].line * i.to_f32()
-            let gone = taken(bands, y, y + p.looks[0].line)
+            let gone = taken(bands, shapes, width, y, y + p.looks[0].line)
             rooms.push(width - gone.0 - gone.1)
         }
     }

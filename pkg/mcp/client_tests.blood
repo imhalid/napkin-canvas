@@ -9,6 +9,7 @@ test "client_endpoint_and_errors" {
     assert client.base_url() == "http://127.0.0.1:4318"
     assert client.endpoint("artboard.shot", "my deck&x") == "http://127.0.0.1:4318/api/artboard.shot?project=my%20deck%26x"
     assert CanvasClient.new("").base_url() == DEFAULT_CANVAS_URL
+    assert CanvasClient.new("http://127.0.0.1:4319/?board=4f2a").base_url() == "http://127.0.0.1:4319"
 
     assert message_for(409, "Conflict", r#"{"error":"1A is claimed by Codex"}"#) == "1A is claimed by Codex"
     assert message_for(409, "Conflict", r#"{"error":{"message":"bad selector"}}"#) == "bad selector"

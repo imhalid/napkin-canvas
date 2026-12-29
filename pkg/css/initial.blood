@@ -46,7 +46,9 @@ priv fn inherited_svg(a: SvgStyle) -> SvgStyle {
     s.flood_opacity = 1.0
     s.lighting_color = b.lighting_color
     s.lighting_current = false
+    s.alignment_baseline = "auto"
     s.baseline_shift = .Px(0.0)
+    s.baseline_half = 0.0
     s.non_scaling_stroke = false
     s.mask_alpha = false
     s.transform_box = "view-box"
@@ -282,6 +284,10 @@ priv fn copy_prop(p: u16, a: Style, ax: Aux, mut s: Style, mut sx: Aux) {
             s.holds_all = a.holds_all
             s.moves = a.moves
             s.lands = a.lands
+            s.holds_spans = a.holds_spans
+            s.holds_abs = a.holds_abs
+            s.ordered = a.ordered
+            s.stacks = a.stacks
             s.holds_backdrop = a.holds_backdrop
         }
         P_FILTER => { s.filters = a.filters.clone() }
@@ -366,7 +372,11 @@ priv fn copy_svg(p: u16, a: SvgStyle, mut s: SvgStyle) {
             s.lighting_current = a.lighting_current
         }
         P_DOMINANT_BASELINE => { s.dominant_baseline = a.dominant_baseline.clone() }
-        P_BASELINE_SHIFT => { s.baseline_shift = a.baseline_shift }
+        P_ALIGNMENT_BASELINE => { s.alignment_baseline = a.alignment_baseline.clone() }
+        P_BASELINE_SHIFT => {
+            s.baseline_shift = a.baseline_shift
+            s.baseline_half = a.baseline_half
+        }
         P_VECTOR_EFFECT => { s.non_scaling_stroke = a.non_scaling_stroke }
         P_COLOR_INTERPOLATION => { s.linear_colors = a.linear_colors }
         P_SHAPE_RENDERING => { s.crisp = a.crisp }

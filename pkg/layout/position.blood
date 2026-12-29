@@ -236,7 +236,14 @@ priv fn sticky_shift(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
             cb = e.boxes[t.to_u64()].border
         }
     }
-    if up != NONE && up != 0 && e.nd[id].origin == up {
+    let line = cb
+    let from = e.nd[id].origin
+    while from != NONE && e.boxes[from.to_u64()].anonymous && e.nd[from.to_u64()].disp == .Lines { from = e.nd[from.to_u64()].origin }
+    let rtl = from != NONE && e.st[from.to_u64()].rtl
+    let mode = if from != NONE { e.nd[from.to_u64()].mode } else { FLAT }
+    let from_right = mode == TO_LEFT || mode == FLAT && rtl
+    let from_below = mode != FLAT && rtl != (mode == UPWARD)
+    if up != NONE && up != 0 && from == up {
         // Straight in the scrolling box it can go as far as that scrolls. Its content is not placed
         // yet, but the sizes are known.
         for i in 0..kids(e, up.to_u64()) {
@@ -248,8 +255,10 @@ priv fn sticky_shift(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
                     b.x += e.boxes[up.to_u64()].border.x
                     b.y += e.boxes[up.to_u64()].border.y
                 }
-                cb.w = max(cb.w, b.x + b.w - cb.x)
-                cb.h = max(cb.h, b.y + b.h - cb.y)
+                if from_right && b.x < cb.x { cb = Rect { x: b.x, w: cb.x + cb.w - b.x, ..cb } }
+                if from_below && b.y < cb.y { cb = Rect { y: b.y, h: cb.y + cb.h - b.y, ..cb } }
+                if !from_right { cb.w = max(cb.w, b.x + b.w - cb.x) }
+                if !from_below { cb.h = max(cb.h, b.y + b.h - cb.y) }
             }
         }
     }
@@ -257,7 +266,12 @@ priv fn sticky_shift(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
     if e.nd[id].disp == .Inline {
         for (span, part) in e.split {
             if span != id.to_u32() || part <= span || e.boxes[part.to_u64()].border.h <= 0.0 && e.nd[part.to_u64()].disp == .Inline { continue }
-            r = join(r, before_settled(e, part.to_u64(), id))
+            let b = before_settled(e, part.to_u64(), id)
+            // A block in it takes the whole line.
+            if e.nd[part.to_u64()].disp != .Inline {
+                if e.nd[part.to_u64()].outer == FLAT { b = Rect { x: line.x, w: line.w, ..b } } else { b = Rect { y: line.y, h: line.h, ..b } }
+            }
+            r = join(r, b)
         }
     }
     let m = e.boxes[id].margin_w
@@ -266,8 +280,19 @@ priv fn sticky_shift(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
             m[i] = 0.0
         }
     }
-    let x = stick(r.x, r.w, port.x, port.w, px(s, e.st[id].inset[3], port.w), px(s, e.st[id].inset[1], port.w), cb.x + m[3], cb.x + cb.w - m[1])
-    let y = stick(r.y, r.h, port.y, port.h, px(s, e.st[id].inset[0], port.h), px(s, e.st[id].inset[2], port.h), cb.y + m[0], cb.y + cb.h - m[2])
+    let (top, right, bottom, left) = (px(s, e.st[id].inset[0], port.h), px(s, e.st[id].inset[1], port.w), px(s, e.st[id].inset[2], port.h), px(s, e.st[id].inset[3], port.w))
+    let (x0, x1, y0, y1) = (cb.x + m[3], cb.x + cb.w - m[1], cb.y + m[0], cb.y + cb.h - m[2])
+    // Without room for both sides the one where text starts counts.
+    let x = if from_right {
+        0.0 - stick(0.0 - r.x - r.w, r.w, 0.0 - port.x - port.w, port.w, right, left, 0.0 - x1, 0.0 - x0)
+    } else {
+        stick(r.x, r.w, port.x, port.w, left, right, x0, x1)
+    }
+    let y = if from_below {
+        0.0 - stick(0.0 - r.y - r.h, r.h, 0.0 - port.y - port.h, port.h, bottom, top, 0.0 - y1, 0.0 - y0)
+    } else {
+        stick(r.y, r.h, port.y, port.h, top, bottom, y0, y1)
+    }
     (x, y)
 }
 
@@ -790,7 +815,7 @@ priv fn join_split(mut e: Eng) {
             continue
         }
         if e.nd[part.to_u64()].disp != .Inline {
-            b.y -= e.nd[part.to_u64()].rel_y
+            b.y -= e.nd[part.to_u64()].rel_y + e.nd[part.to_u64()].stuck_y
             // A block takes the whole width of the line it interrupts.
             let around = e.boxes[e.boxes[part.to_u64()].parent.to_u64()].content_box()
             if e.nd[part.to_u64()].outer == FLAT {

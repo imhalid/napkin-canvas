@@ -1,0 +1,477 @@
+/// The boards of the window, one tab each: opening, showing, moving and closing them, and having
+/// them back the next time.
+///
+/// Each open board goes on working in the back as it does in front: its server answers, its folder is
+/// watched and its edits are saved. Only drawing is for the one in front.
+namespace app
+
+/// How long after a tab went to the back it gives back what it can do without.
+priv const REST_NS: u64 = 20_000_000_000
+/// How long tabs of the last time have to be open before they are kept again: one that ends the app
+/// must not do so at every start.
+priv const SETTLE_NS: u64 = 5_000_000_000
+/// How many closed tabs can be opened again.
+priv const CLOSED_KEPT: u64 = 20
+/// How long the last edits get to reach the disk before it is said that they have not.
+priv const LAST_SAVE_MS: i64 = 3_000
+
+/// A board that has opened in the window, once agents can connect to it.
+pub struct BoardServed {
+    pub url: str
+    pub project: str
+    pub workspace: str
+    pub artboards: u64
+    pub cards: u64
+}
+
+pub struct Tab {
+    record: model.BoardRecord
+    /// What names the board to agents.
+    id: str
+    name: str
+    /// One, or none while the board is still to be opened.
+    view: Vec<BoardView> = Vec.new_linear<BoardView>()
+    /// It has been in front.
+    seen: bool = false
+    /// When it gives back what it can do without.
+    rest_at: Option<u64> = .None
+    /// Until when an agent counts as working on it, by the wall clock in ms.
+    live_until: Option<u64> = .None
+}
+
+fn Tab.new(record: model.BoardRecord) -> Tab needs { std.sys.Fs } {
+    Tab { id: server.board_id(record.folder, record.data_dir, record.project), name: server.board_name(record.folder, record.project), record: record.clone() }
+}
+
+fn Tab.free(move t: Tab) needs { mac.Metal, sk.Lib } {
+    let Tab { view, .. } = move t
+    Vec.drain_with(move view, { move v => v.free() })
+}
+
+fn Tab.is_open(t: Tab) -> bool { t.view.len_linear() > 0 }
+
+/// What is in the window under the row of tabs.
+@derive(Copy, Eq)
+priv enum Showing {
+    /// The board in front.
+    Board
+    /// The picker over it.
+    Picker
+    /// All boards.
+    Home
+}
+
+fn Screens.tab_count(s: Screens) -> u64 { s.tabs.len_linear() }
+
+fn Screens.folders(s: Screens) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.tab_count() { out.push(s.tabs[i].record.folder.clone()) }
+    out
+}
+
+/// The theme the window is in.
+fn Screens.theme(s: Screens) -> render.ThemeMode {
+    if s.showing != .Home && s.front < s.tab_count() && s.tabs[s.front].is_open() { s.tabs[s.front].view[0].theme } else { s.home.theme }
+}
+
+/// Says `text` over whatever is in the window.
+fn Screens.tell(mut s: Screens, text: str) needs { mac.Sys, mac.Waker } {
+    if s.showing == .Board { s.tabs[s.front].view[0].show_toast(text) } else { s.home.show_toast(text) }
+}
+
+// ---- opening
+
+/// Shows the board of `record`, in the tab it has or a new one at `at`, or else after the one in front.
+fn Screens.open_board(mut s: Screens, record: model.BoardRecord, at: Option<u64>) needs { AppServices } {
+    let tab = Tab.new(record)
+    for i in 0..s.tab_count() {
+        if s.tabs[i].id == tab.id {
+            tab.free()
+            return s.go(i)
+        }
+    }
+    let new = s.tab_count()
+    s.tabs.push_linear(move tab)
+    if s.open_tab(new) is .Some(why) {
+        s.take_out(new)
+        return s.tell("Cannot open ${record.name()}: $why")
+    }
+    // The board works the same without being on the list.
+    if s.home.list is .Some(l) && (try l.note_opened(record.folder, record.data_dir, record.project)) is .Err(why) { warn("the board is not on the list: ${io_text(why)}") }
+    let place = std.num.min(at ?? (if new == 0 { 0 } else { s.front + 1 }), new)
+    s.move_tab(new, place)
+    s.go(place)
+    if s.port_note.take() is .Some(note) {
+        s.tell(note)
+    } else if s.tabs[place].view[0].card_count() == 0 {
+        s.tell("Empty so far. Your agent's .html files go in ${model.display_path(record.folder)}")
+    }
+}
+
+/// Opens the board of tab `i` if it is not open yet. Returns why it cannot be opened.
+fn Screens.open_tab(mut s: Screens, i: u64) -> Option<str> needs { AppServices } {
+    if s.tabs[i].is_open() { return .None }
+    defer s.arrange_boards()
+    let record = s.tabs[i].record.clone()
+    // Looked at first: a folder that is gone must not be made anew.
+    if (try std.sys.Fs.list(record.folder)) is .Err(why) { return .Some(io_text(why)) }
+    if s.start_server() is .Some(why) { return .Some(why) }
+    let config = server.ServerConfig { data_dir: record.data_dir.clone(), workspace_dir: .Some(record.folder.clone()), default_project: record.project.clone() }
+    match move std.sync.Shared.with(s.server[0], { b => try b.open(config) }) {
+        .Ok(state) => s.adopt(i, move state)
+        .Err(why) => .Some("$why")
+    }
+}
+
+/// Gives tab `i` the board that the server has opened for it.
+fn Screens.adopt(mut s: Screens, i: u64, move state: server.AppState) -> Option<str> needs { AppServices } {
+    let project = state.config.default_project.clone()
+    // Before the board is read, so that nothing said in between is missed.
+    let events = state.collab.subscribe(project)
+    let links = Links.new(s.pool)
+    let url = std.sync.Shared.with(s.server[0], { b => b.url() })
+    s.serials += 1
+    match move (try BoardView.new(state, url, s.theme(), links.share(), s.serials)) {
+        .Ok(view) => {
+            s.served.push(BoardServed {
+                url, project, workspace: state.workspace.clone() ?? "", artboards: state.discovered_artboards().len(), cards: view.card_count(),
+            })
+            s.tabs[i].id = view.id.clone()
+            s.tabs[i].name = view.name.clone()
+            s.tabs[i].view.push_linear(move view)
+            if move s.to_tend.send(Duty { links: move links, state: move state, events: move events }) is .Err(unsent) { drop_duty(move unsent) }
+            .None
+        }
+        .Err(why) => {
+            std.sync.Shared.with(s.server[0], { b => b.close(state.id) })
+            events.close()
+            links.release()
+            state.release()
+            .Some("$why")
+        }
+    }
+}
+
+/// The server takes its port with the first board and keeps it until the window closes, so that
+/// agents find every board of the window at one address. Returns why there is none.
+fn Screens.start_server(mut s: Screens) -> Option<str> needs { AppServices } {
+    if s.server.len_linear() > 0 { return .None }
+    let wanted = server.ServerConfig { host: s.host.clone(), port: s.port }
+    match move (try server.Boards.bind(wanted)) {
+        .Ok(boards) => {
+            s.serve(move boards)
+            .None
+        }
+        .Err(taken) => {
+            if s.port == 0 { return .Some("$taken") }
+            wanted.port = 0
+            match move (try server.Boards.bind(wanted)) {
+                .Ok(boards) => {
+                    s.port_note = .Some("Port ${s.port} is taken by another window. Agents reach the boards of this one at ${boards.url()}")
+                    s.serve(move boards)
+                    .None
+                }
+                .Err(why) => .Some("$why")
+            }
+        }
+    }
+}
+
+/// Has `boards` served as the window's server.
+fn Screens.serve(mut s: Screens, move boards: server.Boards) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if boards.port() != s.port { s.home.connect = connect_to(boards.port()) }
+    let shared = std.sync.Shared.new(move boards)
+    if move s.to_serve.send(shared.share()) is .Err(unsent) {
+        match move unsent {
+            .Full { item } => release_server(move item)
+            .Closed { item } => release_server(move item)
+        }
+    }
+    s.server.push_linear(move shared)
+}
+
+// ---- showing
+
+/// Takes whatever has the window out of it. Returns the keys held.
+fn Screens.step_out(mut s: Screens) -> mac.ModifiersState needs { AppServices } {
+    if s.press == .Content { s.press = .Nobody }
+    s.strip.menu = .None
+    if s.showing == .Board { s.tabs[s.front].view[0].leave(mut s.ui) } else { s.home.leave() }
+}
+
+/// Puts tab `i` in front, with everything as it was left.
+fn Screens.go(mut s: Screens, i: u64) needs { AppServices } {
+    if i >= s.tab_count() || s.showing == .Board && s.front == i { return }
+    if s.open_tab(i) is .Some(why) {
+        let name = s.tabs[i].name.clone()
+        s.take_out(i)
+        return s.tell("Cannot open $name: $why")
+    }
+    let theme = s.theme()
+    let held = s.step_out()
+    if s.front != i && s.tabs[s.front].is_open() {
+        s.tabs[s.front].view[0].step_back()
+        s.tabs[s.front].rest_at = .Some(mac.now_ns() + REST_NS)
+    }
+    s.show(i, held, theme)
+    s.keep_tabs()
+}
+
+/// Has the window show tab `i`, which is open, after `step_out`.
+fn Screens.show(mut s: Screens, i: u64, held: mac.ModifiersState, theme: render.ThemeMode) needs { AppServices } {
+    s.front = i
+    s.showing = .Board
+    s.tabs[i].rest_at = .None
+    let first = !std.mem.replace(mut s.tabs[i].seen, true)
+    s.tabs[i].view[0].enter(held, theme, first)
+    s.name_front()
+    if first { std.sync.Shared.with(s.server[0], { b => b.warm(s.tabs[i].id) }) }
+}
+
+/// Agents that begin now begin on the board in front.
+fn Screens.name_front(s: Screens) { if s.server.len_linear() > 0 && s.front < s.tab_count() { std.sync.Shared.with(s.server[0], { b => b.show(s.tabs[s.front].id) }) } }
+
+/// Goes to the next tab, or the one before; around the ends.
+fn Screens.step_tab(mut s: Screens, on: bool) needs { AppServices } {
+    let count = s.tab_count()
+    if count == 0 { return }
+    s.go(if s.showing == .Home { s.front } else if on { (s.front + 1) % count } else { (s.front + count - 1) % count })
+}
+
+/// The picker over the board in front, or all boards in place of it.
+fn Screens.show_boards(mut s: Screens, picker: bool) needs { AppServices } {
+    let theme = s.theme()
+    let front = if s.front < s.tab_count() { s.tabs[s.front].record.folder.clone() } else { "" }
+    let held = s.step_out()
+    s.showing = if picker { .Picker } else { .Home }
+    s.home.enter(held, theme, front, s.folders(), picker)
+}
+
+// ---- moving and closing
+
+/// Moves tab `from` to the place of `to`. The one in front stays in front.
+fn Screens.move_tab(mut s: Screens, from: u64, to: u64) {
+    if from >= s.tab_count() || to >= s.tab_count() { return }
+    let at = from
+    while at != to {
+        let next = if at < to { at + 1 } else { at - 1 }
+        s.tabs.swap(at, next)
+        if s.front == at { s.front = next } else if s.front == next { s.front = at }
+        at = next
+    }
+    s.arrange_boards()
+}
+
+/// Agents see the boards in the order of the tabs.
+fn Screens.arrange_boards(s: Screens) {
+    if s.server.len_linear() == 0 { return }
+    let ids: Vec<str> = []
+    for i in 0..s.tab_count() { ids.push(s.tabs[i].id.clone()) }
+    std.sync.Shared.with(s.server[0], { b => b.arrange(ids) })
+}
+
+/// Closes tab `i` once what was changed is on disk. Its agents are told; the last one leads to all
+/// boards.
+fn Screens.close_tab(mut s: Screens, i: u64) needs { AppServices } {
+    if i >= s.tab_count() { return }
+    let name = s.tabs[i].name.clone()
+    let unsaved: Option<str> = .None
+    if s.tabs[i].is_open() {
+        if !s.tabs[i].view[0].finish(mut s.ui, std.time.millis(LAST_SAVE_MS)) { unsaved = .Some("the disk takes too long") }
+        if s.tabs[i].view[0].save_error is .Some(why) { unsaved = .Some(why.clone()) }
+        s.tabs[i].view[0].hang_up()
+        std.sync.Shared.with(s.server[0], { b => b.close(s.tabs[i].id) })
+    }
+    s.closed.push((i, s.tabs[i].record.clone()))
+    if s.closed.len() > CLOSED_KEPT { let _ = s.closed.try_remove(0) }
+    s.take_out(i)
+    s.keep_tabs()
+    if unsaved is .Some(why) { s.tell("The last changes to $name were not saved: $why") }
+}
+
+/// Takes tab `i` out of the row. When it was in front, the one after it is, or else the one before.
+fn Screens.take_out(mut s: Screens, i: u64) needs { AppServices } {
+    let was_front = i == s.front
+    let theme = s.theme()
+    let held: Option<mac.ModifiersState> = if was_front && s.showing != .Home { .Some(s.step_out()) } else { .None }
+    if move s.tabs.try_remove(i) is .Some(tab) { tab.free() }
+    let count = s.tab_count()
+    if i < s.front || s.front == count && count > 0 { s.front -= 1 }
+    s.home.set_open(s.folders())
+    let .Some(keys) = held else {
+        if was_front { s.name_front() }
+        return
+    }
+    // The next one may be a tab whose board is still to be opened, and cannot be.
+    while s.tab_count() > 0 {
+        let next = s.front
+        let .Some(_) = s.open_tab(next) else { return s.show(next, keys, theme) }
+        if move s.tabs.try_remove(next) is .Some(tab) { tab.free() }
+        if s.front == s.tab_count() { s.front = s.front.saturating_sub(1) }
+    }
+    s.front = 0
+    s.showing = .Home
+    s.home.enter(keys, theme, "", [], false)
+}
+
+/// Opens the tab closed last again, where it was.
+fn Screens.reopen_tab(mut s: Screens) needs { AppServices } { if (try s.closed.pop()) is .Ok(last) { s.open_board(last.1, .Some(last.0)) } }
+
+// ---- the row of tabs
+
+/// Does what was asked for on the row.
+fn Screens.on_strip_ask(mut s: Screens, ask: StripAsk) needs { AppServices } {
+    match ask {
+        .Show(i) => s.go(i)
+        .Close(i) => s.close_tab(i)
+        .Move(from, to) => {
+            s.move_tab(from, to)
+            s.keep_tabs()
+        }
+        .Pick => s.show_boards(true)
+        .Reveal(i) => try { launch(reveal_command(s.tabs[i].record.folder, true))? } catch { why => s.tell("Could not show the folder: ${io_text(why)}") }
+        .CopyPath(i) => s.put_on_clipboard(s.tabs[i].record.folder.clone())
+        .CopyAddress(i) => {
+            let url = if s.server.len_linear() > 0 { std.sync.Shared.with(s.server[0], { b => b.url() }) } else { return }
+            s.put_on_clipboard("$url/?board=${s.tabs[i].id}")
+        }
+        .OpenWindow(i) => {
+            let told = "Opening ${s.tabs[i].name} in a new window"
+            try { launch(open_command(std.sys.Process.self_path()?, s.tabs[i].record, s.theme()))? } catch { why => told = "Could not open ${s.tabs[i].name}: ${io_text(why)}" }
+            s.tell(told)
+        }
+    }
+}
+
+fn Screens.put_on_clipboard(mut s: Screens, text: str) needs { mac.Sys, mac.Waker } {
+    s.tell(if mac.set_clipboard(text) { "Copied $text" } else { "Copy failed: the clipboard is unavailable" })
+}
+
+/// Brings the row of tabs in line with the boards.
+fn Screens.sync_strip(mut s: Screens) needs { mac.Sys, std.sys.Clock } {
+    let now = model.now_ms()
+    let labels: Vec<render.TabLabel> = []
+    for i in 0..s.tab_count() {
+        if s.tabs[i].is_open() && (s.tabs[i].view[0].agents_news || s.tabs[i].live_until is .Some(until) && now >= until) {
+            s.tabs[i].live_until = s.tabs[i].view[0].live_until()
+        }
+        labels.push(render.TabLabel { name: s.shown_name(i), live: s.tabs[i].live_until.is_some() })
+    }
+    s.strip.covered = s.showing == .Picker
+    if s.strip.set(labels, if s.showing == .Home { .None } else { .Some(s.front) }) { mac.request_redraw() }
+}
+
+/// The name of tab `i`, with the folder it is in where another one has the same name.
+fn Screens.shown_name(s: Screens, i: u64) -> str {
+    let name = s.tabs[i].name
+    for k in 0..s.tab_count() {
+        if k != i && s.tabs[k].name == name { return "$name — ${file_name(std.path.parent(s.tabs[i].record.folder) ?? "/") ?? "/"}" }
+    }
+    name.clone()
+}
+
+/// Has the tabs in the back that nobody came back to give back what they can do without.
+fn Screens.rest_tabs(mut s: Screens, now: u64) needs { gpu.Metal, mac.Sys, mac.Waker, sk.Lib } {
+    for i in 0..s.tab_count() {
+        if !(s.tabs[i].rest_at is .Some(at) && now >= at) { continue }
+        s.tabs[i].rest_at = .None
+        if s.tabs[i].is_open() { s.tabs[i].view[0].rest() }
+        sk.give_back()
+        // The next frame lets go of the textures.
+        mac.request_redraw()
+    }
+}
+
+/// Does what is due and is no frame: a tab in the back rests, or the tabs are kept.
+fn Screens.do_chores(mut s: Screens, now: u64) needs { gpu.Metal, mac.Sys, mac.Waker, sk.Lib, std.sys.Fs, std.sys.Stdio } {
+    s.rest_tabs(now)
+    if s.settles_at is .Some(at) && now >= at {
+        s.settles_at = .None
+        s.keep_tabs()
+    }
+}
+
+/// When there is something to do that is no frame. An agent that counts as gone from then on is one:
+/// its light goes out (`sync_strip`).
+fn Screens.next_chore(s: Screens, now: u64) -> Option<u64> needs { std.sys.Clock } {
+    let due = s.settles_at
+    let wall = model.now_ms()
+    for i in 0..s.tab_count() {
+        if s.tabs[i].rest_at is .Some(at) { due = sooner(due, at) }
+        if s.tabs[i].live_until is .Some(until) { due = sooner(due, now + (until.saturating_sub(wall) + 1) * 1_000_000) }
+    }
+    due
+}
+
+priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(if a is .Some(at) { std.num.min(at, b) } else { b }) }
+
+// ---- the next time
+
+/// Has this window keep its tabs in `list`, unless another one does.
+fn Screens.hold_tabs(mut s: Screens, list: model.TabList) needs { std.sys.Fs } {
+    if move list.hold() is .Some(file) {
+        s.holds.push_linear(move file)
+        s.kept = .Some(list.clone())
+    }
+}
+
+/// Keeps which tabs there are, for the next time the app opens.
+fn Screens.keep_tabs(mut s: Screens) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(list) = s.kept.clone() else { return }
+    if s.settles_at.is_some() { return }
+    let tabs = model.OpenTabs { front: s.front }
+    for i in 0..s.tab_count() { tabs.boards.push(s.tabs[i].record.clone()) }
+    if (try list.save(tabs)) is .Err(why) {
+        s.kept = .None
+        warn("the open tabs are not kept for the next time: ${io_text(why)}")
+    }
+}
+
+/// Brings back the tabs of the last time, but for those whose folder is gone, and shows the one that
+/// was in front. The others open one by one after the first frame (`open_next`).
+fn Screens.restore(mut s: Screens) needs { AppServices } {
+    let .Some(list) = s.kept.clone() else { return }
+    let last = list.begin()
+    let front: u64 = 0
+    for i in 0..last.boards.len() {
+        if !is_dir(last.boards[i].folder) { continue }
+        if i <= last.front { front = s.tab_count() }
+        s.tabs.push_linear(Tab.new(last.boards[i]))
+    }
+    if s.tab_count() == 0 { return }
+    s.settles_at = .Some(mac.now_ns() + SETTLE_NS)
+    s.front = front
+    while s.showing == .Home && s.tab_count() > 0 { s.go(s.front) }
+    if s.showing == .Board && s.port_note.take() is .Some(note) { s.tell(note) }
+}
+
+/// The first tab whose board is still to be opened.
+fn Screens.next_unopened(s: Screens) -> Option<u64> {
+    for i in 0..s.tab_count() { if !s.tabs[i].is_open() { return .Some(i) } }
+    .None
+}
+
+/// Opens one more board of the last time in its tab, in the back.
+fn Screens.open_next(mut s: Screens) needs { AppServices } {
+    let .Some(i) = s.next_unopened() else { return }
+    if s.open_tab(i) is .Some(why) {
+        warn("cannot open ${s.tabs[i].record.folder}: $why")
+        s.take_out(i)
+    }
+    mac.request_redraw()
+}
+
+/// Keeps what is being typed anywhere, waits for the last edits of every board to be on disk and lets
+/// go of the boards.
+fn Screens.finish(mut s: Screens) needs { AppServices } {
+    s.settles_at = .None
+    s.keep_tabs()
+    let last = mac.now_ns() + LAST_SAVE_MS.to_u64() * 1_000_000
+    for i in 0..s.tab_count() {
+        if !s.tabs[i].is_open() { continue }
+        let left = last.saturating_sub(mac.now_ns())
+        if !s.tabs[i].view[0].finish(mut s.ui, std.time.nanos(left)) { warn("${s.tabs[i].name} was still being saved when the canvas closed") }
+        s.tabs[i].view[0].hang_up()
+    }
+    Vec.drain_with(std.mem.replace(mut s.tabs, Vec.new_linear<Tab>()), { move t => t.free() })
+}

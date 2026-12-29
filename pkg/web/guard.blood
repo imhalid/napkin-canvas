@@ -75,7 +75,7 @@ priv fn cors_headers(origin: str, preflight: bool) -> Vec<Header> {
     if preflight {
         out.push(Header {
             name: "access-control-allow-headers",
-            value: "Content-Type, Authorization, X-Canvas-Token, X-Canvas-Agent",
+            value: "Content-Type, Authorization, X-Canvas-Token, X-Canvas-Agent, X-Canvas-Board",
         })
         out.push(Header { name: "access-control-allow-methods", value: "GET, POST, OPTIONS" })
     }

@@ -110,6 +110,10 @@ fn Gpu.round_rect(mut g: Gpu, q: gfx.RRect, hole: Option<gfx.RRect>, p: gfx.Pain
     s.inner_r = inner.radii
     s.turn = turn
     if p.aa == 0 { s.kind |= HARD }
+    if ink.shared && p.shader is .Image { m: local, .. } {
+        // A soft edge asks for colours up to a pixel outside, where a neighbour may be
+        if local.invert() is .Some(back) { s.part = four(middles(back.map_rect(q.rect))) }
+    }
     g.put(s, ink.image, NO_PAGE, now)
     true
 }
@@ -210,7 +214,7 @@ fn Gpu.image_op(mut g: Gpu, o: gfx.ImageOp, p: gfx.Paint, now: Now) -> bool need
         g.nine(t, o.nine, o.dst, .None, p.color.a, now)
         return true
     }
-    let part = if o.strict { o.src.outset(-0.5, -0.5) } else { gfx.Rect { l: -FAR, t: -FAR, r: FAR, b: FAR } }
+    let part = if o.strict || t.shared { middles(o.src) } else { gfx.Rect { l: -FAR, t: -FAR, r: FAR, b: FAR } }
     g.stretch(t, o.src, o.dst, part, o.sampling, if p.aa == 0 { CENTERS } else { 0 }, .None, p.color.a, now)
 }
 /// Draws `src` of an image so that it fills `dst`; `how` is more for `Shape.kind`. With a `tint` the image only

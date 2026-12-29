@@ -287,12 +287,25 @@ test "shares and fields are where Chrome puts them, on any system" {
     }
 }
 
-/// macOS has other widths for the same letters, and keeps other sizes of a font.
+/// Recorded on Ubuntu against Liberation. Arimo (fonts-croscore) has Arial's `ch` and is what
+/// fontconfig picks for Arial, but its other advances are not these boxes.
+priv fn croscore_installed() -> bool needs { std.sys.Fs } {
+    for dir in fonts.common_dirs() {
+        for e in std.fs_ops.walk_dir(dir) catch { _ => [] } {
+            if e.path.contains("Arimo") || e.path.contains("Tinos") || e.path.contains("Cousine") { return true }
+        }
+    }
+    false
+}
+
+/// macOS has other widths for the same letters, and keeps other sizes of a font. The boxes are
+/// Chrome's on Ubuntu with Liberation, and only that font.
 test "fields and letters are as wide as in Chrome on Linux" {
     provide { std.sys.Host, sk.Lib } {
+        if !(std.os.target() is .Linux) || croscore_installed() { return }
         let fonts = own_fonts()
         let arial = fonts.units(css.UnitKey { families: [.Name("Arial")], weight: 400.0, slant: .Normal })
-        if std.os.target() is .MacOs || std.f32.abs(arial.ch - 0.556) > 0.001 { return }
+        if std.f32.abs(arial.ch - 0.556) > 0.001 { return }
         for name in ["fields-linux", "sizes-linux", "names-linux", "field-buttons-linux"] {
             let r = check_page("$PAGES/pages/$name.html", name, mut fonts, ALL)
             assert r.checked > 0 && r.off == 0 && r.worst < 0.02

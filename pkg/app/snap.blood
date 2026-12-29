@@ -1,0 +1,531 @@
+/// Where a card that is moved or resized comes to rest: on the lines of the cards around it, and where
+/// the gaps between them are the same. Also puts selected cards in line, in rows, and in front of or
+/// behind the others.
+///
+/// Everything is in world units. `others` are the cards that stay where they are, so without those that
+/// are being dragged.
+namespace app
+
+/// Places closer to each other than this are one place.
+priv const SNAP_SAME: f64 = 0.001
+/// Coming to a line never leaves a side shorter than this.
+priv const SNAP_LEAST_SIDE: f64 = 1.0
+/// Between the cards of a tidied selection.
+priv const TIDY_GAP: f64 = 24.0
+
+/// Where a box that is being moved belongs.
+pub struct SnapResult {
+    /// To add to where the pointer has it.
+    pub delta: model.Point
+    /// What it lines up with there.
+    pub guides: Vec<render.SnapGuide>
+}
+
+/// A box as one axis sees it: `from..to` along the axis, `low..high` across it.
+@derive(Copy)
+priv struct SnapSpan {
+    from: f64
+    to: f64
+    low: f64
+    high: f64
+}
+
+priv fn SnapSpan.of(r: model.Rect, axis: render.GuideAxis) -> SnapSpan {
+    match axis {
+        .Horizontal => SnapSpan { from: r.x, to: r.right(), low: r.y, high: r.bottom() },
+        .Vertical => SnapSpan { from: r.y, to: r.bottom(), low: r.x, high: r.right() },
+    }
+}
+
+priv fn SnapSpan.length(s: SnapSpan) -> f64 { s.to - s.from }
+priv fn SnapSpan.middle(s: SnapSpan) -> f64 { (s.from + s.to) / 2.0 }
+/// Whether the two stand side by side, seen along the axis.
+priv fn SnapSpan.shares_band(s: SnapSpan, o: SnapSpan) -> bool { s.low < o.high && s.high > o.low }
+
+/// Leaves of the band what `o` is in as well.
+priv fn SnapSpan.narrow(mut s: SnapSpan, o: SnapSpan) {
+    s.low = std.f64.max(s.low, o.low)
+    s.high = std.f64.min(s.high, o.high)
+}
+
+/// The nearest cards in the band of a box, and the nearest to those on their far sides.
+@derive(Copy)
+priv struct SnapRow {
+    second_before: Option<SnapSpan> = .None
+    before: Option<SnapSpan> = .None
+    after: Option<SnapSpan> = .None
+    second_after: Option<SnapSpan> = .None
+}
+
+/// What was found along one axis.
+@derive(Copy)
+priv struct AxisSnap {
+    shift: f64
+    row: SnapRow
+}
+
+priv fn has_finite_sides(r: model.Rect) -> bool { r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() }
+priv fn is_same_place(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= SNAP_SAME }
+priv fn is_same_gap(a: f64, b: f64) -> bool { a > SNAP_SAME && is_same_place(a, b) }
+priv fn moved_rect(r: model.Rect, dx: f64, dy: f64) -> model.Rect { model.Rect.new(r.x + dx, r.y + dy, r.w, r.h) }
+
+/// Keeps the smaller way to go. Of two that are the same, the first stays.
+priv fn offer_shift(mut best: Option<f64>, shift: f64, reach: f64) {
+    if std.f64.abs(shift) > reach { return }
+    let nearer: bool = if best is .Some(b) { std.f64.abs(shift) < std.f64.abs(b) } else { true }
+    if nearer { best = .Some(shift) }
+}
+
+// ---- moving
+
+/// Brings `moving` to the nearest line or equal gap within `threshold`, on each axis for itself. With
+/// `axis_lock`, the place the drag began at, it keeps to the axis it has gone further on.
+pub fn snap_move(moving: model.Rect, others: [model.Rect], threshold: f64, axis_lock: Option<model.Point>) -> SnapResult {
+    let guides: Vec<render.SnapGuide> = []
+    if !has_finite_sides(moving) { return SnapResult { delta: model.Point.default(), guides } }
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    let free_x: bool = true
+    let free_y: bool = true
+    if axis_lock is .Some(origin) && origin.x.is_finite() && origin.y.is_finite() {
+        free_x = std.f64.abs(moving.x - origin.x) >= std.f64.abs(moving.y - origin.y)
+        free_y = !free_x
+        if free_x { dy = origin.y - moving.y } else { dx = origin.x - moving.x }
+    }
+    let start: model.Rect = moved_rect(moving, dx, dy)
+    let x: Option<AxisSnap> = if free_x { find_snap(start, others, .Horizontal, threshold) } else { .None }
+    let y: Option<AxisSnap> = if free_y { find_snap(start, others, .Vertical, threshold) } else { .None }
+    if x is .Some(found) { dx += found.shift }
+    if y is .Some(found) { dy += found.shift }
+    let end: model.Rect = moved_rect(moving, dx, dy)
+    if x is .Some(found) { show_snap(mut guides, found.row, end, others, .Horizontal) }
+    if y is .Some(found) { show_snap(mut guides, found.row, end, others, .Vertical) }
+    SnapResult { delta: model.Point.new(dx, dy), guides }
+}
+
+/// The shortest way along `axis` to where `box` lines up with a card, or has the gaps of its row.
+priv fn find_snap(box: model.Rect, others: [model.Rect], axis: render.GuideAxis, reach: f64) -> Option<AxisSnap> {
+    if !reach.is_finite() || reach <= 0.0 { return .None }
+    let m: SnapSpan = SnapSpan.of(box, axis)
+    let best: Option<f64> = .None
+    let row: SnapRow = SnapRow {}
+    for r in others {
+        if !has_finite_sides(r) { continue }
+        let o: SnapSpan = SnapSpan.of(r, axis)
+        // Most cards of a board are too far away for any of their lines.
+        if o.to >= m.from - reach && o.from <= m.to + reach {
+            for place in [o.from, o.middle(), o.to] {
+                offer_shift(mut best, place - m.from, reach)
+                offer_shift(mut best, place - m.middle(), reach)
+                offer_shift(mut best, place - m.to, reach)
+            }
+        }
+        if !o.shares_band(m) { continue }
+        if o.to <= m.from + reach {
+            let nearer: bool = if row.before is .Some(b) { o.to > b.to } else { true }
+            if nearer { row.before = .Some(o) }
+        }
+        if o.from >= m.to - reach {
+            let nearer: bool = if row.after is .Some(a) { o.from < a.from } else { true }
+            if nearer { row.after = .Some(o) }
+        }
+    }
+    if row.before.is_some() || row.after.is_some() { find_second_neighbours(mut row, m, others, axis) }
+
+    if row.before is .Some(b) && row.after is .Some(a) && b.shares_band(a) {
+        let gap: f64 = (a.from - b.to - m.length()) / 2.0
+        if gap > SNAP_SAME { offer_shift(mut best, b.to + gap - m.from, reach) }
+    }
+    if row.before is .Some(b) && row.second_before is .Some(s) {
+        let gap: f64 = b.from - s.to
+        if gap > SNAP_SAME { offer_shift(mut best, b.to + gap - m.from, reach) }
+    }
+    if row.after is .Some(a) && row.second_after is .Some(s) {
+        let gap: f64 = s.from - a.to
+        if gap > SNAP_SAME { offer_shift(mut best, a.from - gap - m.to, reach) }
+    }
+    let .Some(shift) = best else { return .None }
+    .Some(AxisSnap { shift, row })
+}
+
+/// A card that touches a neighbour counts too: then there is no gap to repeat, and none is measured
+/// across that card to the one behind it.
+priv fn find_second_neighbours(mut row: SnapRow, m: SnapSpan, others: [model.Rect], axis: render.GuideAxis) {
+    let before: Option<SnapSpan> = row.before
+    let after: Option<SnapSpan> = row.after
+    for r in others {
+        if !has_finite_sides(r) { continue }
+        let o: SnapSpan = SnapSpan.of(r, axis)
+        if !o.shares_band(m) { continue }
+        if before is .Some(b) && o.shares_band(b) && o.to <= b.from + SNAP_SAME {
+            let nearer: bool = if row.second_before is .Some(s) { o.to > s.to } else { true }
+            if nearer { row.second_before = .Some(o) }
+        }
+        if after is .Some(a) && o.shares_band(a) && o.from >= a.to - SNAP_SAME {
+            let nearer: bool = if row.second_after is .Some(s) { o.from < s.from } else { true }
+            if nearer { row.second_after = .Some(o) }
+        }
+    }
+}
+
+/// Everything that holds where the box now is, not only what brought it there.
+priv fn show_snap(mut out: Vec<render.SnapGuide>, row: SnapRow, box: model.Rect, others: [model.Rect], axis: render.GuideAxis) {
+    let m: SnapSpan = SnapSpan.of(box, axis)
+    for place in [m.from, m.middle(), m.to] { push_line(mut out, place, m, others, axis, true) }
+    push_gaps(mut out, row, m, axis)
+}
+
+/// The line at `place`, across `axis`, through the box and every card with an edge there, or with its
+/// middle there when `middles`. None when there is no such card.
+priv fn push_line(mut out: Vec<render.SnapGuide>, place: f64, box: SnapSpan, others: [model.Rect], axis: render.GuideAxis, middles: bool) {
+    let low: f64 = box.low
+    let high: f64 = box.high
+    let met: bool = false
+    for r in others {
+        let o: SnapSpan = SnapSpan.of(r, axis)
+        let on: bool = is_same_place(o.from, place) || is_same_place(o.to, place) || (middles && is_same_place(o.middle(), place))
+        if !on || !has_finite_sides(r) { continue }
+        low = std.f64.min(low, o.low)
+        high = std.f64.max(high, o.high)
+        met = true
+    }
+    if !met { return }
+    let across: render.GuideAxis = if axis is .Horizontal { .Vertical } else { .Horizontal }
+    out.push(render.SnapGuide { axis: across, at: place, from: low, to: high })
+}
+
+/// The gaps on both sides of the box, or on one side and behind the neighbour there, when they are the
+/// same. All are drawn on one line, in the middle of the band the cards share.
+priv fn push_gaps(mut out: Vec<render.SnapGuide>, row: SnapRow, m: SnapSpan, axis: render.GuideAxis) {
+    let gap_before: f64 = if row.before is .Some(b) { m.from - b.to } else { 0.0 }
+    let gap_after: f64 = if row.after is .Some(a) { a.from - m.to } else { 0.0 }
+    let further_before: f64 = if row.before is .Some(b) && row.second_before is .Some(s) { b.from - s.to } else { 0.0 }
+    let further_after: f64 = if row.after is .Some(a) && row.second_after is .Some(s) { s.from - a.to } else { 0.0 }
+    let facing: bool = if row.before is .Some(b) && row.after is .Some(a) { b.shares_band(a) } else { false }
+    let between: bool = facing && is_same_gap(gap_before, gap_after)
+    let follows: bool = is_same_gap(gap_before, further_before)
+    let leads: bool = is_same_gap(gap_after, further_after)
+
+    let band: SnapSpan = m
+    let gaps: Vec<(f64, f64)> = []
+    if follows && row.before is .Some(b) && row.second_before is .Some(s) {
+        band.narrow(s)
+        gaps.push((s.to, b.from))
+    }
+    if (between || follows) && row.before is .Some(b) {
+        band.narrow(b)
+        gaps.push((b.to, m.from))
+    }
+    if (between || leads) && row.after is .Some(a) {
+        band.narrow(a)
+        gaps.push((m.to, a.from))
+    }
+    if leads && row.after is .Some(a) && row.second_after is .Some(s) {
+        band.narrow(s)
+        gaps.push((a.to, s.from))
+    }
+    let at: f64 = (band.low + band.high) / 2.0
+    for ends in gaps { out.push(render.SnapGuide { axis, at, from: ends.0, to: ends.1, gap: .Some(ends.1 - ends.0) }) }
+}
+
+// ---- resizing
+
+/// Brings the edges that `handle` moves to the nearest edge of another card within `threshold`.
+/// `orig` is the box before the drag and `current` what the pointer makes of it. With `keep_aspect` the
+/// box keeps the proportions of `orig`, so only one of two edges can come to its line. The least size of
+/// a card is up to the caller.
+pub fn snap_resize(
+    orig: model.Rect,
+    current: model.Rect,
+    handle: ResizeHandle,
+    others: [model.Rect],
+    threshold: f64,
+    keep_aspect: bool,
+) -> (model.Rect, Vec<render.SnapGuide>) {
+    let guides: Vec<render.SnapGuide> = []
+    if !has_finite_sides(orig) || !has_finite_sides(current) { return (current, guides) }
+    let r: model.Rect = current
+    let locked: bool = keep_aspect && orig.w > 0.0 && orig.h > 0.0
+    if locked {
+        let dx: f64 = if handle.moves_left() { orig.w - current.w } else { current.w - orig.w }
+        let dy: f64 = if handle.moves_top() { orig.h - current.h } else { current.h - orig.h }
+        r = resized_rect(orig, handle, dx, dy, true, (SNAP_LEAST_SIDE, SNAP_LEAST_SIDE))
+    }
+    if !threshold.is_finite() || threshold <= 0.0 { return (r, guides) }
+
+    let x: Option<f64> = if handle.moves_left() {
+        edge_shift(r.x, r.right(), others, .Horizontal, threshold)
+    } else if handle.moves_right() {
+        edge_shift(r.right(), r.x, others, .Horizontal, threshold)
+    } else {
+        .None
+    }
+    let y: Option<f64> = if handle.moves_top() {
+        edge_shift(r.y, r.bottom(), others, .Vertical, threshold)
+    } else if handle.moves_bottom() {
+        edge_shift(r.bottom(), r.y, others, .Vertical, threshold)
+    } else {
+        .None
+    }
+    if x.is_none() && y.is_none() { return (r, guides) }
+
+    let dx: f64 = x ?? 0.0
+    let dy: f64 = y ?? 0.0
+    let w: f64 = if handle.moves_left() { r.w - dx } else { r.w + dx }
+    let h: f64 = if handle.moves_top() { r.h - dy } else { r.h + dy }
+    if locked {
+        let by_width: bool = y.is_none() || (x.is_some() && std.f64.abs(dx) <= std.f64.abs(dy))
+        if by_width { h = w * orig.h / orig.w } else { w = h * orig.w / orig.h }
+    }
+    let left: f64 = if handle.moves_left() { r.right() - w } else { r.x }
+    let top: f64 = if handle.moves_top() { r.bottom() - h } else { r.y }
+    r = model.Rect.new(left, top, w, h)
+
+    let wide: SnapSpan = SnapSpan.of(r, .Horizontal)
+    let tall: SnapSpan = SnapSpan.of(r, .Vertical)
+    if handle.moves_left() { push_line(mut guides, wide.from, wide, others, .Horizontal, false) }
+    if handle.moves_right() { push_line(mut guides, wide.to, wide, others, .Horizontal, false) }
+    if handle.moves_top() { push_line(mut guides, tall.from, tall, others, .Vertical, false) }
+    if handle.moves_bottom() { push_line(mut guides, tall.to, tall, others, .Vertical, false) }
+    (r, guides)
+}
+
+/// The way from an edge at `place` to the nearest edge of another card. Those at or behind the opposite
+/// edge, `fixed`, would turn the box inside out: zoomed out, they are in reach too.
+priv fn edge_shift(place: f64, fixed: f64, others: [model.Rect], axis: render.GuideAxis, reach: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for r in others {
+        if !has_finite_sides(r) { continue }
+        let o: SnapSpan = SnapSpan.of(r, axis)
+        for edge in [o.from, o.to] {
+            let side: f64 = if place < fixed { fixed - edge } else { edge - fixed }
+            if side >= SNAP_LEAST_SIDE { offer_shift(mut best, edge - place, reach) }
+        }
+    }
+    best
+}
+
+// ---- arranging
+
+/// How `align_cards` arranges the selected cards.
+@derive(Copy, Eq, Show)
+pub enum AlignKind {
+    Left
+    CenterX
+    Right
+    Top
+    CenterY
+    Bottom
+    /// The same gap from each to the next, from left to right; the outer two stay.
+    DistributeH
+    /// The same from top to bottom.
+    DistributeV
+    /// Rows with the same gap everywhere, in the order one reads the cards in.
+    TidyGrid
+}
+
+/// Arranges the cards with these ids within the box around them. What sits in a selected area goes along
+/// with it, as in a drag. False when nothing moved: there are too few cards (it takes two, or three to
+/// distribute), or they are arranged like that already.
+pub fn align_cards(mut board: model.Board, ids: [str], kind: AlignKind) -> bool {
+    let picked: Vec<u64> = picked_cards(board, ids)
+    let least: u64 = if kind is .DistributeH | .DistributeV { 3 } else { 2 }
+    if picked.len() < least { return false }
+    let rects: Vec<model.Rect> = []
+    for i in picked { rects.push(board.cards[i].rect()) }
+    let .Some(all) = model.bounds(rects) else { return false }
+    let places: Vec<model.Point> = match kind {
+        .DistributeH => with_even_gaps(rects, .Horizontal),
+        .DistributeV => with_even_gaps(rects, .Vertical),
+        .TidyGrid => in_neat_rows(rects, all),
+        _ => rects.map({ r => lined_up(r, all, kind) }),
+    }
+    put_cards(mut board, picked, places)
+}
+
+/// Where the cards with these ids are in `board.cards`.
+priv fn picked_cards(board: model.Board, ids: [str]) -> Vec<u64> {
+    let named: Set<str> = Set.new()
+    for id in ids { let _ = named.insert(id.clone()) }
+    let out: Vec<u64> = []
+    for i in 0..board.cards.len() {
+        if named.contains(board.cards[i].id) && has_finite_sides(board.cards[i].rect()) { out.push(i) }
+    }
+    out
+}
+
+priv fn put_cards(mut board: model.Board, picked: [u64], places: [model.Point]) -> bool {
+    let held: Vec<bool> = Vec.filled(board.cards.len(), false)
+    for i in picked { held[i] = true }
+    // Looked up before anything moves.
+    let along: Vec<(u64, f64, f64)> = []
+    for k in 0..picked.len() {
+        let area: model.Rect = board.cards[picked[k]].rect()
+        if !(board.cards[picked[k]].kind is .Area) { continue }
+        for i in 0..board.cards.len() {
+            if held[i] || !area.contains(board.cards[i].rect().center()) { continue }
+            held[i] = true
+            along.push((i, places[k].x - area.x, places[k].y - area.y))
+        }
+    }
+    let moved: bool = false
+    for k in 0..picked.len() {
+        let i: u64 = picked[k]
+        if is_same_place(board.cards[i].x, places[k].x) && is_same_place(board.cards[i].y, places[k].y) { continue }
+        board.cards[i].x = places[k].x
+        board.cards[i].y = places[k].y
+        moved = true
+    }
+    if !moved { return false }
+    for one in along {
+        board.cards[one.0].x += one.1
+        board.cards[one.0].y += one.2
+    }
+    true
+}
+
+priv fn lined_up(r: model.Rect, all: model.Rect, kind: AlignKind) -> model.Point {
+    match kind {
+        .Left => model.Point.new(all.x, r.y),
+        .CenterX => model.Point.new(all.center().x - r.w / 2.0, r.y),
+        .Right => model.Point.new(all.right() - r.w, r.y),
+        .Top => model.Point.new(r.x, all.y),
+        .CenterY => model.Point.new(r.x, all.center().y - r.h / 2.0),
+        .Bottom => model.Point.new(r.x, all.bottom() - r.h),
+        _ => model.Point.new(r.x, r.y),
+    }
+}
+
+/// By where they start, and by their order on the board where that is the same.
+priv fn by_start(a: f64, b: f64, i: u64, k: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    i.cmp(k)
+}
+
+priv fn with_even_gaps(rects: [model.Rect], axis: render.GuideAxis) -> Vec<model.Point> {
+    let spans: Vec<SnapSpan> = []
+    let places: Vec<model.Point> = []
+    let order: Vec<u64> = []
+    for i in 0..rects.len() {
+        spans.push(SnapSpan.of(rects[i], axis))
+        places.push(model.Point.new(rects[i].x, rects[i].y))
+        order.push(i)
+    }
+    order.sort_by { a, b => by_start(spans[a].from, spans[b].from, a, b) }
+    let last: u64 = order.len() - 1
+    // Less than nothing when the cards have no room beside each other: then they overlap evenly.
+    let room: f64 = spans[order[last]].from - spans[order[0]].to
+    for k in 1..last { room -= spans[order[k]].length() }
+    let gap: f64 = room / last.to_f64()
+    let at: f64 = spans[order[0]].to + gap
+    for k in 1..last {
+        let i: u64 = order[k]
+        if axis is .Horizontal { places[i].x = at } else { places[i].y = at }
+        at += spans[i].length() + gap
+    }
+    places
+}
+
+/// Rows from the top left corner of `all`. Cards that stand in rows already keep them; a pile becomes a
+/// grid about as wide as it is high.
+priv fn in_neat_rows(rects: [model.Rect], all: model.Rect) -> Vec<model.Point> {
+    let rows: Vec<u64> = rows_as_read(rects)
+    let places: Vec<model.Point> = []
+    let order: Vec<u64> = []
+    for i in 0..rects.len() {
+        places.push(model.Point.new(rects[i].x, rects[i].y))
+        order.push(i)
+    }
+    order.sort_by { a, b => if rows[a] != rows[b] { rows[a].cmp(rows[b]) } else { by_start(rects[a].x, rects[b].x, a, b) } }
+    let count: u64 = rows[order[order.len() - 1]] + 1
+    if is_scattered(rects, count) {
+        let columns: u64 = 1
+        while columns * columns < rects.len() { columns += 1 }
+        for k in 0..order.len() { rows[order[k]] = k / columns }
+    }
+    let x: f64 = all.x
+    let y: f64 = all.y
+    let row: u64 = 0
+    let tallest: f64 = 0.0
+    for i in order {
+        if rows[i] != row {
+            row = rows[i]
+            x = all.x
+            y += tallest + TIDY_GAP
+            tallest = 0.0
+        }
+        places[i] = model.Point.new(x, y)
+        x += rects[i].w + TIDY_GAP
+        tallest = std.f64.max(tallest, rects[i].h)
+    }
+    places
+}
+
+/// The row each box is in, counted from the top. A box joins the row before it when the two share at least
+/// half of the height of the shorter one.
+priv fn rows_as_read(rects: [model.Rect]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..rects.len() { order.push(i) }
+    order.sort_by { a, b => by_start(rects[a].y, rects[b].y, a, b) }
+    let rows: Vec<u64> = Vec.filled(rects.len(), 0)
+    let row: u64 = 0
+    let top: f64 = rects[order[0]].y
+    let bottom: f64 = rects[order[0]].bottom()
+    for i in order {
+        let r: model.Rect = rects[i]
+        let shared: f64 = std.f64.min(bottom, r.bottom()) - r.y
+        if shared * 2.0 < std.f64.min(r.h, bottom - top) {
+            row += 1
+            top = r.y
+            bottom = r.bottom()
+        }
+        rows[i] = row
+        bottom = std.f64.max(bottom, r.bottom())
+    }
+    rows
+}
+
+/// Whether the boxes have no rows worth keeping: some lie over each other, or each is in a row of its own
+/// without all of them being one column.
+priv fn is_scattered(rects: [model.Rect], rows: u64) -> bool {
+    let first: SnapSpan = SnapSpan.of(rects[0], .Vertical)
+    let column: bool = true
+    for i in 0..rects.len() {
+        for k in i + 1..rects.len() { if model.intersects(rects[i], rects[k]) { return true } }
+        if !first.shares_band(SnapSpan.of(rects[i], .Vertical)) { column = false }
+    }
+    rows == rects.len() && !column
+}
+
+/// Puts the cards with these ids over all others, in the order they have among themselves. False when
+/// they are there already. The board paints each kind of card in a layer of its own, so this shows among
+/// cards of one kind.
+pub fn bring_to_front(mut board: model.Board, ids: [str]) -> bool {
+    let layers: Vec<u64> = Vec.filled(board.cards.len(), 0)
+    for i in picked_cards(board, ids) { layers[i] = 1 }
+    restack(mut board, layers)
+}
+
+/// Puts the cards with these ids under all others, but over the areas, unless they are areas themselves.
+/// False when they are there already.
+pub fn send_to_back(mut board: model.Board, ids: [str]) -> bool {
+    let picked: Vec<u64> = picked_cards(board, ids)
+    if picked.is_empty() { return false }
+    let layers: Vec<u64> = []
+    for card in board.cards { layers.push(if card.kind is .Area { 1 } else { 3 }) }
+    for i in picked { layers[i] -= 1 }
+    restack(mut board, layers)
+}
+
+/// Sorts the cards by `layers`, one number from 0 to 3 for each. Those of a layer stay as they are.
+priv fn restack(mut board: model.Board, layers: [u64]) -> bool {
+    let sorted: bool = true
+    for i in 0..layers.len() { if i > 0 && layers[i] < layers[i - 1] { sorted = false } }
+    if sorted { return false }
+    let before: Vec<model.Card> = std.mem.take(mut board.cards)
+    for level in 0..4u64 {
+        for i in 0..before.len() { if layers[i] == level { board.cards.push(before[i].clone()) } }
+    }
+    true
+}

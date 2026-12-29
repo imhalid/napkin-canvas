@@ -1,0 +1,78 @@
+/// A session stays on one board.
+namespace mcp
+
+/// Runs `calls` one after another against a server that answers with `replies`; gives the board and
+/// the request line each was sent with.
+priv fn asked(calls: Vec<(str, str)>, replies: Vec<Scripted>, at: str = "") -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, std.test.Asserts } {
+    let ports: std.sync.Channel<u16> = std.sync.Channel.new(0)
+    defer ports.close_drain({ move _ => () })
+    let requests: std.sync.Channel<Captured> = std.sync.Channel.new(0)
+    defer requests.close_drain({ move _ => () })
+    let sent: Vec<str> = []
+    scope {
+        let mock: std.tasks.Task<(), std.tasks.NoError> = fork { mock_replies(ports, requests, replies, 0) }
+        let session = McpServer.new("${mock_url(ports)}$at", .Some("Fable"))
+        for i in 0..calls.len() {
+            let reply = session.handle(call_json(i.to_i64(), calls[i].0, calls[i].1)) ?? .Null
+            assert str_at(reply, "result.content.0.type") == "text"
+            let request = next_request(requests)
+            sent.push("${header_of(request, BOARD_HEADER)} ${request.request_line.split(" ")[1]}")
+        }
+        std.tasks.Task.join_ok<()>(move mock)
+    }
+    sent
+}
+
+test "the first answer says which board a session is on, and only board_use changes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let there = r#"{"board":{"id":"bbb","name":"Launch","project":"draft"}}"#
+        let sent = asked(
+            [
+                ("agent_join", "{}"), ("board_get", r#"{"project":"side"}"#), ("artboard_list", "{}"), ("board_use", r#"{"board":"Gone"}"#),
+                ("artboard_list", "{}"), ("board_use", r#"{"board":"Launch"}"#), ("artboard_list", "{}"), ("board_get", "{}"), ("boards_list", "{}"),
+            ],
+            [
+                // Even a refusal comes from a board.
+                Scripted { status: 409, board: "aaa", body: r#"{"error":"taken"}"# }, Scripted { status: 200, board: "aaa" },
+                // Another board in the answer is not a reason to go there.
+                Scripted { status: 200, board: "ccc" }, Scripted { status: 410, board: "aaa", body: r#"{"error":"not open"}"# },
+                Scripted { status: 200, board: "aaa" }, Scripted { status: 200, board: "bbb", body: there },
+                Scripted { status: 200, board: "bbb" }, Scripted { status: 410, body: r#"{"error":"closed"}"# }, Scripted { status: 200 },
+            ],
+        )
+        assert sent == [
+            " /api/agent.join?project=default", "aaa /api/board.get?project=side", "aaa /api/artboard.list?project=side",
+            "aaa /api/board.use?project=side", "aaa /api/artboard.list?project=side", "aaa /api/board.use?project=side",
+            // The project named on the old board stays behind; the new board's own takes its place.
+            "bbb /api/artboard.list?project=draft", "bbb /api/board.get?project=draft",
+            // Closed: the session still names it, so that opening the board again is enough.
+            "bbb /api/boards.list?project=draft",
+        ]
+    }
+}
+
+test "a server that does not say its board is asked as before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let old = Scripted { status: 200 }
+        let odd = Scripted { status: 200, board: "a b\tc" }
+        assert asked([("board_get", "{}"), ("board_get", "{}"), ("board_get", "{}")], [old.clone(), odd, old]) == [
+            " /api/board.get?project=default", " /api/board.get?project=default", " /api/board.get?project=default",
+        ]
+    }
+}
+
+test "curl tells the board too, and one that cannot is no trouble" {
+    let new = split_status(std.bytes.of_str("{\"a\":\n1}\n4f2a 200"))?
+    assert new.status == 200 && new.board == "4f2a" && new.body.len() == 8
+    let none = split_status(std.bytes.of_str("\n 204"))?
+    assert none.status == 204 && none.board == "" && none.body.is_empty()
+    let old = split_status(std.bytes.of_str("{}\n%header{x-canvas-board} 404"))?
+    assert old.status == 404 && old.board == ""
+}
+
+test "started with the address of a tab, a session is on that board from its first call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let old = Scripted { status: 200, board: "aaa" }
+        assert asked([("board_get", "{}"), ("board_get", "{}")], [old.clone(), old], "/?board=bbb") == ["bbb /api/board.get?project=default", "bbb /api/board.get?project=default"]
+    }
+}

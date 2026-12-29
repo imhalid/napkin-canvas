@@ -85,42 +85,10 @@ priv fn clip_overflow(cx: Cx, mut c: gfx.Canvas, id: u32) needs { sk.Lib } {
     clip_shape(mut c, overflow_shape(cx.s, cx.l, id))
 }
 
-/// A basic shape with its lengths resolved against the reference box.
-priv fn shape_radius(extent: css.Extent, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
-    let (rx, ry) = side_radii(extent, cx, cy, w, h)
-    if extent == .ClosestSide || extent == .FarthestSide { (rx, ry) } else { (rx * 1.4142135, ry * 1.4142135) }
-}
-
 /// The oval of `circle()` and `ellipse()` in page coordinates: centre and radii.
 priv fn oval_of(s: css.Styles, shape: css.Shape, r: layout.Rect) -> Option<[f32; 4]> {
-    match shape {
-        .Circle { radius, extent, at } => {
-            let x = px(s, at.x, r.w)
-            let y = px(s, at.y, r.h)
-            let k = match radius {
-                .Some(l) => px(s, l, std.f32.hypot(r.w, r.h) / 1.4142135)
-                .None => {
-                    let (rx, ry) = side_radii(extent, x, y, r.w, r.h)
-                    match extent {
-                        .ClosestSide => std.f32.min(rx, ry)
-                        .FarthestSide => std.f32.max(rx, ry)
-                        _ => std.f32.hypot(rx, ry)
-                    }
-                }
-            }
-            .Some([r.x + x, r.y + y, k, k])
-        }
-        .Ellipse { radii, extent, at } => {
-            let x = px(s, at.x, r.w)
-            let y = px(s, at.y, r.h)
-            let (rx, ry) = match radii {
-                .Some(p) => (px(s, p.x, r.w), px(s, p.y, r.h))
-                .None => shape_radius(extent, x, y, r.w, r.h)
-            }
-            .Some([r.x + x, r.y + y, rx, ry])
-        }
-        _ => .None
-    }
+    let o = s.oval(shape, r.w, r.h) ?? return .None
+    .Some([r.x + o[0], r.y + o[1], o[2], o[3]])
 }
 
 /// How far each side of a reference box lies inside the border box.

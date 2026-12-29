@@ -22,5 +22,13 @@ Reports we especially want: reading or writing outside the workspace, bypassing 
 origin checks, and crashes from a crafted HTML, CSS, SVG, font or image file.
 
 Artboards never run JavaScript, so script injection in an artboard is not in scope. Rendering
-never fetches a remote URL: only local files and `data:` URIs load. The one network call is an
-explicit `font_install`, which downloads a Google Font into the workspace.
+never fetches a remote URL: only local files and `data:` URIs load.
+
+The program itself makes two kinds of requests, both through the system's `curl`:
+
+- An explicit `font_install` downloads a Google Font into the workspace.
+- The Mac app asks GitHub for the `SHA256SUMS` of the newest release once when it opens
+  (`NAPKIN_NO_UPDATE_CHECK=1` turns that off). It downloads the release only when you press
+  **Update** or run `napkin update`, and installs it only when its checksum, its signature and its
+  version are right. The app is signed without a developer account, so the signature shows that it is
+  whole, not who made it: that rests on HTTPS and on GitHub.

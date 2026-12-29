@@ -37,10 +37,10 @@ struct DocWorker {
     last_job: u64
 }
 
-priv fn run_first_worker(w: DocWorkers, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn run_first_worker(w: DocWorkers) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let me = DocWorker.new(MAX_CACHED_DOCS)
     let rest = shot.Rest.new()
-    while me.turn(w, 0, guard, rest.wait_ms()) {
+    while me.turn(w, 0, rest.wait_ms()) {
         if rest.turn() {
             me.drop_shots(RESTED_SHOT_BYTES)
             rest.give_back()
@@ -50,19 +50,19 @@ priv fn run_first_worker(w: DocWorkers, guard: watcher.SelfWriteGuard) needs { s
 }
 
 /// A worker that has an engine only from a job until [[server.SPARE_IDLE_NS]] after the last one.
-priv fn run_spare_worker(w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    while (try w.queues[index].recv()).ok() is .Some(job) {
+priv fn run_spare_worker(w: DocWorkers, index: u64) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    while move w.next_job(index, std.u64.MAX) is .Ok(job) {
         // Told to a worker that has just freed everything: nothing to invalidate.
         if job is .Told(_) {
             drop_job(move job)
             continue
         }
         let me = DocWorker.new(MAX_CACHED_DOCS_EXTRA)
-        me.take(move job, w, index, guard)
+        me.take(move job, w, index)
         let open = true
         let loaded = true
         while open && loaded {
-            open = me.turn(w, index, guard, (me.last_job + SPARE_IDLE_NS).saturating_sub(std.sys.Clock.now()) / 1_000_000 + 1)
+            open = me.turn(w, index, (me.last_job + SPARE_IDLE_NS).saturating_sub(std.sys.Clock.now()) / 1_000_000 + 1)
             if std.sys.Clock.now() - me.last_job > SPARE_IDLE_NS { loaded = !w.at_desk { d => d.sleep(index) } }
         }
         me.finish()
@@ -75,10 +75,10 @@ fn DocWorker.new(max_docs: u64) -> DocWorker needs { std.sys.Fs, sk.Lib } {
 }
 
 /// Does one job, if one comes within `wait_ms`; false once there will be no more.
-fn DocWorker.turn(mut me: DocWorker, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard, wait_ms: u64) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    match move w.queues[index].recv_timeout(wait_ms * 1_000_000) {
+fn DocWorker.turn(mut me: DocWorker, w: DocWorkers, index: u64, wait_ms: u64) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match move w.next_job(index, wait_ms * 1_000_000) {
         .Ok(job) => {
-            me.take(move job, w, index, guard)
+            me.take(move job, w, index)
             true
         }
         .Err(why) => !(why is .Closed)
@@ -91,21 +91,22 @@ fn DocWorker.finish(move me: DocWorker) needs { sk.Lib } {
     cache.free()
 }
 
-fn DocWorker.take(mut me: DocWorker, move job: Job, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn DocWorker.take(mut me: DocWorker, move job: Job, w: DocWorkers, index: u64) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if w.halt.is_stopped() {
         drop_job(move job)
         return
     }
     match move job {
-        .Told(work) => { let _ = me.perform(work, w, guard, { => !w.halt.is_stopped() }) }
-        .Asked { work, file, reply } => {
+        .Told(work) => { let _ = me.perform(work, w, { => !w.halt.is_stopped() }) }
+        .Asked { work, file, guard, reply } => {
             let outcome: Option<Outcome> = .None
             if !reply.gone.is_cancelled() {
-                outcome = .Some(me.perform(work, w, guard, { => !reply.gone.is_cancelled() && !w.halt.is_stopped() }))
+                outcome = .Some(me.perform_for(guard, work, w, { => !reply.gone.is_cancelled() && !w.halt.is_stopped() }))
             }
             // Before the answer: whoever gets it may ask again at once, and should find this
             // worker free.
             w.at_desk { d => d.done(index, file) }
+            drop_guard(move guard)
             if move outcome is .Some(answer) { let _ = reply.to.try_send(move answer) }
             drop_reply(move reply)
         }
@@ -114,8 +115,15 @@ fn DocWorker.take(mut me: DocWorker, move job: Job, w: DocWorkers, index: u64, g
     shot.note_work()
 }
 
-/// `wanted` turns false when a job of many pages may stop.
-fn DocWorker.perform(mut me: DocWorker, work: Work, w: DocWorkers, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+/// [[server.DocWorker.perform_for]] for a job that writes nothing.
+fn DocWorker.perform(mut me: DocWorker, work: Work, w: DocWorkers, wanted: () -> bool) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let nobody: Option<watcher.SelfWriteGuard> = .None
+    defer drop_guard(move nobody)
+    me.perform_for(nobody, work, w, wanted)
+}
+
+/// `wanted` turns false when a job of many pages may stop. `guard` learns of what a patch writes.
+fn DocWorker.perform_for(mut me: DocWorker, guard: Option<watcher.SelfWriteGuard>, work: Work, w: DocWorkers, wanted: () -> bool) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let done: Result<Outcome, ServerError> = try me.attempt(work, w, guard, wanted)
     match move done {
         .Ok(outcome) => outcome
@@ -123,7 +131,7 @@ fn DocWorker.perform(mut me: DocWorker, work: Work, w: DocWorkers, guard: watche
     }
 }
 
-fn DocWorker.attempt(mut me: DocWorker, work: Work, w: DocWorkers, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome
+fn DocWorker.attempt(mut me: DocWorker, work: Work, w: DocWorkers, guard: Option<watcher.SelfWriteGuard>, wanted: () -> bool) -> Outcome
 needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     match work {
         .Inspect { page, selector, point, limit } => .Inspected(me.inspect(page, filled(selector), point, limit)?)
@@ -145,6 +153,10 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
         }
         .Invalidate(path) => {
             me.invalidate(path)
+            .Counted(0)
+        }
+        .Leave(folder) => {
+            me.leave(folder)
             .Counted(0)
         }
         .InvalidateAll => {
@@ -176,6 +188,17 @@ fn DocWorker.invalidate(mut me: DocWorker, path: str) needs { sk.Lib, std.sys.Fs
         }
     }
     me.shots.retain { shot => !gone.contains(shot.key.file) }
+}
+
+/// Drops what was loaded for the board in `folder`.
+fn DocWorker.leave(mut me: DocWorker, folder: str) needs { sk.Lib } {
+    let inside = "$folder/"
+    let at = me.docs.len()
+    while at > 0 {
+        at -= 1
+        if me.docs[at].file.starts_with(inside) { me.drop_doc(at) }
+    }
+    me.shots.retain { shot => !shot.key.file.starts_with(inside) }
 }
 
 fn DocWorker.invalidate_all(mut me: DocWorker) needs { sk.Lib } {
@@ -254,6 +277,9 @@ needs { sk.Lib, std.sys.Fs } fails { ServerError } {
     let page = me.docs[at].page
     let elements: Vec<model.ElementHit> = []
     let hit: Option<model.ElementHit> = .None
+    let fallback = if point.is_none() && selector.is_none() { DEFAULT_INSPECT_ALL_LIMIT } else { DEFAULT_INSPECT_LIMIT }
+    let cap = std.num.clamp(limit ?? fallback, 1, MAX_INSPECT_LIMIT)
+    let total: u64 = 0
     if point is .Some(p) {
         elements = doc.hit_test_stack(page, p.0, p.1)
         if selector is .Some(wanted) {
@@ -261,14 +287,16 @@ needs { sk.Lib, std.sys.Fs } fails { ServerError } {
             elements.retain { el => spans.contains(el.byte_span) }
         }
         hit = doc.hit_test(page, p.0, p.1)
+        total = elements.len()
     } else if selector is .Some(wanted) {
         elements = select(page, wanted)
+        total = elements.len()
     } else {
-        elements = doc.inspect_elements(page)
+        let (prefix, count) = doc.inspect_prefix(page, cap)
+        elements = move prefix
+        total = count
     }
-    let total = elements.len()
-    let fallback = if point.is_none() && selector.is_none() { DEFAULT_INSPECT_ALL_LIMIT } else { DEFAULT_INSPECT_LIMIT }
-    let shown = std.num.min(std.num.clamp(limit ?? fallback, 1, MAX_INSPECT_LIMIT), total)
+    let shown = std.num.min(cap, total)
     let hint: Option<str> = .None
     if total > shown {
         hint = .Some("Showing the first $shown of $total elements. Pass selector to narrow it, limit (up to $MAX_INSPECT_LIMIT) for more, or use artboard.tree for the outline.")
@@ -301,7 +329,7 @@ fn DocWorker.tree(mut me: DocWorker, asked: Page, max_depth: Option<u64>) -> Tre
     }
 }
 
-fn DocWorker.patch(mut me: DocWorker, asked: Page, patch: src.StylePatch, expected: Option<str>, guard: watcher.SelfWriteGuard) -> PatchOutput
+fn DocWorker.patch(mut me: DocWorker, asked: Page, patch: src.StylePatch, expected: Option<str>, guard: Option<watcher.SelfWriteGuard>) -> PatchOutput
 needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     let file = canonical_file(asked.path)?
     let html = read_html(file)?
@@ -319,7 +347,7 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     let deleted = patch.delete == .Some(true)
     let revision: str = current.clone()
     if result.changed {
-        guard.mark_self_write(file, std.bytes.of_str(result.html))
+        if guard is .Some(g) { g.mark_self_write(file, std.bytes.of_str(result.html)) }
         revision = match move (try src.write_atomic(file, result.html)) {
             .Ok(written) => written
             .Err(why) => fail ServerError.from_patch(why)
@@ -398,9 +426,9 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
             .None => (page.viewport[0].to_f64(), page.viewport[1].to_f64())
         }
         let is_big = size.0 * size.1 * scale.to_f64() * scale.to_f64() > BIG_SHOT_PIXELS.to_f64()
-        if is_big { w.big.acquire(1) }
+        if is_big { std.sync.Shared.with(w.crew, { c => c.big.acquire(1) }) }
         let drawn: Result<render.ShotResult, render.RenderError> = try render.render_artboard_png(mut me.cache, me.docs[at].page, scale, crop)
-        if is_big { w.big.release(1) }
+        if is_big { std.sync.Shared.with(w.crew, { c => c.big.release(1) }) }
         let picture = match move drawn {
             .Ok(shot) => shot
             .Err(why) => fail ServerError.internal("Rendering ${name_of(asked.path)} failed: $why")

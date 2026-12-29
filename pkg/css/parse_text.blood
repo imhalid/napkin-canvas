@@ -115,9 +115,11 @@ priv fn font_weight(mut d: Db) -> V fails { Bad } {
         .Bolder => .Kw(.Bolder)
         .Lighter => .Kw(.Lighter)
         .Nil => {
+            let math = peek(d).kind == .Function
             let v = number(mut d)?
-            if v is .Num(n) && (n < 1.0 || n > 1000.0) {
-                fail Bad {}
+            if v is .Num(n) {
+                if math { return .Num(std.f32.clamp(n, 1.0, 1000.0)) }
+                if n < 1.0 || n > 1000.0 { fail Bad {} }
             }
             v
         }
@@ -128,10 +130,12 @@ priv fn font_style(mut d: Db) -> V fails { Bad } {
     let v = one_of(mut d, [.Normal, .Italic, .Oblique])?
     if kw_of(v) == .Oblique && !done(d) {
         let from = d.at
+        let math = peek(d).kind == .Function
         let a = angle(mut d, true) catch { Bad {} => {
             d.at = from
             return v
         } }
+        if math { a = std.f32.clamp(a, -90.0, 90.0) }
         if a < -90.0 || a > 90.0 {
             fail Bad {}
         }
@@ -389,6 +393,17 @@ priv fn shadows(mut d: Db, boxed: bool) -> V fails { Bad } {
     list_of(mut d, out)
 }
 
+/// The keywords for the width of a text stroke go by the size of the text, as in every browser.
+priv fn stroke_width(mut d: Db) -> V fails { Bad } {
+    let parts: f32 = match kw_here(d) {
+        .Thin => 1.0
+        .Medium => 3.0
+        .Thick => 5.0
+        _ => return length(mut d, false, false)?
+    }
+    d.at += 1
+    .Dim { v: parts / 48.0, u: .Em }
+}
 priv fn line_width(mut d: Db) -> V fails { Bad } {
     match kw_here(d) {
         .Thin => {

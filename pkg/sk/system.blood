@@ -38,11 +38,7 @@ pub fn large_blocks_go_back() needs { Lib } {
 /// that run for days. Call it first of all, before threads and before a file is open.
 pub fn start_sparing() needs { Lib } { Lib.start_sparing() }
 /// How much memory the machine has, in bytes; 0 when the system does not say.
-pub fn memory_size() -> u64 needs { Lib } {
-    // _SC_PHYS_PAGES and _SC_PAGESIZE
-    let (pages, size) = if std.os.target() is .MacOs { (Lib.sysconf(200), Lib.sysconf(29)) } else { (Lib.sysconf(85), Lib.sysconf(30)) }
-    if pages > 0 && size > 0 { pages.to_u64() * size.to_u64() } else { 0 }
-}
+pub fn memory_size() -> u64 needs { Lib } { Lib.total_memory() }
 
 /// Where words can be broken with a hyphen. macOS knows, and Chrome asks it too; on Linux Chrome hyphenates nothing
 /// before it has loaded an extra part, and neither do we. Must be closed.

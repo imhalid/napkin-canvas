@@ -14,18 +14,29 @@ at the first try and the last one after a repair, so that all 60 are right now, 
 - **Nothing is loaded from the web.** Google Fonts links, remote images and remote style sheets do not load. `artboard_inspect` lists them in `netFailures`;
   `font_install` fetches a Google Font into the board's folder.
 - **A page stands still.** Animations and transitions show the state they end in, a GIF its first picture, a `<video>` its `poster` or nothing, a `<canvas>`
-  nothing. There is no hovering, scrolling or typing inside an artboard: a scroll area shows its beginning.
+  nothing. There is no hovering, scrolling or typing inside an artboard: a scroll area shows its beginning. An SVG animation that would end with
+  an empty picture, as frames shown once each do, is shown at its start.
 - **Artboards are light** unless the page itself says `color-scheme: dark`. Rules under `prefers-color-scheme: dark` do not apply, whatever the system or the
   app is set to.
 
 **Pictures**
 
 - PNG, JPEG, WebP, GIF, BMP, ICO and SVG are drawn. **AVIF is not**, and neither are HEIC, TIFF and JPEG XL. A `<picture>` or `image-set()` that offers
-  another format falls back to it. (An image card placed on the board, not in a page, does show AVIF in the Web UI, where the browser draws it.)
+  another format falls back to it. This is so for every picture in a page, on a Mac as on Linux.
+- An image card, which lies on the board and not in a page, can show more. On a Mac it also shows HEIC, AVIF and TIFF, which Apple's ImageIO reads.
+  In the Web UI the browser draws it, so which of them show there depends on the browser.
+
+**SVG, all rare**
+
+- An `<image>` that cannot be loaded leaves nothing, where Chrome draws an icon for it. Compressed files (`.svgz`) are not read.
+- Letters on a `<textPath>` can sit a fraction of a pixel elsewhere. In vertical text the same goes for the parts of a line, and `rotate` turns letters
+  around another point.
+- Text in a `clip-path` is cut along its outlines, so its edges are smoothed a little differently.
+- A file whose `<svg>` has no namespace is drawn, which Chrome refuses in files of their own. Check for `xmlns` before you use one elsewhere.
 
 **Text**
 
-- **The fonts of the machine that draws count.** The Mac app has Apple's fonts. A server on Linux has only what is installed there, so `system-ui`,
+- **The fonts of the machine that draws count.** The app on a Mac has Apple's fonts. On Linux it has only what is installed there, so `system-ui`,
   Helvetica Neue or Apple's emoji look different from the same page on a Mac, and lines may break elsewhere. Put the fonts of a design into its folder.
 - On Linux words are not hyphenated by `hyphens: auto`; on a Mac they are. Chrome does the same until it has downloaded its dictionaries.
 - On Linux the system fonts IPAGothic and WenQuanYi Zen Hei look a little sharper at small sizes than in Chrome.
@@ -40,6 +51,23 @@ at the first try and the last one after a repair, so that all 60 are right now, 
   padding in percent, or images with `height: 100%`.
 - A positioned box without `left` or `top` right after a float, and the start of an inline box right at the end of a line, can be one line off.
 - Lines drawn in the gaps of a grid (`column-rule`, `row-rule`) can end elsewhere when the grid itself is broken over columns.
+- Lines beside an `<img>` with `shape-outside` can be off when the image has a border or padding of its own, and by a pixel or two when it is enlarged.
+- `position-area`, `anchor()` and `position-try` work. Anchors broken over columns and some of `position-visibility` come out differently.
+- Ruby: with `ruby-overhang: spaces` an annotation reaches only over ordinary and ideographic spaces, not over tabs, other spaces and
+  the empty half of brackets. A block inside `<rt>` or `<rb>` goes on a line of its own.
+- A container query inside `zoom` can come out differently.
+
+**CSS that is not known, or means something else here**
+
+We asked both about 17,315 pairs of a property and a value that Chrome takes. 57 of them are not known here, all of them rare:
+
+- `-webkit-mask-box-image` and what belongs to it (`mask` works), `-webkit-transform: perspective(1000)` and `-webkit-perspective: 1000` without a unit,
+  `justify-items: left legacy`, `text-decoration-line: spelling-error` and `grammar-error`, `text-underline-position: right from-font`,
+  `font-variant: emoji`.
+- These are taken and look different: `random()` (other numbers), lengths made of `NaN`, `font: menu` and the other fonts of the system (another size),
+  `grid-row: -10` where the grid has fewer lines, rows of `minmax(auto, 4%)`, `columns: 2 / 2.5em`, `text-emphasis-style: filled` or `open` without a shape,
+  letters or words pulled together by more than their width, the colour `SelectedItem`, and the check mark on some colours of `accent-color`.
+- Ahead of Chrome 159, by the standard: lists in `:lang(de, fr)` and corner words in `ellipse()`.
 
 **PDF**
 

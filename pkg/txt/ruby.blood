@@ -426,7 +426,7 @@ priv fn reach_of(p: Prepared, d: Desk, a: u64, b: u64, bare: f32) -> (f32, f32) 
 
 priv fn edge_sum(s: css.Styles, style: u32, side: u64, width: f32) -> f32 {
     let st = style.to_u64()
-    (s.px(s.all[st].padding[side], width) ?? 0.0) + s.all[st].border[side].width + margin(s, style, side, width)
+    s.pad(st, side, width) + s.all[st].border[side].width + margin(s, style, side, width)
 }
 
 /// Gives every annotation its height: all of one depth stand on one baseline, over the bases that

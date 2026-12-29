@@ -1,0 +1,292 @@
+namespace app
+
+/// Soft colours, as photos have them.
+priv fn photo_pixels(w: u32, h: u32) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w { px.push_bytes([(x * 255 / w).to_u8(), (y * 255 / h).to_u8(), ((x + y) * 255 / (w + h)).to_u8(), 255]) } }
+    px
+}
+
+/// Every alpha there is, with colours under the clear ones too.
+priv fn clear_pixels(w: u32, h: u32) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for i in 0..w * h { px.push_bytes([(i * 7 % 256).to_u8(), (i * 13 % 256).to_u8(), (i / w % 256).to_u8(), (i % 256).to_u8()]) }
+    px
+}
+
+priv fn image_key(n: u64) -> ThumbKey { ThumbKey.for_image("/work/photo.jpg", n, 5, 320) }
+
+/// `file` with its CRC made right again, as someone would who means harm.
+priv fn sealed(move file: Vec<u8>) -> Vec<u8> {
+    let end = file.len() - 4
+    let crc = std.hash.crc32(file[0..end])
+    std.bytes.store_u32_le_slice(mut file, end, crc)
+    file
+}
+
+priv fn with_byte(file: [u8], at: u64, b: u8) -> Vec<u8> {
+    let out = file.to_vec()
+    out[at] = b
+    out
+}
+
+/// A file as ours, around any picture.
+priv fn around(picture: [u8], opaque: bool, w: u32, h: u32) -> Vec<u8> {
+    let file: Vec<u8> = []
+    file.push_bytes(b"NKTH")
+    file.push_bytes(if opaque { [1, 1, 1, 0] } else { [1, 2, 0, 0] })
+    for n in [w, h, w, h] { file.push_u32_le(n) }
+    file.push_bytes(picture)
+    file.push_u32_le(0)
+    sealed(move file)
+}
+
+test "a photo's thumbnail is kept as a small JPEG" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cache = ThumbDiskCache.new("${temp.path()}/.canvas-data")
+        let (key, px) = (image_key(1), photo_pixels(320, 213))
+        assert cache.get(key) is .None
+        assert cache.put(key, 6000, 4000, 320, 213, true, px)
+
+        let file = std.sys.Fs.read("${temp.path()}/.canvas-data/thumbs/${key.hash}.nkth")?
+        assert file[0..8].eq([78, 75, 84, 72, 1, 1, 1, 0]) && pix.is_jpeg(file[24..])
+        assert file.len() < 15_000
+
+        let .Some(t) = cache.get(key) else { assert false; return }
+        assert t.opaque && [t.orig_w, t.orig_h, t.w, t.h] == [6000, 4000, 320, 213]
+        assert t.rgba.len() == px.len()
+        let worst: i32 = 0
+        for i in 0..px.len() { worst = std.num.max(worst, (px[i].to_i32() - t.rgba[i].to_i32()).abs()) }
+        assert worst <= 12
+        for i in 0..px.len() / 4 { assert t.rgba[4 * i + 3] == 255 }
+
+        // Graphics cards want blue first.
+        let (red, blue) = (t.rgba[0], t.rgba[2])
+        let bgra = t.into_bgra()
+        assert bgra.len() == px.len() && bgra[0] == blue && bgra[2] == red
+    }
+}
+
+test "a thumbnail with clear parts comes back byte for byte" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cache = ThumbDiskCache.new(temp.path())
+        for (w, h) in [(97u32, 61u32), (1, 1), (1, 320), (320, 1)] {
+            let (key, px) = (image_key(w.to_u64()), clear_pixels(w, h))
+            assert cache.put(key, w * 4, h * 4, w, h, false, px)
+            let file = std.sys.Fs.read(cache.file(key))?
+            assert file[5] == THUMB_PNG && file[6] == 0 && pix.is_png(file[24..])
+            let .Some(t) = cache.get(key) else { assert false; return }
+            assert !t.opaque && [t.orig_w, t.orig_h, t.w, t.h] == [w * 4, h * 4, w, h]
+            assert t.rgba == px
+        }
+    }
+}
+
+test "a file or an artboard that changed has another thumbnail" {
+    let keys = [
+        ThumbKey.for_image("/a.png", 10, 20, 320),
+        ThumbKey.for_image("/b.png", 10, 20, 320),
+        ThumbKey.for_image("/a.png", 11, 20, 320),
+        ThumbKey.for_image("/a.png", 10, 21, 320),
+        ThumbKey.for_image("/a.png", 10, 0 - 20, 320),
+        ThumbKey.for_image("/a.png", 10, 20, 248),
+        ThumbKey.for_artboard("/a.html", "r1", [1920, 1080], 320),
+        ThumbKey.for_artboard("/b.html", "r1", [1920, 1080], 320),
+        ThumbKey.for_artboard("/a.html", "r2", [1920, 1080], 320),
+        ThumbKey.for_artboard("/a.html", "r1", [1080, 1920], 320),
+        ThumbKey.for_artboard("/a.html", "r1", [1920, 1080], 248),
+        // A line break in a name does not make two the same.
+        ThumbKey.for_artboard("/a", "r\n/b", [1, 1], 320),
+        ThumbKey.for_artboard("/b\n/a", "r", [1, 1], 320),
+    ]
+    let seen: Set<str> = Set.new()
+    for key in keys {
+        assert is_thumb_name("${key.hash}.nkth")
+        assert seen.insert(key.hash.clone())
+    }
+    assert ThumbKey.for_image("/a.png", 10, 20, 320) == keys[0]
+    // Files of the last start are found by the next one.
+    assert keys[0].hash == watcher.sha256_hex(std.bytes.of_str("image\n10\n20\n320\n/a.png"))[..32]
+
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cache = ThumbDiskCache.new(temp.path())
+        assert cache.put(keys[0], 9, 9, 3, 3, true, photo_pixels(3, 3))
+        assert cache.get(keys[0]) is .Some(_)
+        for key in keys[1..] { assert cache.get(key) is .None }
+    }
+}
+
+test "a damaged file is no thumbnail" {
+    for opaque in [true, false] {
+        let .Some(file) = thumb_file(90, 60, 30, 20, opaque, clear_pixels(30, 20)) else { assert false; return }
+        assert read_thumb(file) is .Some(_)
+        for n in 0..file.len() { assert read_thumb(file[0..n]) is .None }
+        for i in 0..file.len() { assert read_thumb(with_byte(file, i, file[i] ^ 0x41)) is .None }
+        let longer = file.clone()
+        longer.push(0)
+        assert read_thumb(longer) is .None
+    }
+}
+
+test "a file made to do harm is no thumbnail" {
+    let .Some(jpeg) = thumb_file(90, 60, 30, 20, true, photo_pixels(30, 20)) else { assert false; return }
+    let .Some(png) = thumb_file(90, 60, 30, 20, false, clear_pixels(30, 20)) else { assert false; return }
+    assert read_thumb(sealed(jpeg.clone())) is .Some(_)
+    // Another magic, version, codec, flag; a codec that is not what the flags say.
+    let marks: [(u64, u8); 9] = [(0, 'X'), (4, 0), (4, 2), (5, 0), (5, 2), (5, 3), (6, 0), (6, 3), (7, 1)]
+    for (at, b) in marks { assert read_thumb(sealed(with_byte(jpeg, at, b))) is .None }
+    assert read_thumb(sealed(with_byte(with_byte(png, 5, 1), 6, 1))) is .None
+    // Sizes of nothing, of everything, and others than the picture has.
+    for at in [8u64, 12, 16, 20] {
+        for n in [0u32, 31, 2049, 1 << 20, 0x7fff_ffff, 0xffff_ffff] {
+            if at < 16 && n > 0 && n <= THUMB_MOST_ORIG { continue }
+            for whole in [jpeg.clone(), png.clone()] {
+                let file = whole.clone()
+                std.bytes.store_u32_le_slice(mut file, at, n)
+                assert read_thumb(sealed(move file)) is .None
+            }
+        }
+    }
+    // A picture larger than its file says, one that is none, and one with many scans.
+    let large = pix.jpeg_of_rgba(400, 300, photo_pixels(400, 300), 85, .Quarter) ?? []
+    assert read_thumb(around(large, true, 400, 300)) is .Some(_)
+    assert read_thumb(around(large, true, 40, 30)) is .None
+    assert read_thumb(around(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>"), false, 30, 20)) is .None
+    let scan: u64 = 2
+    while !(large[scan] == 0xff && large[scan + 1] == 0xda) { scan += 1 }
+    let many = large[0..large.len() - 2].to_vec()
+    for _ in 0..50u32 { many.push_bytes(large[scan..large.len() - 2]) }
+    many.push_bytes([0xff, 0xd9])
+    assert read_thumb(around(many, true, 400, 300)) is .None
+    // Noise behind a good head comes to an end, whatever it is taken for.
+    let seed: u32 = 1
+    for file in [jpeg.clone(), png.clone()] {
+        for _ in 0..200u32 {
+            let bad = file.clone()
+            for _ in 0..8u32 {
+                seed = std.u32.wrapping_add(std.u32.wrapping_mul(seed, 1664525), 1013904223)
+                bad[THUMB_HEAD + (seed >> 8).to_u64() % (bad.len() - THUMB_HEAD - 4)] = (seed & 255).to_u8()
+            }
+            if read_thumb(sealed(move bad)) is .Some(t) { assert t.rgba.len() == 30 * 20 * 4 }
+        }
+    }
+}
+
+test "a bad file is deleted and made again, and one that cannot be kept does no harm" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cache = ThumbDiskCache.new(temp.path())
+        let (key, px) = (image_key(1), photo_pixels(8, 8))
+        let path = cache.file(key)
+        std.sys.Fs.make_dir_all(cache.dir)?
+        for bad in [std.bytes.of_str(""), std.bytes.of_str("NKTH"), Vec.filled(THUMB_MOST_BYTES + 1, 0u8)] {
+            std.sys.Fs.write(path, bad)?
+            assert cache.get(key) is .None
+            assert !std.sys.Fs.exists(path)?
+        }
+        assert cache.put(key, 8, 8, 8, 8, true, px) && cache.get(key) is .Some(_)
+
+        // A link is not followed, neither to read nor to write.
+        let outside = "${temp.path()}/outside"
+        std.sys.Fs.rename(path, outside)?
+        let before = std.sys.Fs.read(outside)?
+        std.sys.Fs.symlink(outside, path)?
+        assert cache.get(key) is .None
+        assert cache.put(key, 8, 8, 8, 8, false, px) && cache.get(key) is .Some(_)
+        assert std.sys.Fs.read(outside)? == before
+
+        // Sizes that do not fit the pixels, or no thumbnail.
+        assert !cache.put(key, 8, 8, 8, 9, true, px)
+        assert !cache.put(key, 8, 8, 0, 8, true, [])
+        assert !cache.put(key, 0, 8, 8, 8, true, px)
+        assert !cache.put(key, 4096, 1, 4096, 1, true, photo_pixels(4096, 1))
+        // Nowhere to write.
+        let blocked = ThumbDiskCache.new(outside)
+        assert !blocked.put(key, 8, 8, 8, 8, true, px)
+        assert blocked.get(key) is .None && blocked.prune(0) == 0
+    }
+}
+
+test "threads that write the same thumbnail do not see half of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        assert ThumbDiskCache.new(dir).put(image_key(1), 160, 100, 160, 100, true, photo_pixels(160, 100))
+        scope {
+            let one = fork { rewrite(dir, true) }
+            let two = fork { rewrite(dir, false) }
+            let missed = rewrite(dir, true) + one.join_ok() + two.join_ok()
+            assert missed == 0
+        }
+        assert std.sys.Fs.list("$dir/thumbs")?.len() == 1
+    }
+}
+
+/// How often the thumbnail just written was not there to read.
+priv fn rewrite(dir: str, opaque: bool) -> u64 needs { std.sys.Fs } {
+    let (cache, px, missed) = (ThumbDiskCache.new(dir), photo_pixels(160, 100), 0u64)
+    for _ in 0..40u32 { if !cache.put(image_key(1), 160, 100, 160, 100, opaque, px) || cache.get(image_key(1)) is .None { missed += 1 } }
+    missed
+}
+
+test "the oldest thumbnails go when they take too much room" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cache = ThumbDiskCache.new(temp.path())
+        assert cache.prune(0) == 0
+        let px = photo_pixels(64, 64)
+        for i in 0..6u64 {
+            assert cache.put(image_key(i), 64, 64, 64, 64, true, px)
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        }
+        let each = std.sys.Fs.stat(cache.file(image_key(0)))?.len
+        // Neither ours, nor to be deleted.
+        std.sys.write_text("${cache.dir}/notes.txt", "mine")?
+        let unfinished = std.sys.AtomicFile.create(cache.file(image_key(9)), 0o644)?
+        defer std.sys.AtomicFile.abort(move unfinished)
+
+        assert cache.prune(each * 6) == 0
+        assert cache.prune(each * 4 + 1) == each * 2
+        for i in 0..6u64 { assert cache.get(image_key(i)).is_some() == (i >= 2) }
+        // Those that are not shown go before older ones that are.
+        let live: Set<str> = Set.new()
+        let _ = live.insert(image_key(2).hash.clone())
+        assert cache.prune_except(live, each * 2) == each * 2
+        for i in 0..6u64 { assert cache.get(image_key(i)).is_some() == (i == 2 || i == 5) }
+        assert cache.prune(0) == each * 2
+
+        let left = std.sys.Fs.list(cache.dir)?
+        assert left.len() == 2 && (is_thumb_temp(left[0].name) || is_thumb_temp(left[1].name))
+        assert std.sys.Fs.read_text("${cache.dir}/notes.txt")? == "mine"
+    }
+}
+
+test "what no card shows waits a week for an undo" {
+    let now: i64 = 1_800_000_000_000_000_000
+    let day: i64 = 86_400_000_000_000
+    let files = [
+        ThumbFile { name: "${image_key(0).hash}.nkth", temp: false, len: 10, changed_ns: now - 30 * day },
+        ThumbFile { name: "${image_key(1).hash}.nkth", temp: false, len: 10, changed_ns: now - 8 * day },
+        ThumbFile { name: "${image_key(2).hash}.nkth", temp: false, len: 10, changed_ns: now - 6 * day },
+        ThumbFile { name: ".a.nkth.blood-tmp-1-1", temp: true, len: 10, changed_ns: now - day },
+        ThumbFile { name: ".a.nkth.blood-tmp-1-2", temp: true, len: 10, changed_ns: now - 1_000_000_000 },
+        // Times and sizes only a made-up file has.
+        ThumbFile { name: "${image_key(3).hash}.nkth", temp: false, len: std.u64.MAX, changed_ns: std.i64.MIN },
+        ThumbFile { name: "${image_key(4).hash}.nkth", temp: false, len: 10, changed_ns: std.i64.MAX },
+    ]
+    let live: Set<str> = Set.new()
+    let _ = live.insert(image_key(0).hash.clone())
+    assert thumbs_to_drop(files, .Some(live.clone()), now, 1000) == [1, 3, 5]
+    assert thumbs_to_drop(files, .Some(live), now, 15) == [1, 3, 5, 2, 6]
+    assert thumbs_to_drop(files, .None, now, 1000) == [3, 5]
+    assert thumbs_to_drop(files, .None, now, 25) == [3, 5, 0, 1]
+}

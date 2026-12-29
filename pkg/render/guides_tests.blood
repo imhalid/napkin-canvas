@@ -1,0 +1,159 @@
+namespace render
+
+/// Guides over an empty board, in a window of 400 by 300.
+priv fn shot_of_guides(mut ui: Ui, theme: Theme, camera: model.Camera, guides: [SnapGuide]) -> Shot needs { sk.Lib } {
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 400.0, 300.0))
+    c.clear(theme.canvas_bg)
+    draw_snap_guides(mut c, mut ui, theme, camera, (400.0, 300.0), guides)
+    Shot { targets: [], px: shot.pixels_of_picture(c.finish(), ui.images, 400, 300), w: 400 }
+}
+
+test "guides are lines of one point with ticks at their ends" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            let guides: Vec<SnapGuide> = [
+                SnapGuide { axis: .Vertical, at: 50.0, from: 10.0, to: 100.0 },
+                SnapGuide { axis: .Horizontal, at: 120.0, from: 80.0, to: 150.0 },
+            ]
+            // On the screen: x 120 from 30 to 210, and y 250 from 180 to 320.
+            let s = shot_of_guides(mut ui, theme, at_camera(20.0, 10.0, 2.0), guides)
+            for y in [30u64, 31, 100, 209, 210] { assert s.close(120, y, theme.guide) }
+            assert s.close(120, 20, theme.canvas_bg) && s.close(122, 100, theme.canvas_bg) && s.close(120, 220, theme.canvas_bg)
+            assert s.close(118, 30, theme.guide) && s.close(122, 30, theme.guide) && s.close(118, 210, theme.guide)
+            assert s.close(126, 30, theme.canvas_bg) && s.close(118, 34, theme.canvas_bg)
+            for x in [180u64, 181, 250, 319, 320] { assert s.close(x, 250, theme.guide) }
+            assert s.close(180, 248, theme.guide) && s.close(180, 252, theme.guide) && s.close(320, 248, theme.guide)
+            assert s.close(250, 252, theme.canvas_bg) && s.close(330, 250, theme.canvas_bg)
+        }
+        ui.free()
+    }
+}
+
+test "files held over the board put a frame around it, and a pill says what a drop does" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            for count in [0u32, 1, 12] {
+                let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 400.0, 300.0))
+                c.clear(theme.canvas_bg)
+                draw_drop_hint(mut c, mut ui, theme, (400.0, 300.0), count)
+                let s = Shot { targets: [], px: shot.pixels_of_picture(c.finish(), ui.images, 400, 300), w: 400 }
+                assert s.close(2, 150, theme.canvas_bg) && s.close(6, 150, theme.canvas_bg) == (count == 0)
+                let ink: u64 = 0
+                for y in 60..94u64 { for x in 80..320u64 { if s.close(x, y, theme.text) { ink += 1 } } }
+                assert (ink > 50) == (count > 0)
+            }
+        }
+        ui.free()
+    }
+}
+
+test "a gap shows its size, on its line or beside a short one" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let flat = SnapGuide { axis: .Horizontal, at: 60.0, from: 20.0, to: 44.0, gap: .Some(24.0) }
+        let upright = SnapGuide { axis: .Vertical, at: 60.0, from: 20.0, to: 44.0, gap: .Some(23.6) }
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            // The line is at 130, from 60 to 108: the pill lies around the middle of it, over the text.
+            let near = at_camera(20.0, 10.0, 2.0)
+            let s = shot_of_guides(mut ui, theme, near, [flat])
+            assert s.close(84, 124, theme.guide) && s.close(84, 137, theme.guide) && s.close(62, 124, theme.canvas_bg)
+            assert shot_of_guides(mut ui, theme, near, [SnapGuide { gap: .None, ..flat }]).close(84, 124, theme.canvas_bg)
+            let s = shot_of_guides(mut ui, theme, near, [upright])
+            assert s.close(140, 68, theme.guide) && s.close(140, 81, theme.guide)
+            // At a quarter of the size the lines are 6 points long.
+            let far = at_camera(20.0, 10.0, 0.25)
+            let s = shot_of_guides(mut ui, theme, far, [flat])
+            assert s.close(27, 25, theme.guide) && s.close(28, 33, theme.guide) && s.close(28, 46, theme.guide)
+            let s = shot_of_guides(mut ui, theme, far, [upright])
+            assert s.close(35, 17, theme.guide) && s.close(51, 11, theme.guide) && s.close(51, 24, theme.guide)
+        }
+        ui.free()
+    }
+}
+
+test "guides that end or lie outside of the window" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let theme = Theme.LIGHT
+        let camera = at_camera(0.0, 0.0, 1.0)
+        let long = shot_of_guides(mut ui, theme, camera, [SnapGuide { axis: .Horizontal, at: 150.0, from: -1.0e12, to: 1.0e12, gap: .Some(5.0) }])
+        assert long.close(0, 150, theme.guide) && long.close(399, 150, theme.guide) && long.close(200, 144, theme.guide)
+        assert long.close(0, 152, theme.canvas_bg) && long.close(399, 148, theme.canvas_bg)
+        let blank = shot_of_guides(mut ui, theme, camera, [])
+        let unseen: Vec<SnapGuide> = [
+            SnapGuide { axis: .Horizontal, at: 900.0, from: 0.0, to: 100.0 },
+            SnapGuide { axis: .Vertical, at: -30.0, from: 0.0, to: 100.0, gap: .Some(100.0) },
+            SnapGuide { axis: .Vertical, at: 200.0, from: 400.0, to: 900.0, gap: .Some(500.0) },
+            SnapGuide { axis: .Vertical, at: 200.0, from: 100.0, to: 100.0, gap: .Some(0.0) },
+            SnapGuide { axis: .Vertical, at: std.f64.NAN, from: 0.0, to: 100.0 },
+            SnapGuide { axis: .Horizontal, at: 100.0, from: 0.0, to: std.f64.INFINITY, gap: .Some(std.f64.NAN) },
+        ]
+        assert shot_of_guides(mut ui, theme, camera, unseen).px == blank.px
+        ui.free()
+    }
+}
+
+/// The targets of the menu as it is drawn.
+priv fn card_menu_targets(mut ui: Ui, theme: Theme, viewport: (f32, f32), menu: CardMenu) -> Vec<HudHitTarget> needs { sk.Lib } {
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, viewport.0, viewport.1))
+    let targets: Vec<HudHitTarget> = []
+    draw_card_context_menu(mut c, mut ui, theme, viewport, menu, mut targets)
+    let _ = shot.pixels_of_picture(c.finish(), ui.images, viewport.0.to_i32(), viewport.1.to_i32())
+    targets
+}
+
+/// The rows from top to bottom, without what the ids of all begin with.
+priv fn card_menu_order(targets: [HudHitTarget]) -> str {
+    let out: str = ""
+    for t in targets {
+        if t.id == CARD_MENU { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(t.id.replace("card-menu:", ""))
+    }
+    out
+}
+
+test "the menu has only what can be done with the cards" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            let artboard = CardMenu { at: (100.0, 50.0), selected_count: 1, can_copy_png: true, has_file: true, hovered: .Some("card-menu:delete") }
+            let targets = card_menu_targets(mut ui, theme, (1280.0, 800.0), artboard)
+            assert card_menu_order(targets) == "duplicate copy copy-png front back reveal copy-path delete"
+            // Where it was asked for.
+            let panel = find_target(targets, CARD_MENU)
+            assert panel.x == 100.0 && panel.y == 50.0
+            let note = CardMenu { at: (100.0, 50.0), selected_count: 1, can_copy_png: false, has_file: false }
+            assert card_menu_order(card_menu_targets(mut ui, theme, (1280.0, 800.0), note)) == "duplicate copy front back delete"
+            let several = CardMenu { at: (100.0, 50.0), selected_count: 3, can_copy_png: false, has_file: false }
+            assert card_menu_order(card_menu_targets(mut ui, theme, (1280.0, 800.0), several)) == "duplicate copy front back tidy align-left align-top delete"
+        }
+        ui.free()
+    }
+}
+
+test "the menu of a card stays in the window, with every row in it" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        for (count, has_file) in [(1u64, false), (1u64, true), (4u64, true)] {
+            for viewport in [(400.0f32, 300.0f32), (1280.0f32, 800.0f32)] {
+                let (vw, vh) = viewport
+                let window = model.Rect.new(8.0, 8.0, vw.to_f64() - 16.0, vh.to_f64() - 16.0)
+                for at in [(vw - 10.0, vh - 10.0), (0.0f32, 0.0f32), (vw / 2.0, vh - 1.0)] {
+                    let menu = CardMenu { at, selected_count: count, can_copy_png: has_file, has_file }
+                    let targets = card_menu_targets(mut ui, Theme.LIGHT, viewport, menu)
+                    let panel = find_target(targets, CARD_MENU)
+                    assert is_inside(panel, window)
+                    for t in targets {
+                        assert is_inside(t.rect, panel) && t.rect.h >= 18.0
+                        // The background lies under the rows.
+                        if t.id != CARD_MENU { assert hit_id(targets, t.rect.center()) == t.id }
+                    }
+                }
+            }
+        }
+        ui.free()
+    }
+}

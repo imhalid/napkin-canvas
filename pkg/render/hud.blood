@@ -1,6 +1,6 @@
-/// The toolbar and panels, in screen space: project pill and the board menu under it, live agent
-/// strip with PDF, theme and FPS, the floating tool bar, zoom pill and minimap, the element
-/// inspector in Artboard Edit mode, and the toast or latest-broadcast pill.
+/// The toolbar and panels, in screen space: live agent strip with PDF, theme and FPS, the floating
+/// tool bar, zoom pill and minimap, the element inspector and the way out in Artboard Edit mode, and
+/// the toast or latest-broadcast pill.
 ///
 /// `hud_layout` gives the fixed button rects for a viewport so the app can hit-test without
 /// drawing; `draw_hud` draws everything and returns every hit target of that frame (including
@@ -18,19 +18,9 @@ pub const HUD_PDF_SCOPE_SELECTED: str = "pdf-menu:scope-selected"
 pub const HUD_PDF_MODE_ORIGINAL: str = "pdf-menu:original"
 pub const HUD_PDF_MODE_LOSSLESS: str = "pdf-menu:lossless"
 pub const HUD_PDF_MODE_SHARE: str = "pdf-menu:share"
-/// The project pill; clicking it opens the board menu.
-pub const HUD_BOARDS: str = "boards"
-/// The board menu's background (swallows clicks that miss its buttons).
-pub const HUD_BOARDS_MENU: str = "boards-menu"
-pub const HUD_BOARDS_REVEAL: str = "boards-menu:reveal"
-pub const HUD_BOARDS_COPY: str = "boards-menu:copy"
-/// The way back to the home screen, at the top of the board menu.
-pub const HUD_BOARDS_HOME: str = "boards-menu:home"
-/// Prefix of another board's row in the board menu (`boards-menu:open:2`).
-pub const HUD_BOARDS_OPEN_PREFIX: str = "boards-menu:open:"
-/// Most other boards the board menu lists.
-pub const HUD_BOARDS_ROWS: u64 = 6
 pub const HUD_THEME_TOGGLE: str = "theme-toggle"
+/// The pill that offers a newer version of the app.
+pub const HUD_UPDATE: str = "update"
 pub const HUD_ZOOM_OUT: str = "zoom-out"
 /// The zoom percentage label; clicking it resets to 100%.
 pub const HUD_ZOOM_RESET: str = "zoom-reset"
@@ -38,7 +28,7 @@ pub const HUD_ZOOM_IN: str = "zoom-in"
 pub const HUD_ZOOM_FIT: str = "zoom-fit"
 /// The whole minimap; map a click with `minimap_projection`.
 pub const HUD_MINIMAP: str = "minimap"
-/// The `Edit Artboard · Esc to exit` mode pill.
+/// The `Editing artboard · Esc to exit` pill.
 pub const HUD_EXIT_EDIT: str = "exit-edit"
 /// The inspector panel background (swallows clicks that miss its buttons).
 pub const HUD_INSPECTOR: str = "inspector"
@@ -187,7 +177,7 @@ priv fn is_finite_card(card: model.Card) -> bool {
 pub fn draw_hud(mut c: gfx.Canvas, state: SceneState, mut ui: Ui) -> Vec<HudHitTarget> needs { sk.Lib } {
     let h: Hud = Hud { s: state, theme: state.theme, l: Layout.new(state.viewport) }
     let targets: Vec<HudHitTarget> = Vec.with_capacity(48)
-    draw_project_pill(h, mut c, mut ui, mut targets)
+    if state.active_artboard() is .Some(_) { draw_edit_pill(h, mut c, mut ui, mut targets) }
     draw_top_right(h, mut c, mut ui, mut targets)
     draw_toast(h, mut c, mut ui, mut targets)
     draw_toolbar(h, mut c, mut ui, mut targets)
@@ -196,7 +186,6 @@ pub fn draw_hud(mut c: gfx.Canvas, state: SceneState, mut ui: Ui) -> Vec<HudHitT
     draw_minimap(h, mut c, mut targets)
     if state.selected_element is .Some(element) { draw_inspector(h, mut c, mut ui, element, mut targets) }
     if state.pdf_menu_open { draw_pdf_menu(h, mut c, mut ui, mut targets) }
-    if state.boards_menu is .Some(menu) { draw_boards_menu(h, mut c, mut ui, menu, mut targets) }
     targets
 }
 
@@ -336,10 +325,10 @@ priv fn draw_logo(mut c: gfx.Canvas, theme: Theme, x: f32, y: f32, size: f32) ne
     c.draw_path(mark, round_stroke(marker, 1.7 * k))
 }
 
-/// A keyboard shortcut as macOS writes it (`⌘O`), or spelled out when the UI font has no glyph
-/// for the key.
+/// A keyboard shortcut as the system writes it: `⌘O` on macOS, spelled out when the UI font has no glyph
+/// for the key, and `Ctrl+O` on Linux.
 priv fn command_key(ui: Ui, key: view str) -> str needs { sk.Lib } {
-    if typeface_covers(ui, ui_typeface(ui, false), "⌘") { "⌘$key" } else { "Cmd+$key" }
+    if std.os.target() is .Linux { "Ctrl+$key" } else if typeface_covers(ui, ui_typeface(ui, false), "⌘") { "⌘$key" } else { "Cmd+$key" }
 }
 
 priv struct Hud {
@@ -371,45 +360,14 @@ priv fn draw_button(h: Hud, mut c: gfx.Canvas, mut ui: Ui, r: SkRect, label: vie
 
 // ---- top left
 
-priv fn draw_project_pill(h: Hud, mut c: gfx.Canvas, mut ui: Ui, mut targets: Vec<HudHitTarget>) needs { sk.Lib } {
-    let theme: Theme = h.theme
-    let m: f32 = HUD_MARGIN
-    let bold: sk.Font = ui_font(ui, 12.5, .Bold)
-    let small: sk.Font = ui_font(ui, 12.0, .Regular)
-    let mode_font: sk.Font = ui_font(ui, 11.5, .Medium)
-    let editing: bool = h.s.active_artboard() is .Some(_)
-    let count: u64 = h.s.artboard_count()
-    let count_text: str = if count == 1 { "1 artboard" } else { "$count artboards" }
-    let mode_text: str = if editing { "Edit Artboard · Esc to exit" } else { "Board" }
-    let mode_w: f32 = text_width(mut ui, mode_font, mode_text) + 20.0
-    let max_w: f32 = std.f32.min(std.f32.max(h.l.export_pdf.l - m - 24.0 - 200.0, 160.0), h.l.viewport.0 - m * 2.0)
-    let chevron_w: f32 = 14.0
-    let count_w: f32 = text_width(mut ui, small, count_text)
-    let fixed: f32 = 10.0 + 18.0 + 8.0 + chevron_w + 10.0 + count_w + 10.0 + mode_w + 4.0
-    let whole: view str = if is_blank(h.s.project_name) { "Untitled board" } else { h.s.project_name }
-    let name: str = ellipsize(mut ui, bold, whole, std.f32.max(max_w - fixed, 40.0))
-    let name_w: f32 = text_width(mut ui, bold, name)
-    let r: SkRect = SkRect.xywh(m, m, fixed + name_w, BAR_H)
-    draw_panel(mut c, theme, r, BAR_H / 2.0)
-    targets.push(hit(HUD_BOARDS, r))
-    let cy: f32 = r.cy()
+priv const EDIT_PILL_W: f32 = 196.0
 
-    draw_logo(mut c, theme, r.l + 10.0, cy - 9.0, 18.0)
-    let x: f32 = r.l + 10.0 + 18.0 + 8.0
-    put_text(mut c, mut ui, bold, name, x, cy, theme.text)
-    x += name_w
-    // A chevron: the name opens the board menu, and it points up while that is open.
-    let tip: f32 = x + 8.0
-    let rise: f32 = if h.s.boards_menu is .Some(_) { -2.0 } else { 2.0 }
-    let chevron: gfx.Path = poly([tip - 3.5, cy - rise + 0.5, tip, cy + rise + 0.5, tip + 3.5, cy - rise + 0.5], false)
-    c.draw_path(chevron, round_stroke(theme.text_muted, 1.5))
-    x += chevron_w + 10.0
-    put_text(mut c, mut ui, small, count_text, x, cy, theme.text_muted)
-    x += count_w + 10.0
-    let pill: SkRect = SkRect.xywh(x, cy - 11.0, mode_w, 22.0)
-    draw_pill(mut c, pill, if editing { theme.accent } else { theme.text_muted.fade(0.12) }, .None)
-    put_text(mut c, mut ui, mode_font, mode_text, pill.l + 10.0, cy, if editing { PURE_WHITE } else { theme.text_muted })
-    if editing { targets.push(hit(HUD_EXIT_EDIT, pill)) }
+/// Says that an artboard is being edited, and is the way out.
+priv fn draw_edit_pill(h: Hud, mut c: gfx.Canvas, mut ui: Ui, mut targets: Vec<HudHitTarget>) needs { sk.Lib } {
+    let r: SkRect = SkRect.xywh(HUD_MARGIN, HUD_MARGIN, EDIT_PILL_W, BAR_H)
+    draw_pill(mut c, r, h.theme.accent, .None)
+    put_centered(mut c, mut ui, ui_font(ui, 12.0, .Medium), "Editing artboard · Esc to exit", r.cx(), r.cy(), PURE_WHITE)
+    targets.push(hit(HUD_EXIT_EDIT, r))
 }
 
 // ---- top right
@@ -423,11 +381,13 @@ priv fn draw_top_right(h: Hud, mut c: gfx.Canvas, mut ui: Ui, mut targets: Vec<H
 
     let fps: f32 = h.s.fps
     let running: bool = fps.is_finite() && fps > 0.0
+    // Sixty are all there is on one screen, and half on another.
+    let share: f32 = fps / std.f32.max(h.s.screen_fps, 1.0)
     let fps_color: gfx.Color = if !running {
-        theme.text_muted.fade(0.55)
-    } else if fps >= 100.0 {
+        LIVE_GREEN.fade(0.55)
+    } else if share >= 0.8 {
         LIVE_GREEN
-    } else if fps >= 55.0 {
+    } else if share >= 0.45 {
         AMBER
     } else {
         theme.danger
@@ -435,7 +395,7 @@ priv fn draw_top_right(h: Hud, mut c: gfx.Canvas, mut ui: Ui, mut targets: Vec<H
     let badge: SkRect = h.l.fps.inset(0.0, 5.0)
     draw_pill(mut c, badge, theme.hud_bg.fade(0.85), .Some(theme.hud_border))
     let mono: sk.Font = mono_font(ui, 10.5)
-    let label: str = if running { "${fps.round().to_i64()} fps" } else { "— fps" }
+    let label: str = if running { "${fps.round().to_i64()} fps" } else { "Idle" }
     c.draw_circle(badge.l + 9.0, cy, 2.5, gfx.Paint.fill(fps_color))
     let tw: f32 = text_width(mut ui, mono, label)
     put_text(mut c, mut ui, mono, label, badge.l + 15.0 + (badge.width() - 19.0 - tw) / 2.0, cy, theme.text_muted)
@@ -448,11 +408,28 @@ priv fn draw_top_right(h: Hud, mut c: gfx.Canvas, mut ui: Ui, mut targets: Vec<H
     targets.push(hit(HUD_THEME_TOGGLE, h.l.theme_toggle))
     draw_button(h, mut c, mut ui, h.l.export_pdf, "PDF", .Page)
     targets.push(hit(HUD_EXPORT_PDF, h.l.export_pdf))
-    draw_agent_strip(h, mut c, mut ui, cy, mut targets)
+    let free_from: f32 = HUD_MARGIN + if h.s.active_artboard() is .Some(_) { EDIT_PILL_W + 12.0 } else { 0.0 }
+    let right: f32 = h.l.export_pdf.l - 10.0
+    if h.s.update is .Some(label) { right = draw_update_pill(mut c, mut ui, theme, label, HUD_UPDATE, free_from, right, cy, mut targets) }
+    draw_agent_strip(h, mut c, mut ui, free_from, right, cy, mut targets)
 }
 
-/// The pill that counts live agents, and their avatars overlapping to its left.
-priv fn draw_agent_strip(h: Hud, mut c: gfx.Canvas, mut ui: Ui, cy: f32, mut targets: Vec<HudHitTarget>) needs { sk.Lib } {
+/// The quiet pill that offers a newer version, up to `right`; left out where it would begin before
+/// `free_from`. Returns how far what is left of it may reach.
+priv fn draw_update_pill(mut c: gfx.Canvas, mut ui: Ui, theme: Theme, label: view str, id: str, free_from: f32, right: f32, cy: f32, mut targets: Vec<HudHitTarget>) -> f32 needs { sk.Lib } {
+    let font: sk.Font = ui_font(ui, 11.5, .Medium)
+    let w: f32 = text_width(mut ui, font, label) + 29.0
+    let pill: SkRect = SkRect.xywh(right - w, cy - 12.0, w, 24.0)
+    if pill.l < free_from { return right }
+    draw_pill(mut c, pill, theme.hud_bg, .Some(theme.hud_border))
+    c.draw_circle(pill.l + 11.0, cy, 3.5, gfx.Paint.fill(theme.accent))
+    put_text(mut c, mut ui, font, label, pill.l + 19.0, cy, theme.text)
+    targets.push(hit(id, pill))
+    pill.l - 8.0
+}
+
+/// The pill that counts live agents, up to `right`, and their avatars overlapping to its left.
+priv fn draw_agent_strip(h: Hud, mut c: gfx.Canvas, mut ui: Ui, free_from: f32, right: f32, cy: f32, mut targets: Vec<HudHitTarget>) needs { sk.Lib } {
     let theme: Theme = h.theme
     let n: u64 = h.s.agents.len()
     let busy: bool = false
@@ -462,9 +439,8 @@ priv fn draw_agent_strip(h: Hud, mut c: gfx.Canvas, mut ui: Ui, cy: f32, mut tar
     let font: sk.Font = ui_font(ui, 11.5, .Medium)
     let count_text: str = "$n live"
     let w: f32 = text_width(mut ui, font, count_text) + 26.0
-    let pill: SkRect = SkRect.xywh(h.l.export_pdf.l - 10.0 - w, cy - 12.0, w, 24.0)
-    let project_right: f32 = HUD_MARGIN + 220.0
-    if pill.l < project_right { return }
+    let pill: SkRect = SkRect.xywh(right - w, cy - 12.0, w, 24.0)
+    if pill.l < free_from { return }
     draw_pill(mut c, pill, theme.hud_bg, .Some(theme.hud_border))
     c.draw_circle(pill.l + 11.0, cy, 3.5, gfx.Paint.fill(if busy { LIVE_GREEN } else { theme.text_muted.fade(0.6) }))
     put_text(mut c, mut ui, font, count_text, pill.l + 19.0, cy, theme.text)
@@ -472,14 +448,14 @@ priv fn draw_agent_strip(h: Hud, mut c: gfx.Canvas, mut ui: Ui, cy: f32, mut tar
     let radius: f32 = 13.0
     let shown: u64 = std.num.min(n, 5)
     let x: f32 = pill.l - 8.0 - radius
-    if n > shown && x - radius > project_right {
+    if n > shown && x - radius > free_from {
         c.draw_circle(x, cy, radius + 1.5, gfx.Paint.fill(theme.hud_bg))
         c.draw_circle(x, cy, radius, gfx.Paint.fill(theme.text_muted.fade(0.25)))
         put_centered(mut c, mut ui, ui_font(ui, 10.5, .Bold), "+${n - shown}", x, cy, theme.text)
         x -= 21.0
     }
     for back in 0..shown {
-        if x - radius < project_right { return }
+        if x - radius < free_from { return }
         let agent: view model.AgentPresence = h.s.agents[shown - 1 - back]
         let color: gfx.Color = h.s.agent_color_of(agent.name)
         if !(agent.status is .Idle) { c.draw_circle(x, cy, radius + 3.0, gfx.Paint.stroke(color.fade(0.6), 1.5)) }
@@ -771,110 +747,6 @@ priv fn draw_scope(h: Hud, mut c: gfx.Canvas, mut ui: Ui, r: SkRect, label: view
     let border: gfx.Color = h.theme.hud_border
     if active { put_box(mut c, r, 6.0, accent.fade(0.16), accent) } else { put_box(mut c, r, 6.0, border.fade(0.25), border) }
     put_centered(mut c, mut ui, ui_font(ui, 11.0, .Medium), label, r.cx(), r.cy(), if active { accent } else { h.theme.text })
-}
-
-// ---- board menu
-
-priv fn draw_boards_menu(h: Hud, mut c: gfx.Canvas, mut ui: Ui, menu: BoardsMenu, mut targets: Vec<HudHitTarget>) needs { sk.Lib } {
-    let theme: Theme = h.theme
-    let pad: f32 = 12.0
-    let w: f32 = std.f32.max(std.f32.min(380.0, h.l.viewport.0 - HUD_MARGIN * 2.0), 220.0)
-    let inner_w: f32 = w - pad * 2.0
-    let row_h: f32 = 46.0
-    let row_gap: f32 = 4.0
-    let y0: f32 = HUD_MARGIN + BAR_H + 8.0
-    // Everything but the rows, then as many rows as the window has room for.
-    let home_h: f32 = 32.0 + 12.0
-    let here_h: f32 = 20.0 + 18.0 + 18.0 + 8.0 + 26.0
-    let fixed_h: f32 = pad + home_h + here_h + 12.0 + 10.0 + 22.0 + 18.0 + pad - 4.0
-    let room: f32 = h.l.viewport.1 - HUD_MARGIN - y0
-    let fit: u64 = std.f32.max(((room - fixed_h) / (row_h + row_gap)).floor(), 0.0).to_u64()
-    let rows: u64 = std.num.min(std.num.min(menu.others.len(), HUD_BOARDS_ROWS), fit)
-    let height: f32 = std.f32.min(fixed_h + (row_h + row_gap) * rows.to_f32(), std.f32.max(room, 0.0))
-
-    let panel: SkRect = SkRect.xywh(HUD_MARGIN, y0, w, height)
-    draw_panel(mut c, theme, panel, 12.0)
-    targets.push(hit(HUD_BOARDS_MENU, panel))
-    c.save()
-    clip_round(mut c, panel, 12.0)
-    let muted: gfx.Color = theme.text_muted
-    let border: gfx.Color = theme.hud_border
-    let label_font: sk.Font = ui_font(ui, 11.0, .Medium)
-    let path_font: sk.Font = ui_font(ui, 12.0, .Regular)
-    let small: sk.Font = ui_font(ui, 10.5, .Regular)
-    let title_font: sk.Font = ui_font(ui, 12.0, .Medium)
-    let x: f32 = HUD_MARGIN + pad
-    let y: f32 = y0 + pad
-
-    // Back to every board.
-    let home: SkRect = SkRect.xywh(x, y, inner_w, 32.0)
-    put_box(mut c, home, 8.0, border.fade(0.25), border)
-    let chevron: gfx.Path = poly(
-        [home.l + 14.5, home.cy() - 4.0, home.l + 10.5, home.cy(), home.l + 14.5, home.cy() + 4.0],
-        false,
-    )
-    c.draw_path(chevron, round_stroke(theme.text, 1.5))
-    put_text(mut c, mut ui, title_font, "All boards", home.l + 24.0, home.cy(), theme.text)
-    let key: str = command_key(ui, "O")
-    let width: f32 = text_width(mut ui, label_font, key)
-    put_text(mut c, mut ui, label_font, key, home.r - 10.0 - width, home.cy(), muted)
-    targets.push(hit(HUD_BOARDS_HOME, home))
-    y += home_h
-
-    // Where this board is saved.
-    put_text(mut c, mut ui, label_font, "THIS BOARD IS SAVED IN", x, y + 8.0, muted)
-    y += 20.0
-    let folder: str = ellipsize_start(mut ui, path_font, menu.folder, inner_w)
-    put_text(mut c, mut ui, path_font, folder, x, y + 8.0, theme.text)
-    y += 18.0
-    let shown: str = ellipsize(mut ui, small, "Agents connect to ${menu.server}", inner_w)
-    put_text(mut c, mut ui, small, shown, x, y + 8.0, muted)
-    y += 18.0 + 8.0
-    let reveal: str = if std.os.target() is .MacOs { "Show in Finder" } else { "Show folder" }
-    let labels: [str; 2] = [reveal, "Copy path"]
-    let ids: [str; 2] = [HUD_BOARDS_REVEAL, HUD_BOARDS_COPY]
-    let bx: f32 = x
-    for i in 0..2u64 {
-        let bw: f32 = text_width(mut ui, label_font, labels[i]) + 22.0
-        let r: SkRect = SkRect.xywh(bx, y, bw, 26.0)
-        put_box(mut c, r, 7.0, border.fade(0.25), border)
-        put_text(mut c, mut ui, label_font, labels[i], r.l + 11.0, r.cy(), theme.text)
-        targets.push(hit(ids[i], r))
-        bx += bw + 6.0
-    }
-    y += 26.0 + 12.0
-    c.draw_line(x, y, x + inner_w, y, gfx.Paint.stroke(border, 1.0))
-    y += 10.0
-
-    // The other boards.
-    put_text(mut c, mut ui, label_font, "OTHER BOARDS", x, y + 8.0, muted)
-    y += 22.0
-    for i in 0..rows {
-        let row: view BoardsMenuRow = menu.others[i]
-        let r: SkRect = SkRect.xywh(x, y, inner_w, row_h)
-        put_box(mut c, r, 8.0, border.fade(0.18), border)
-        let detail: str = ellipsize(mut ui, small, row.detail, inner_w * 0.6)
-        let detail_w: f32 = text_width(mut ui, small, detail)
-        draw_text(mut c, mut ui, small, detail, r.r - 10.0 - detail_w, r.t + 18.0, gfx.Paint.fill(muted))
-        let name: str = ellipsize(mut ui, title_font, row.name, inner_w - 32.0 - detail_w)
-        draw_text(mut c, mut ui, title_font, name, r.l + 10.0, r.t + 18.0, gfx.Paint.fill(theme.text))
-        let place: str = ellipsize_start(mut ui, small, row.folder, inner_w - 20.0)
-        draw_text(mut c, mut ui, small, place, r.l + 10.0, r.t + 35.0, gfx.Paint.fill(muted))
-        targets.push(hit("$HUD_BOARDS_OPEN_PREFIX$i", r))
-        y += row_h + row_gap
-    }
-    let footer: str = boards_footer(rows, menu.more + menu.others.len() - rows)
-    let shown: str = ellipsize(mut ui, small, footer, inner_w)
-    put_text(mut c, mut ui, small, shown, x, y + 7.0, muted)
-    c.restore()
-}
-
-priv fn boards_footer(rows: u64, hidden: u64) -> str {
-    if rows == 0 {
-        return if hidden == 0 { "Other folders you open will be listed here." } else { "$hidden other boards, in All boards." }
-    }
-    if hidden == 0 { return "Click a board to open it in a new window." }
-    "Click a board to open it in a new window. $hidden more in All boards."
 }
 
 // ---- inspector

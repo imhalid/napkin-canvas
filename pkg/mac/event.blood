@@ -59,6 +59,8 @@ pub enum Event {
     CloseRequested,
     /// Quit from the menu, the Dock or `Cmd+Q`. The app exits on its own when it is ready.
     QuitRequested,
+    /// "Check for Updates…" in the application menu.
+    CheckForUpdates,
     SurfaceResized { width: u32, height: u32, scale_factor: f64 },
     ScaleFactorChanged { width: u32, height: u32, scale_factor: f64 },
     Focused(bool),
@@ -91,8 +93,14 @@ pub enum Event {
     Ime(Ime),
     /// Files or folders opened with the app from Finder, the Dock or `open`.
     OpenFiles(Vec<str>),
+    /// Files or folders are dragged over the window and have not been let go of. `count` is how many.
+    FilesHovered { x: f64, y: f64, count: u32 },
+    /// They were dragged away again, or there was nothing in them to take.
+    FilesHoverLeft,
+    /// They were dropped here. No `FilesHoverLeft` follows.
+    FilesDropped { x: f64, y: f64, paths: Vec<str> },
     /// The Dock icon was clicked while the app was running.
     Reopen { has_visible_windows: bool },
-    /// The panel `token` closed. `path` is `None` when it was cancelled.
+    /// The panel `token` closed. `path` is `None` when it was cancelled, and empty when the system had none to show.
     DialogClosed { token: u64, path: Option<str> },
 }

@@ -20,6 +20,8 @@ priv struct Request {
 
 priv struct Reply {
     status: u16
+    /// The board it is from, empty when the server does not say: older ones have one board.
+    board: str = ""
     body: Vec<u8>
 }
 
@@ -279,6 +281,7 @@ priv struct Parser {
     head_done: bool = false
     at: u64 = 0
     status: u16 = 0
+    board: str = ""
     length: Option<u64> = .None
     chunked: bool = false
     body: Vec<u8> = []
@@ -308,15 +311,15 @@ fn Parser.advance(mut p: Parser, data: [u8], eof: bool) -> Option<Reply> fails {
         // Interim responses are skipped.
         if p.status >= 200 { p.head_done = true }
     }
-    if p.status == 204 || p.status == 304 { return .Some(Reply { status: p.status, body: [] }) }
+    if p.status == 204 || p.status == 304 { return .Some(Reply { status: p.status, board: p.board.clone(), body: [] }) }
     if p.chunked {
         return p.advance_chunks(data)?
     }
     if p.length is .Some(length) {
         if data.len() - p.at < length { return .None }
-        return .Some(Reply { status: p.status, body: copy_bytes(data[p.at..p.at + length]) })
+        return .Some(Reply { status: p.status, board: p.board.clone(), body: copy_bytes(data[p.at..p.at + length]) })
     }
-    if eof { .Some(Reply { status: p.status, body: copy_bytes(data[p.at..]) }) } else { .None }
+    if eof { .Some(Reply { status: p.status, board: p.board.clone(), body: copy_bytes(data[p.at..]) }) } else { .None }
 }
 
 priv fn copy_bytes(data: [u8]) -> Vec<u8> {
@@ -348,8 +351,17 @@ priv fn Parser.read_head(mut p: Parser, head: str) fails { McpError } {
             }
         } else if name == "transfer-encoding" && ascii_lower(value).contains("chunked") {
             p.chunked = true
+        } else if name == BOARD_HEADER {
+            p.board = board_told(value)
         }
     }
+}
+
+/// The board a reply names; nothing when it is not a name to send back.
+priv fn board_told(value: str) -> str {
+    if value.is_empty() || value.len() > 64 { return "" }
+    for i in 0..value.len() { if !is_alnum(value.byte(i)) { return "" } }
+    value.clone()
 }
 
 priv fn Parser.advance_chunks(mut p: Parser, data: [u8]) -> Option<Reply> fails { McpError } {
@@ -379,7 +391,7 @@ priv fn Parser.advance_chunks(mut p: Parser, data: [u8]) -> Option<Reply> fails 
         // Nothing after the last chunk is of use.
         if size == 0 {
             let body: Vec<u8> = std.mem.take(mut p.body)
-            return .Some(Reply { status: p.status, body: move body })
+            return .Some(Reply { status: p.status, board: p.board.clone(), body: move body })
         }
         let start = line_end + 2
         if data.len() < start + size + 2 { return .None }
@@ -429,7 +441,7 @@ priv fn curl_config(request: Request, data: str) -> std.bytes.Bytes {
     curl_option(mut out, "connect-timeout", "${request.connect_seconds}")
     curl_option(mut out, "max-time", "${request.seconds}")
     if is_loopback_url(request.base_url) { curl_option(mut out, "noproxy", "*") }
-    curl_option(mut out, "write-out", "\n%{http_code}")
+    curl_option(mut out, "write-out", "\n%header{$BOARD_HEADER} %{http_code}")
     out
 }
 
@@ -503,12 +515,15 @@ priv fn run_curl(request: Request, config: std.bytes.Bytes, stop: web.Stop) -> R
     split_status(got.view_of())?
 }
 
-// curl's `write-out` puts the status on a line of its own after the body.
+// curl's `write-out` puts the board and the status on a line of their own after the body. A curl that
+// cannot tell a header writes its name there.
 priv fn split_status(data: [u8]) -> Reply fails { McpError } {
     let at = data.len()
     while at > 0 && data[at - 1] != '\n' { at -= 1 }
     if at == 0 { fail McpError.Http("curl wrote no status") }
-    let status = std.num.parse_u64(std.text.from_utf8_lossy(data[at..])) ?? 0
+    let last = std.text.from_utf8_lossy(data[at..])
+    let gap = last.rfind(" ") ?? 0
+    let status = std.num.parse_u64(last[gap..].trim()) ?? 0
     if status < 100 || status > 999 { fail McpError.Http("curl wrote no status") }
-    Reply { status: status.to_u16(), body: copy_bytes(data[0..at - 1]) }
+    Reply { status: status.to_u16(), board: board_told(last[..gap].trim()), body: copy_bytes(data[0..at - 1]) }
 }

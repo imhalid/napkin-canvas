@@ -233,6 +233,7 @@ priv struct Db {
     layers: Vec<LayerNode> = []
     registered: Vec<PropertyRule> = []
     fonts: Vec<FontFace> = []
+    font_layers: Vec<u32> = []
     feature_values: Vec<FeatureValue> = []
     palettes: Vec<PaletteRule> = []
     keyframes: Vec<Keyframes> = []

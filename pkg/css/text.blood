@@ -179,6 +179,7 @@ priv fn line_style_text(v: LineStyle) -> str {
     match v {
         .None => "none"
         .Hidden => "hidden"
+        .Auto => "auto"
         .Solid => "solid"
         .Dashed => "dashed"
         .Dotted => "dotted"
@@ -1090,8 +1091,8 @@ priv fn shape_text(s: Styles, v: Shape) -> str {
             let r = if radius is .Some(l) { "${len_text(s, l, "auto")} " } else if extent == .ClosestSide { "" } else { "${extent_text(extent)} " }
             "circle(${r}at ${pair_text(s, at)})"
         }
-        .Ellipse { radii, extent, at } => {
-            let r = if radii is .Some(l) { "${pair_text(s, l)} " } else if extent == .ClosestSide { "" } else { "${extent_text(extent)} " }
+        .Ellipse { radii, extent, down, at } => {
+            let r = if radii is .Some(l) { "${len_text(s, l.x, extent_text(extent))} ${len_text(s, l.y, extent_text(down))} " } else if extent == .ClosestSide { "" } else { "${extent_text(extent)} " }
             "ellipse(${r}at ${pair_text(s, at)})"
         }
         .Polygon { even_odd, points, round } => {

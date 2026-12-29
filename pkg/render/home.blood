@@ -1,15 +1,16 @@
 /// The home screen: every board as a card with a picture of its artboards, a name filter, the
-/// ways to open or make a board, and how to connect an agent.
+/// ways to open or make a board, and how to connect an agent. The picker over an open board
+/// (`picker.blood`) shows the same `HomeView` as a list.
 ///
 /// Like the canvas, it is painted from a borrowed view (`HomeView`) and touches neither disk nor
 /// window. `HomeLayout` says where the cards are, so the app can move the selection and scroll
 /// without drawing; `draw_home` returns the frame's hit targets, as the canvas does.
 namespace render
 
-/// Back to the board that is open behind the home screen.
-pub const HOME_BACK: str = "home:back"
 pub const HOME_NEW: str = "home:new"
 pub const HOME_OPEN_FOLDER: str = "home:open-folder"
+/// The pill that offers a newer version of the app.
+pub const HOME_UPDATE: str = "home:update"
 /// Opens the example deck (first run).
 pub const HOME_EXAMPLE: str = "home:example"
 pub const HOME_FILTER: str = "home:filter"
@@ -55,7 +56,7 @@ pub struct HomeCard {
     pub missing: bool = false
     /// The board has nothing to picture, as opposed to a picture still being made.
     pub blank: bool = false
-    /// The board this window has open behind the home screen.
+    /// This window has it open in a tab.
     pub open_now: bool = false
     pub preview: Option<sk.Image> = .None
 }
@@ -101,14 +102,14 @@ pub struct HomeView {
     /// The card whose menu is open.
     pub menu: Option<u64> = .None
     pub dialog: Option<HomeDialog> = .None
-    /// Name of the board open behind the home screen.
-    pub back: Option<view str> = .None
     /// The connect commands, one per agent.
     pub connect: [HomeConnect]
     pub toast: Option<view str> = .None
+    /// What the pill of an update says, when there is one.
+    pub update: Option<view str> = .None
 }
 
-/// Where the cards are for a window size and a number of boards.
+/// Where the cards are, or the lines of the picker, for a window size and a number of boards.
 @derive(Copy, Eq)
 pub struct HomeLayout {
     pub columns: u64
@@ -118,6 +119,7 @@ pub struct HomeLayout {
     pub card: (f64, f64)
     pub max_scroll: f64
     left: f64
+    gap: f64
 }
 
 pub fn HomeLayout.new(viewport: (f32, f32), count: u64) -> HomeLayout {
@@ -135,12 +137,13 @@ pub fn HomeLayout.new(viewport: (f32, f32), count: u64) -> HomeLayout {
         card: (card_w.to_f64(), card_h.to_f64()),
         max_scroll: std.f32.max(content - area_h, 0.0).to_f64(),
         left: x.to_f64(),
+        gap: CARD_GAP.to_f64(),
     }
 }
 
 /// Where card `index` is on screen when scrolled by `scroll`.
 pub fn HomeLayout.card_rect(l: HomeLayout, index: u64, scroll: f64) -> model.Rect {
-    let gap: f64 = CARD_GAP.to_f64()
+    let gap: f64 = l.gap
     let (w, h) = l.card
     let column: f64 = (index % l.columns).to_f64()
     let row: f64 = (index / l.columns).to_f64()
@@ -158,7 +161,7 @@ pub fn HomeLayout.scroll_to_show(l: HomeLayout, index: u64, scroll: f64) -> f64 
 /// The cards at least partly on screen, with one row more on either side: the first, and the one
 /// after the last.
 pub fn HomeLayout.cards_near(l: HomeLayout, scroll: f64, count: u64) -> (u64, u64) {
-    let row_h: f64 = l.card.1 + CARD_GAP.to_f64()
+    let row_h: f64 = l.card.1 + l.gap
     let first: u64 = std.f64.max((scroll / row_h).floor(), 0.0).to_u64()
     let last: u64 = std.f64.max(((scroll + l.area.h) / row_h).ceil(), 0.0).to_u64()
     let from: u64 = if first > 0 { (first - 1) * l.columns } else { 0 }
@@ -257,7 +260,7 @@ priv fn home_field(h: Home, mut c: gfx.Canvas, mut ui: Ui, r: SkRect, field: Hom
         }
     }
     draw_line(mut c, b, 0, left, base, gfx.Paint.fill(h.theme.text))
-    if field.text.is_empty() { put_str(mut c, ui, placeholder, left, base, font, gfx.Paint.fill(h.theme.text_muted.fade(0.85))) }
+    if field.text.is_empty() { put_str(mut c, ui, placeholder, left + 2.0, base, font, gfx.Paint.fill(h.theme.text_muted.fade(0.85))) }
     if focused && caret_visible(ui) {
         put_rect(mut c, SkRect.xywh(left + at, r.cy() - 8.0, 1.5, 16.0), gfx.Paint.fill(h.theme.accent))
     }
@@ -275,7 +278,7 @@ priv fn draw_home_header(h: Home, mut c: gfx.Canvas, mut ui: Ui, mut out: Vec<Hu
     let cy: f32 = 42.0
     let top: f32 = cy - BUTTON_H / 2.0
 
-    // Right to left: make, open, theme, filter.
+    // Right to left: make, open, theme, update, filter.
     let x: f32 = x0 + w
     if h.v.any_boards {
         let new_w: f32 = button_width(mut ui, "New board…")
@@ -296,31 +299,16 @@ priv fn draw_home_header(h: Home, mut c: gfx.Canvas, mut ui: Ui, mut out: Vec<Hu
     }
     x -= 8.0
 
-    // Left: the mark, and the way back to the board behind.
+    // Left: the mark.
     draw_logo(mut c, theme, x0, cy - 12.0, 24.0)
     let left: f32 = x0 + 24.0 + 12.0
+    if h.v.update is .Some(label) { x = draw_update_pill(mut c, mut ui, theme, label, HOME_UPDATE, left, x, cy, mut out) }
     if x - left > 120.0 {
         let title: sk.Font = ui_font(ui, 20.0, .Bold)
         home_text(h, mut c, mut ui, "Boards", left, cy, title, theme.text)
         left += text_width(mut ui, title, "Boards") + 20.0
     }
     let filter_w: f32 = if h.v.any_boards { 240.0 } else { 0.0 }
-    if h.v.back is .Some(name) {
-        let font: sk.Font = ui_font(ui, 12.5, .Medium)
-        let whole: str = "Back to $name"
-        let bw: f32 = std.f32.min(text_width(mut ui, font, whole) + 40.0, x - left - filter_w - 16.0)
-        if bw > 90.0 {
-            let r: SkRect = SkRect.xywh(left, top, bw, BUTTON_H)
-            home_button(h, mut c, mut ui, r, "", HOME_BACK, .Plain, mut out)
-            let line: gfx.Paint = round_stroke(theme.text, 1.5)
-            let tip: f32 = r.l + 13.0
-            c.draw_line(tip + 2.0, cy - 4.0, tip - 2.0, cy, line)
-            c.draw_line(tip - 2.0, cy, tip + 2.0, cy + 4.0, line)
-            let label: str = ellipsize(mut ui, font, whole, bw - 36.0)
-            home_text(h, mut c, mut ui, label, r.l + 24.0, cy, font, theme.text)
-            left += bw + 16.0
-        }
-    }
     let fw: f32 = std.f32.min(x - left, filter_w)
     if fw <= 70.0 { return }
     let r: SkRect = SkRect.xywh(x - fw, top, fw, BUTTON_H)
@@ -334,10 +322,7 @@ priv fn draw_home_header(h: Home, mut c: gfx.Canvas, mut ui: Ui, mut out: Vec<Hu
 }
 
 /// A panel nothing shows through: the cards under it are full of text.
-priv fn solid_panel(h: Home, mut c: gfx.Canvas, r: SkRect, radius: f32) needs { sk.Lib } {
-    draw_panel(mut c, h.theme, r, radius)
-    put_box(mut c, r, radius, h.theme.surface, h.theme.hud_border)
-}
+priv fn solid_panel(h: Home, mut c: gfx.Canvas, r: SkRect, radius: f32) needs { sk.Lib } { draw_solid_panel(mut c, h.theme, r, radius) }
 
 priv fn home_rule(h: Home, mut c: gfx.Canvas, y: f32) needs { sk.Lib } {
     c.draw_line(0.0, y, h.v.viewport.0, y, gfx.Paint.stroke(h.theme.hud_border, 1.0))
@@ -478,15 +463,17 @@ priv fn draw_card_menu(h: Home, mut c: gfx.Canvas, mut ui: Ui, index: u64, mut o
     let layout: HomeLayout = HomeLayout.new(h.v.viewport, h.v.cards.len())
     let anchor: SkRect = SkRect.of(layout.card_rect(index, h.v.scroll.to_f64()))
     let reveal: str = if std.os.target() is .MacOs { "Show in Finder" } else { "Show folder" }
-    let labels: [str; 4] = ["Open in a new window", reveal, "Copy path", "Remove from the list"]
-    let ids: [str; 4] = [HOME_MENU_WINDOW, HOME_MENU_REVEAL, HOME_MENU_COPY, HOME_MENU_REMOVE]
+    let rows: [MenuRow; 4] = [
+        MenuRow { id: HOME_MENU_WINDOW, label: "Open in a new window", key: "" },
+        MenuRow { id: HOME_MENU_REVEAL, label: reveal, key: "" },
+        MenuRow { id: HOME_MENU_COPY, label: "Copy path", key: "" },
+        MenuRow { id: HOME_MENU_REMOVE, label: "Remove from the list", key: "" },
+    ]
     // A board whose folder is gone cannot be opened or shown.
     let first: u64 = if h.v.cards[index].missing { 2 } else { 0 }
 
     let w: f32 = 212.0
-    let row_h: f32 = 30.0
-    let pad: f32 = 6.0
-    let height: f32 = pad * 2.0 + row_h * (4 - first).to_f32() + 34.0
+    let height: f32 = MENU_PAD * 2.0 + MENU_ROW_H * (4 - first).to_f32() + 34.0
     let more_top: f32 = anchor.b - CARD_TEXT_H + 8.0
     let x: f32 = std.f32.max(anchor.r - 10.0 - w, 8.0)
     let y: f32 = more_top + 30.0
@@ -495,22 +482,15 @@ priv fn draw_card_menu(h: Home, mut c: gfx.Canvas, mut ui: Ui, index: u64, mut o
     let panel: SkRect = SkRect.xywh(x, y, w, height)
     solid_panel(h, mut c, panel, 10.0)
     out.push(hit(HOME_MENU, panel))
-    y += pad
-    for i in first..4 {
-        let r: SkRect = SkRect.xywh(x + pad, y, w - pad * 2.0, row_h)
-        if is_at(h.v.hovered, ids[i]) { put_rrect(mut c, r, 6.0, gfx.Paint.fill(h.theme.text.fade(0.08))) }
-        home_text(h, mut c, mut ui, labels[i], r.l + 10.0, r.cy(), ui_font(ui, 12.5, .Regular), h.theme.text)
-        out.push(hit(ids[i], r))
-        y += row_h
-    }
+    y = draw_menu_rows(h.theme, mut c, mut ui, rows[first..], x, y + MENU_PAD, w, h.v.hovered, mut out)
     let note: str = "Removing never deletes files."
-    home_text(h, mut c, mut ui, note, x + pad + 10.0, y + 14.0, ui_font(ui, 11.0, .Regular), h.theme.text_muted)
+    home_text(h, mut c, mut ui, note, x + MENU_PAD + 10.0, y + 14.0, ui_font(ui, 11.0, .Regular), h.theme.text_muted)
 }
 
 // ---- first run
 
 priv const ABOUT: str = "A board is a folder of .html files. Your coding agent writes them; here you see them side by side, point at things and say what to change."
-priv const CONNECT_NOTE: str = "Paste it into your agent's chat (Claude Code, Codex, OpenCode, Cursor or any other) and it connects itself. After that, the agent works on whichever board is open."
+priv const CONNECT_NOTE: str = "Paste it into your agent's chat (Claude Code, Codex, OpenCode, Cursor or any other) and it connects itself. After that it works on the board in front when it begins, and stays on that one."
 
 /// Lines of `text` wrapped within `w`, the first centred on `y`; the y after the last.
 priv fn home_paragraph(h: Home, mut c: gfx.Canvas, mut ui: Ui, text: view str, x: f32, y: f32, w: f32, line_h: f32, font: sk.Font) -> f32 needs { sk.Lib } {

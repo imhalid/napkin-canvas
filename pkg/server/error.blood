@@ -13,6 +13,8 @@ pub enum ErrorKind {
     NotFound
     /// 409: a stale revision, or a claim held by another agent.
     Conflict
+    /// 410: the board the caller works on is not open any more.
+    Gone
     /// 500: something broke on our side.
     Internal
     /// 500: a file or folder the server needs could not be read or written.
@@ -41,6 +43,8 @@ pub fn ServerError.unauthorized(message: str) -> ServerError { plain_error(.Unau
 
 pub fn ServerError.not_found(message: str) -> ServerError { plain_error(.NotFound, message) }
 
+pub fn ServerError.gone(message: str) -> ServerError { plain_error(.Gone, message) }
+
 pub fn ServerError.internal(message: str) -> ServerError { plain_error(.Internal, message) }
 
 fn ServerError.conflict(message: str, details: Obj) -> ServerError {
@@ -65,6 +69,7 @@ pub fn ServerError.status(e: ServerError) -> u16 {
         .Forbidden => 403
         .NotFound => 404
         .Conflict => 409
+        .Gone => 410
         .Internal | .Storage => 500
     }
 }

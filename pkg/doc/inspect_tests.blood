@@ -11,6 +11,9 @@ test "inspect reports boxes, styles and source spans" {
         let e = Engine.new()
         let d = cover(mut e)?
         let hits = inspect_elements(d)
+        let (first, total) = inspect_prefix(d, 3)
+        assert total == hits.len() && total > 3
+        assert first == hits.slice(0, 3)
         assert hits[0].tag == "html"
         let svg = false
         for h in hits {
@@ -70,6 +73,19 @@ test "elements are found by selector and by node id" {
         assert again.selector == metric.selector && again.rect == metric.rect
         assert find_element_by_node_id(d, 0xffff_ffff_ffff).is_none()
         assert find_element_by_selector(d, "").is_none()
+        d.free()
+        e.free()
+    }
+}
+
+test "selector lookup distinguishes repeated labels and keeps the source span" {
+    provide { sk.Lib, std.sys.Host } {
+        let e = Engine.new()
+        let html = "<div><span class='label'>A</span></div><div><span class='label'>B</span></div><div><span class='label'>A</span></div>"
+        let d = page(mut e, html, 800, 600)?
+        let .Some(last) = find_element_by_selector(d, "div:last-child > .label") else { assert false; return }
+        let .Some(target) = d.source_map.find_by_selector("div:last-child > .label") else { assert false; return }
+        assert last.text == .Some("A") && last.byte_span == target.byte_span
         d.free()
         e.free()
     }

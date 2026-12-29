@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<defs>
+<linearGradient id="g"><stop stop-color="gold"/><stop offset="1" stop-color="crimson"/></linearGradient>
+<path id="star" d="M25 2l12 40-32-25h40l-32 25z" fill="context-fill" stroke="context-stroke" stroke-width="3"/>
+<g id="pair"><rect width="20" height="20" fill="context-fill"/><rect x="25" y="25" width="20" height="20" fill="context-stroke"/><path d="M25 0h20v20z" fill="inherit"/></g>
+<use id="again" href="#star" fill="teal" stroke="orange"/>
+<g id="deep" fill="context-stroke"><use href="#star" stroke="context-fill"/></g>
+<marker id="m" refX="5" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" overflow="auto"><path d="M0 0h10v10h-10z" fill="context-stroke" stroke="context-fill"/></marker>
+<path id="line" d="M5 10h40v30" fill="none" stroke="context-fill" stroke-width="2" marker-start="url(#m)" marker-end="url(#m)"/>
+</defs>
+<use href="#star" fill="teal" stroke="orange"/>
+<use href="#star" x="50" fill="url(#g)" stroke="navy"/>
+<use href="#pair" x="100" fill="url(#g)" stroke="navy"/>
+<use href="#again" x="150" fill="red" stroke="red"/>
+<use href="#deep" y="50" fill="teal" stroke="orange"/>
+<use href="#line" x="50" y="50" fill="purple" stroke="red"/>
+<use href="#line" x="100" y="50" fill="url(#g)"/>
+<path d="M155 60h35v30" fill="gold" stroke="green" stroke-width="2" marker-start="url(#m)" marker-mid="url(#m)" marker-end="url(#m)"/>
+<use href="#pair" transform="translate(10 120) rotate(-10) scale(1.4)" fill="url(#g)" stroke="url(#g)"/>
+<use href="#star" x="90" y="130" fill="none" stroke="navy"/>
+<use href="#star" x="145" y="130" fill="teal" fill-opacity=".4" stroke="navy" stroke-opacity=".4"/>
+</svg>

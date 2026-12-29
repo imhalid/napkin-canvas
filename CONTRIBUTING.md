@@ -6,7 +6,7 @@ Thanks for looking. Bug reports, rendering mismatches and pull requests are all 
 
 You need [Blood](https://blood-lang.org), in the version `workspace.blood` names, and a C compiler
 (the Xcode command line tools, or `clang` on Linux). The
-native app builds on macOS (Apple Silicon); every headless command also builds on Linux.
+window builds on macOS (Apple Silicon), and on Linux where the [headers of X](README.md#on-linux) are; without them everything else does.
 
 ```bash
 curl -fsSL -o blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -63,7 +63,7 @@ reference tests of Web Platform Tests, and a change should not lower its totals.
 
 1. Set the version in `pkg/napkin/main.blood`, `pkg/server/routes.blood` and `pkg/mcp/server.blood`; a test compares them.
 2. Try it: `scripts/release.sh`, then `NAPKIN_DOWNLOAD="$PWD/target/release-files" NAPKIN_APP_DIR=/tmp/apps NAPKIN_BIN_DIR=/tmp/bin sh install.sh`
-   with an empty folder `/tmp/apps`.
+   with an empty folder `/tmp/apps`. With the same three variables, `napkin update` of an older version updates that copy.
 3. Push a tag, `v` and the version. [`release.yml`](.github/workflows/release.yml) builds the files on GitHub and makes a draft release.
    If the message of the commit has `[skip ci]` in it, GitHub ignores the tag: start it with `gh workflow run release.yml --ref v1.2.3`.
 4. Write the notes and publish the draft as the latest release, not as a pre-release: `install.sh` takes the latest one.

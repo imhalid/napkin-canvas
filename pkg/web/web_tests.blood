@@ -44,6 +44,13 @@ test "a request head is split into method, path, query and fields" {
     assert parsed("HEAD / HTTP/1.1\r\n\r\n").is_method("GET")
 }
 
+test "the address of a tab is a server and a board" {
+    assert split_query("http://127.0.0.1:4318/?board=4f2a", "board") == ("http://127.0.0.1:4318/", .Some("4f2a"))
+    assert split_query("http://127.0.0.1:4318?a=1&board=My+deck%21#top", "board") == ("http://127.0.0.1:4318", .Some("My deck!"))
+    for plain in ["http://127.0.0.1:4318", "", "4f2a"] { assert split_query(plain, "board") == (plain.clone(), .None) }
+    assert split_query("http://x/?", "board") == ("http://x/", .None)
+}
+
 test "malformed heads and framings are refused with a status" {
     assert refusal("GET / HTTP/1.1\r\n\r\n") == 0
     assert refusal("GET\r\n\r\n") == 400
@@ -194,7 +201,7 @@ test "allowed origins get CORS fields, preflights get the allow lists" {
         "access-control-allow-origin: http://app.example",
         "access-control-allow-credentials: true",
         "vary: Origin",
-        "access-control-allow-headers: Content-Type, Authorization, X-Canvas-Token, X-Canvas-Agent",
+        "access-control-allow-headers: Content-Type, Authorization, X-Canvas-Token, X-Canvas-Agent, X-Canvas-Board",
         "access-control-allow-methods: GET, POST, OPTIONS",
     ]
     // A same-origin request needs none.
@@ -276,6 +283,79 @@ priv fn sum(data: [u8]) -> u64 {
 
 priv fn open_to(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// True when a client can complete a handshake with `addr`. The acceptor need not have run.
+priv fn connects(addr: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.connect(addr, .None)) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// True when `ip` can be bound at all (port 0), then released.
+priv fn stack_up(ip: str) -> bool needs { std.sys.Net } {
+    let config: Config = Config.new(0)
+    config.host = ip.clone()
+    match move (try Server.bind(config)) {
+        .Ok(server) => {
+            server.close()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Sends `raw` and reads until `marker`, for two seconds at most, so a server that never accepts fails the test.
+priv fn talk_on(addr: std.sys.SocketAddr, raw: str, marker: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
+    let sent: Result<(), std.sys.IoError> = try send_text(fd, raw)
+    if sent is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let text: Result<str, std.sys.IoError> = try read_bounded(fd, marker, 2000)
+    std.sys.Net.close_quiet(move fd)
+    text?
+}
+
+priv fn read_bounded(fd: std.os.Fd, marker: str, ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    let ready = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if ready is .Err(e) {
+        let p = poller
+        std.sys.Poll.close(mut p) ?? ()
+        fail e
+    }
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + ms * 1000000
+    let text: str = ""
+    loop {
+        text = std.text.from_utf8_lossy(got.view_of())
+        let now: u64 = std.sys.Clock.now()
+        if (!marker.is_empty() && text.contains(marker)) || now >= deadline { break }
+        let events: Vec<std.sys.PollEvent> = []
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let p = poller
+                std.sys.Poll.close(mut p) ?? ()
+                fail e
+            },
+        }
+        match (try std.sys.Net.recv(fd, mut got)) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(e) => if !(e.kind is .WouldBlock) { break },
+        }
+    }
+    let p = poller
+    std.sys.Poll.close(mut p) ?? ()
+    text
 }
 
 priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -871,28 +951,214 @@ test "port 0 reports the port bound, and a public bind needs a token" {
 test "the url has the address bound, and a refused bind says why like the system" {
     provide { std.sys.Net.Live } {
         let config: Config = Config.new(0)
+        let v6: bool = stack_up("::1")
+        let v4: bool = stack_up("127.0.0.1")
         for (host, ip) in [("localhost", "[::1]"), ("127.0.0.1", "127.0.0.1"), ("[0:0:0:0:0:0:0:1]", "[::1]")] {
             config.host = host.clone()
             let server: Server = bound(config)
-            assert server.url() == "http://$ip:${server.port()}"
+            let expect: str = if host == "localhost" && !v6 { "127.0.0.1" } else { ip.clone() }
+            assert server.url() == "http://$expect:${server.port()}"
+            if host == "localhost" {
+                if v4 { assert connects(std.sys.SocketAddr.localhost(server.port())) }
+                if v6 { assert connects(std.sys.SocketAddr.localhost_v6(server.port())) }
+            }
             let taken: Config = Config.new(server.port())
             taken.host = host.clone()
-            if host == "localhost" {
-                // With one of its two addresses taken, the other serves.
-                let second: Server = bound(taken)
-                assert second.url() == "http://127.0.0.1:${server.port()}"
-                second.close()
-            } else {
-                match move (try Server.bind(taken)) {
-                    .Ok(second) => {
-                        second.close()
-                        assert false
-                    },
-                    .Err(e) => assert "${e}" == "Cannot listen on $host:${server.port()}: Address already in use (os error ${if std.os.target() is .MacOs { "48" } else { "98" }})",
-                }
+            match move (try Server.bind(taken)) {
+                .Ok(second) => {
+                    second.close()
+                    assert false
+                },
+                .Err(e) => assert "${e}" == "Cannot listen on $host:${server.port()}: Address already in use (os error ${std.os.EADDRINUSE})",
             }
             server.close()
         }
+    }
+}
+
+test "localhost answers on both loopback stacks" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(0)
+        config.host = "localhost"
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        let v4: bool = stack_up("127.0.0.1")
+        let v6: bool = stack_up("::1")
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    if v4 {
+                        let reply: str = talk_on(std.sys.SocketAddr.localhost(port), "GET /a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /a 0 0")?
+                        assert status_line(reply) == "HTTP/1.1 200 OK"
+                    }
+                    if v6 {
+                        let reply: str = talk_on(std.sys.SocketAddr.localhost_v6(port), "GET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /b 0 0")?
+                        assert status_line(reply) == "HTTP/1.1 200 OK"
+                    }
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "a localhost port taken on one stack is not served on the other" {
+    provide { std.sys.Net.Live } {
+        if stack_up("127.0.0.1") { assert half_port(false) == "" }
+        if stack_up("::1") { assert half_port(true) == "" }
+    }
+}
+
+/// Occupy one loopback family, then `localhost` on that port must fail and the other family must
+/// still be free. `occupy_v6` holds `::1`; otherwise `127.0.0.1`.
+priv fn half_port(occupy_v6: bool) -> str needs { std.sys.Net } {
+    let held = try std.sys.Net.listen(if occupy_v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }, std.sys.ListenOptions {})
+    let .Ok(fd) = move held else { return "could not occupy a port" }
+    let port: u16 = std.sys.Net.local_port(fd) ?? 0
+    if port == 0 {
+        std.sys.Net.close_quiet(move fd)
+        return "occupied port was 0"
+    }
+    let config: Config = Config.new(port)
+    config.host = "localhost"
+    let refused: str = match move (try Server.bind(config)) {
+        .Ok(server) => {
+            server.close()
+            std.sys.Net.close_quiet(move fd)
+            return "localhost bind should fail"
+        },
+        .Err(e) => "${e}",
+    }
+    let expect: str = "Cannot listen on localhost:$port: Address already in use (os error ${std.os.EADDRINUSE})"
+    if refused != expect {
+        std.sys.Net.close_quiet(move fd)
+        return refused
+    }
+    let other_up: bool = if occupy_v6 { stack_up("127.0.0.1") } else { stack_up("::1") }
+    if other_up {
+        let other: std.sys.SocketAddr = if occupy_v6 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.localhost_v6(port) }
+        match move (try std.sys.Net.listen(other, std.sys.ListenOptions {})) {
+            .Ok(probe) => std.sys.Net.close_quiet(move probe),
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return "other stack still bound: ${e}"
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    ""
+}
+
+/// Keeps every request until the server stops, and counts those to `/v4` and to `/v6`.
+priv layer Keeper(v4: std.sync.Shared<std.sync.Atomic<u32>>, v6: std.sync.Shared<std.sync.Atomic<u32>>): web.Handler needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn body_limit(request: web.Request) -> u64 { web.DEFAULT_BODY_LIMIT }
+
+    fn handle(request: web.Request, mut exchange: web.Exchange) {
+        if request.path == "/v6" { count_one(v6) } else { count_one(v4) }
+        let _ = exchange.pause(600000)
+    }
+}
+
+priv fn connect_and_keep(fds: std.sync.Channel<std.os.Fd>, addr: std.sys.SocketAddr, request: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
+    let sent: Result<(), std.sys.IoError> = try send_text(fd, request)
+    keep(fds, move fd)
+    if sent is .Err(e) { fail e }
+}
+
+test "localhost takes connections from both stacks in turns" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if !stack_up("127.0.0.1") || !stack_up("::1") { return }
+        let v4 = std.sync.Shared.new_atomic<u32>(0)
+        let v6 = std.sync.Shared.new_atomic<u32>(0)
+        let fds: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+        let config: Config = Config.new(0)
+        config.host = "localhost"
+        config.max_connections = 8
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        // Either queue alone could take all eight places, and both are full before the first connection is accepted.
+        let failure: str = try {
+            for _ in 0..8 { connect_and_keep(fds, std.sys.SocketAddr.localhost(port), "GET /v4 HTTP/1.1\r\n\r\n")? }
+            for _ in 0..8 { connect_and_keep(fds, std.sys.SocketAddr.localhost_v6(port), "GET /v6 HTTP/1.1\r\n\r\n")? }
+            ""
+        } catch {
+            e => "${e}",
+        }
+        assert failure == ""
+        provide { web.Handler = Keeper(v4, v6) } {
+            scope {
+                let running = fork { server.serve() }
+                // No request ends, so once the places are taken the counts stay as they are.
+                for _ in 0..1000 {
+                    if seen(v4) + seen(v6) >= 8 { break }
+                    let _ = try std.tasks.sleep(std.time.millis(10))
+                }
+                let (from_v4, from_v6) = (seen(v4), seen(v6))
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert from_v4 + from_v6 == 8
+                // Four each. On a machine that stands still for a moment, a connection whose request was not read in time
+                // may lose its place to the next one; a queue emptied before the other is looked at leaves the other none.
+                assert from_v4 >= 2 && from_v6 >= 2
+            }
+        }
+        std.sync.Channel.close_drain(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move v4)
+        std.sync.Shared.release_atomic(move v6)
+    }
+}
+
+/// Watches one descriptor and no more, like a system that has run out of room.
+priv layer OneWatched(asked: std.sync.Shared<std.sync.Atomic<u32>>): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        count_one(asked)
+        if seen(asked) > 1 { fail std.sys.io(.Invalid, "no room") }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+test "a server that cannot listen on both stacks ends instead of serving one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if !stack_up("127.0.0.1") || !stack_up("::1") { return }
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let asked = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(0)
+        config.host = "localhost"
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            provide { OneWatched(asked) } {
+                scope {
+                    let running = fork { server.serve() }
+                    let ended: bool = stop.wait(5000000000)
+                    stop.stop()
+                    std.tasks.Task.join_ok(move running)
+                    assert ended
+                }
+            }
+        }
+        assert !connects(std.sys.SocketAddr.localhost(port)) && !connects(std.sys.SocketAddr.localhost_v6(port))
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move asked)
+        std.sync.Shared.release_atomic(move left)
     }
 }
 

@@ -126,6 +126,17 @@ priv fn heights(mut f: Fonts, inst: u32, size: f32) -> Heights needs { sk.Lib } 
     }
     h
 }
+/// Ascent and descent of a run that is drawn `scale` times as large: they are whole pixels there.
+pub fn scaled_heights(mut f: Fonts, r: Run, scale: f32) -> (f32, f32) needs { sk.Lib } {
+    if !(scale > 0.0) || scale == 1.0 { return (r.ascent, r.descent) }
+    for k in 0..f.cache.insts.len() {
+        let i = f.cache.insts[k]
+        if i.face.key() != r.face.key() || !(i.scale > 0.0) { continue }
+        let h = heights(mut f, k.to_u32(), r.size / i.scale * scale)
+        return (h.ascent / scale, h.descent / scale)
+    }
+    (r.ascent, r.descent)
+}
 priv fn is_old_mac(mut f: Fonts, face: sk.Face) -> bool needs { sk.Lib } {
     if f.cache.old_mac.lookup(face.key()) is .Some(b) { return b }
     let n = face_family(f.cache, face)

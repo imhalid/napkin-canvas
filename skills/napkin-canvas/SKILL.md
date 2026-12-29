@@ -24,6 +24,7 @@ Use it for **any** visual artifact: UI screens, landing pages, slides and decks,
 - **Name a card by its code or its file.** Tools take `cardId`: the code on the card's face (`1A`, `1B`), the artboard's file name (`02-landing.html`), or its id. A name that matches nothing comes back with the list of cards that are there. `agent_claim` and `agent_release` take the same names but call the field `targetId`.
 - **Long answers are cut, and say so.** `artboard_inspect` on a whole artboard returns the first 40 elements without their computed styles (ask with a `selector`, or `styles: true`, to get them), and `fonts_list` the first 60 families (the board's own first). A cut answer has `truncated: true`, the `total`, and a `hint`. Pass `selector`, `query` or `limit` for what you need, or orient with `artboard_tree`. `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
 - **One file per save, then look.** Write an artboard, check that its card is there, look at a shot of it, then start the next. If a card is missing a few seconds after the save, do not save again: read `board_get` and report what you see.
+- **You stay on one board.** The person can have several boards open as tabs. You work on the one that was in front at your first call, whatever they look at later. `boards_list` shows the open ones and which is yours. Call `board_use` (id, name, folder or the address from the menu of a tab) only when you are asked to work elsewhere. If your board was closed, calls say so: ask the person, or go to another. `napkin api` remembers nothing between calls, so pass `--board` (or set `NAPKIN_BOARD`) on each.
 - **MCP is optional.** The tool definitions take roughly 16,000 tokens of context. Every operation is also a shell command (see CLI Fallback below), so an agent short on context can work without the MCP server.
 
 ---
@@ -101,6 +102,8 @@ When working on a shared board with a person or other agents:
 
 - `board_get` — read cards, positions, areas, and connections on the board.
 - `card_add` / `card_update` / `card_delete` — place, move, resize, or remove cards/notes/areas.
+- Pictures the person pastes with `Cmd+V` or drops from Finder are image cards; the files are in `images/` of the board's folder, so an artboard can use them (`./images/pasted-….png`). HEIC, AVIF and TIFF show on cards in the Mac app, not inside an artboard: convert them to PNG or JPEG first.
+- `.canvas-data/thumbs/` is the app's cache of previews. Do not edit it or commit it.
 - `connect` — draw arrows between cards.
 - `show` — add a numbered contact sheet of images/artboards to the board (with optional layout/sizes).
 - `draw` — add lightweight annotations or shapes on the board.
@@ -121,7 +124,7 @@ napkin pdf INPUTS... -o out.pdf [--compression original|lossless|share]
 napkin inspect FILE [--selector CSS] [--x N --y N]       # Layout, spans, overflows, netFailures
 napkin patch FILE --selector CSS --text "…" [--dry-run]  # Surgical 1-line edit
 napkin mcp [--url http://127.0.0.1:4318] [--agent Name]  # Stdio MCP bridge
-napkin api OP [JSON] [--agent Name]                      # Call any board/artboard op over HTTP
+napkin api OP [JSON] [--agent Name] [--board NAME]       # Call any board/artboard op over HTTP (no --board: the tab in front)
 napkin api OP --fields                                   # What OP's JSON body takes (no server needed)
 ```
 

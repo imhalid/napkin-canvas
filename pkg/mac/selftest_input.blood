@@ -7,6 +7,8 @@ pub extern service Input {
         source: Option<mac.Obj>, unit: u32, wheels: u32, y: i32, x: i32, z: i32,
     ) -> Option<mac.Owned> = "CGEventCreateScrollWheelEvent2"
     @c_symbol("NSEventTrackingRunLoopMode") fn tracking_mode() -> std.ffi.Ptr<mac.Obj>
+    fn color_at(to: mac.Obj, s: mac.Sel, x: i64, y: i64) -> mac.Obj = "objc_msgSend"
+    fn answer_to(to: mac.Obj, s: mac.Sel, a: mac.Obj) -> u64 = "objc_msgSend"
     fn dispatch_time(from: u64, nanos: i64) -> u64 = "dispatch_time"
     fn global_queue(kind: i64, flags: u64) -> mac.Obj = "dispatch_get_global_queue"
     fn dispatch_after(at: u64, queue: mac.Obj, ctx: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_after_f"
@@ -22,6 +24,7 @@ pub extern service Fake {
     @c_symbol("mac_fake_touch") fn touch() -> std.ffi.CFn<fn(mac.Obj, mac.Sel) -> u64>
     @c_symbol("mac_fake_momentum") fn momentum() -> std.ffi.CFn<fn(mac.Obj, mac.Sel) -> u64>
     @c_symbol("mac_fake_precise") fn precise() -> std.ffi.CFn<fn(mac.Obj, mac.Sel) -> bool>
+    @c_symbol("mac_fake_board") fn board() -> std.ffi.CFn<fn(mac.Obj, mac.Sel) -> mac.Obj>
     @c_symbol("mac_test_nest") fn nest() -> std.ffi.CFn<fn(mac.Obj, mac.Sel, mac.Obj) -> ()>
     @c_symbol("mac_test_wake") fn wake() -> std.ffi.CFn<fn(u64) -> ()>
 }
@@ -29,7 +32,8 @@ pub extern service Fake {
 pub bundle SelfTest = { Input, Fake }
 
 // AppKit has no constructor for scroll, pinch or crossing events, so there is a class for them. What
-// they say is in the bytes behind the class: only one is in use at a time.
+// they say is in the bytes behind the class: only one is in use at a time. It also answers what a view asks
+// of files that are dragged over it, which are those on the clipboard.
 const FAKE_X: u64 = 0
 const FAKE_Y: u64 = 8
 const FAKE_DX: u64 = 16
@@ -52,6 +56,8 @@ priv fn fake_class() -> mac.Obj needs { mac.Sys, Fake } {
     mac.method(c, c"phase", Fake.touch(), c"Q@:")
     mac.method(c, c"momentumPhase", Fake.momentum(), c"Q@:")
     mac.method(c, c"hasPreciseScrollingDeltas", Fake.precise(), c"B@:")
+    mac.method(c, c"draggingLocation", Fake.location(), c"{CGPoint=dd}@:")
+    mac.method(c, c"draggingPasteboard", Fake.board(), c"@@:")
     mac.method(c, c"bmacNest:", Fake.nest(), c"v@:@")
     mac.Kit.register_class(c)
     c
@@ -86,6 +92,9 @@ pub fn fake_touch(this: mac.Obj, cmd: mac.Sel) -> u64 needs { mac.Sys } { said(F
 pub fn fake_momentum(this: mac.Obj, cmd: mac.Sel) -> u64 needs { mac.Sys } { said(FAKE_MOMENTUM) }
 @target(os: "macos") @c_fn("mac_fake_precise")
 pub fn fake_precise(this: mac.Obj, cmd: mac.Sel) -> bool needs { mac.Sys } { said(FAKE_PRECISE) != 0 }
+
+@target(os: "macos") @c_fn("mac_fake_board")
+pub fn fake_board(this: mac.Obj, cmd: mac.Sel) -> mac.Obj needs { mac.Sys } { mac.clipboard() }
 
 /// The phase of a gesture, as `NSEventPhase` has it.
 priv fn phase_bits(n: u32) -> u64 {
@@ -125,10 +134,6 @@ priv fn window_point(x: f64, y: f64) -> mac.Point needs { mac.Sys } {
     mac.Point { x: x, y: mac.Kit.rect_of(view(), mac.sel(c"frame")).size.height - y }
 }
 
-priv fn timestamp() -> f64 needs { mac.Sys, SelfTest } {
-    mac.Kit.real_of(mac.Kit.get(mac.Kit.ns_process_info(), mac.sel(c"processInfo")), mac.sel(c"systemUptime")).it
-}
-
 /// Runs `f` in a pool of its own.
 @inline priv fn in_pool<R>(f: () -> R from { f }) -> R needs { mac.Sys } {
     let pool = mac.Kit.pool_push()
@@ -137,59 +142,13 @@ priv fn timestamp() -> f64 needs { mac.Sys, SelfTest } {
     out
 }
 
-priv fn post(e: mac.Obj) needs { mac.Sys } {
-    mac.Kit.send_obj_bool(mac.the_app(), mac.sel(c"postEvent:atStart:"), e, false)
-}
-
-priv fn post_key_event(kind: u64, flags: u64, key: u32, characters: str, ignoring: str) needs { mac.Sys, SelfTest } {
-    in_pool(|| {
-        post(mac.Kit.key_event(
-            mac.Kit.ns_event(),
-            mac.sel(
-                c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
-            ),
-            kind, mac.Point { x: 0.0, y: 0.0 }, flags, mac.Real { it: timestamp() },
-            mac.Kit.i64_of(window(), mac.sel(c"windowNumber")), .None, mac.ns(characters), mac.ns(ignoring), false, key.to_u16(),
-        ))
-    })
-}
-
 /// `mods` has the bits of `ModifiersState`.
-fn post_key(key: u32, mods: u32, pressed: bool, characters: str, ignoring: str) needs { mac.Sys, SelfTest } {
-    let flags: u64 = 0
-    if mods & 1 != 0 { flags |= mac.FLAG_SHIFT }
-    if mods & 2 != 0 { flags |= mac.FLAG_CONTROL }
-    if mods & 4 != 0 { flags |= mac.FLAG_OPTION }
-    if mods & 8 != 0 { flags |= mac.FLAG_COMMAND }
-    post_key_event(if pressed { mac.EVENT_KEY_DOWN } else { mac.EVENT_KEY_UP }, flags, key, characters, ignoring)
-}
+fn post_key(key: u32, mods: u32, pressed: bool, characters: str, ignoring: str) needs { mac.Sys } { mac.post_key(key, mac.ModifiersState.from_bits(mods), pressed, characters, ignoring) }
 
 /// `raw` is the device-independent flags plus the left/right bits, as the keyboard sends them.
-fn post_flags(key: u32, raw: u64) needs { mac.Sys, SelfTest } {
-    post_key_event(mac.EVENT_FLAGS_CHANGED, raw, key, "", "")
-}
+fn post_flags(key: u32, raw: u64) needs { mac.Sys } { mac.post_key_event(mac.EVENT_FLAGS_CHANGED, raw, key, "", "") }
 
-enum Mouse { Moved, Down, Up, Dragged }
-
-fn post_mouse(what: Mouse, right: bool, x: f64, y: f64, clicks: i64) needs { mac.Sys, SelfTest } {
-    let kind: u64 = match what {
-        .Moved => 5
-        .Down => if right { 3 } else { 1 }
-        .Up => if right { 4 } else { 2 }
-        .Dragged => if right { 7 } else { 6 }
-    }
-    let pressure: f32 = if what is .Down { 1.0 } else { 0.0 }
-    in_pool(|| {
-        post(mac.Kit.mouse_event(
-            mac.Kit.ns_event(),
-            mac.sel(
-                c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
-            ),
-            kind, window_point(x, y), 0, mac.Real { it: timestamp() }, mac.Kit.i64_of(window(), mac.sel(c"windowNumber")), .None,
-            0, clicks, mac.Real32 { it: pressure },
-        ))
-    })
-}
+fn post_mouse(what: mac.PostedMouse, right: bool, x: f64, y: f64, clicks: i64) needs { mac.Sys } { mac.post_mouse(what, right, x, y, clicks) }
 
 /// `touch` and `momentum`: 0 none, 1 began, 2 changed, 3 ended.
 fn scroll(x: f64, y: f64, dx: f64, dy: f64, precise: bool, touch: u32, momentum: u32) needs { mac.Sys, SelfTest } {
@@ -221,6 +180,55 @@ fn cross(enter: bool, x: f64, y: f64) needs { mac.Sys, SelfTest } {
             mac.Kit.send_obj(view(), mac.sel(c"mouseExited:"), e)
         }
     })
+}
+
+/// The pointer at a point of the window, which counts from the bottom left, dragging the files on the
+/// clipboard. In the pool of the caller.
+priv fn held_at(x: f64, y: f64) -> mac.Obj needs { mac.Sys, SelfTest } {
+    let c = fake_class()
+    say_number(c, FAKE_X, x)
+    say_number(c, FAKE_Y, y)
+    mac.pooled(move mac.Kit.own(c, mac.sel(c"new")))
+}
+
+/// Where `target` says that a mouse event at this point is.
+fn pointer_in(target: mac.Obj, x: f64, y: f64) -> (f64, f64) needs { mac.Sys, SelfTest } {
+    in_pool(|| {
+        let p = mac.view_point(target, held_at(x, y))
+        (p.x, p.y)
+    })
+}
+
+/// Drags the files on the clipboard in, on and out again. What `target` answered to the first two.
+fn drag_past(target: mac.Obj, x: f64, y: f64) -> (u64, u64) needs { mac.Sys, SelfTest } {
+    in_pool(|| {
+        let entered = Input.answer_to(target, mac.sel(c"draggingEntered:"), held_at(x, y))
+        let moved = Input.answer_to(target, mac.sel(c"draggingUpdated:"), held_at(x, y))
+        mac.Kit.send_obj(target, mac.sel(c"draggingExited:"), held_at(x, y))
+        (entered, moved)
+    })
+}
+
+/// Drags them in and lets go. Whether `target` took them.
+fn drop_on(target: mac.Obj, x: f64, y: f64) -> bool needs { mac.Sys, SelfTest } {
+    in_pool(|| {
+        let _ = Input.answer_to(target, mac.sel(c"draggingEntered:"), held_at(x, y))
+        mac.Kit.ask_obj(target, mac.sel(c"performDragOperation:"), held_at(x, y))
+    })
+}
+
+/// Whether Finder's files are among what `target` told AppKit it takes.
+fn takes_files(target: mac.Obj) -> bool needs { mac.Sys } {
+    in_pool(|| {
+        let kinds = mac.Kit.get(target, mac.sel(c"registeredDraggedTypes"))
+        mac.Kit.ask_obj(kinds, mac.sel(c"containsObject:"), mac.ns("public.file-url"))
+    })
+}
+
+/// A view as the window has it, but in no window. `mac.let_go` ends it.
+fn loose_view() -> mac.Obj needs { mac.Sys } {
+    let frame = mac.Rect { origin: mac.Point { x: 0.0, y: 0.0 }, size: mac.Size { width: 360.0, height: 240.0 } }
+    in_pool(|| { mac.keep(move mac.new_view(frame, true)) })
 }
 
 /// What the Character Viewer and the end of a composition call.
@@ -298,8 +306,49 @@ fn cancel_panel() -> bool needs { mac.Sys, SelfTest } {
     true
 }
 
-/// The person's clipboard is left alone.
-fn use_private_pasteboard() needs { mac.Sys } { mac.with_shell({ s => s.pasteboard = .Some("napkin.mac.selftest") }) }
+fn bitmap(png: [u8]) -> Option<mac.Obj> needs { mac.Sys, SelfTest } {
+    let data = mac.Kit.data_of(mac.Kit.ns_data(), mac.sel(c"dataWithBytes:length:"), png, png.len())
+    mac.Kit.find_obj(mac.Kit.ns_bitmap(), mac.sel(c"imageRepWithData:"), data)
+}
+
+/// Puts a PNG file on the clipboard, or the same picture as a TIFF alone.
+fn copy_picture(png: [u8], tiff: bool) needs { mac.Sys, SelfTest } {
+    in_pool(|| {
+        let _ = mac.Kit.i64_of(mac.clipboard(), mac.sel(c"clearContents"))
+        let data = mac.Kit.data_of(mac.Kit.ns_data(), mac.sel(c"dataWithBytes:length:"), png, png.len())
+        if tiff && bitmap(png) is .Some(b) { data = mac.Kit.get(b, mac.sel(c"TIFFRepresentation")) }
+        let kind = mac.ns(if tiff { "public.tiff" } else { "public.png" })
+        let _ = mac.Kit.ask_obj_obj(mac.clipboard(), mac.sel(c"setData:forType:"), data, kind)
+    })
+}
+
+fn copy_file(path: str) needs { mac.Sys, SelfTest } {
+    in_pool(|| {
+        let _ = mac.Kit.i64_of(mac.clipboard(), mac.sel(c"clearContents"))
+        let url = mac.Kit.get_obj_bool(mac.Kit.ns_url(), mac.sel(c"fileURLWithPath:isDirectory:"), mac.ns(path), false)
+        let _ = mac.Kit.ask_obj(
+            mac.clipboard(), mac.sel(c"writeObjects:"),
+            mac.Kit.get_obj(mac.Kit.ns_array(), mac.sel(c"arrayWithObject:"), url),
+        )
+    })
+}
+
+/// Which of red, green and blue each pixel of a 3×2 picture has: `100 010 …`.
+fn colors_of(png: [u8]) -> str needs { mac.Sys, SelfTest } {
+    let out = ""
+    in_pool(|| {
+        if bitmap(png) is .Some(b) {
+            for i in 0..6i64 {
+                let color = Input.color_at(b, mac.sel(c"colorAtX:y:"), i % 3, i / 3)
+                for part in [c"redComponent", c"greenComponent", c"blueComponent"] {
+                    out.push(if mac.Kit.real_of(color, mac.sel(part)).it > 0.5 { "1" } else { "0" })
+                }
+                out.push(" ")
+            }
+        }
+    })
+    out
+}
 
 fn cursor_ok(icon: mac.CursorIcon) -> bool needs { mac.Sys } {
     in_pool(|| { icon == .Default || mac.cursor_of(icon) != mac.Kit.get(mac.Kit.ns_cursor(), mac.sel(c"arrowCursor")) })

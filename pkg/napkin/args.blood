@@ -86,6 +86,8 @@ pub struct ApiArgs {
     body: Option<str>
     url: str
     project: str
+    /// The board, when it is not the one in front.
+    board: Option<str>
     agent: Option<str>
     token: Option<str>
     fields: bool
@@ -96,6 +98,10 @@ pub struct BenchArgs {
     slides: u64
     frames: u64
     json: bool
+}
+
+pub struct UpdateArgs {
+    check: bool
 }
 
 pub enum Request {
@@ -109,6 +115,7 @@ pub enum Request {
     Patch(PatchArgs)
     Api(ApiArgs)
     Bench(BenchArgs)
+    Update(UpdateArgs)
 }
 
 fn text(m: Matches, id: str) -> str { m.value(id) ?? "" }
@@ -209,10 +216,12 @@ fn request(name: str, m: Matches) -> Request {
             body: m.value("body"),
             url: text(m, "url"),
             project: text(m, "project"),
+            board: m.value("board"),
             agent: m.value("agent"),
             token: m.value("token"),
             fields: m.flag("fields"),
         })
+        "update" => .Update(UpdateArgs { check: m.flag("check") })
         _ => .Bench(BenchArgs {
             deck: text(m, "deck"),
             slides: whole(m, "slides") ?? 20,

@@ -14,3 +14,17 @@ priv fn own_fonts() -> txt.Fonts needs { sk.Lib, std.sys.Fs } {
     }
     txt.Fonts.new()
 }
+
+test "padding that a calculation makes negative takes nothing from an inline box" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let highs: Vec<f32> = []
+        for padding in ["0", "calc(10% - 90px)", "calc(1% - 50px)"] {
+            let t = dom.parse("<body style='margin:0;font:20px/30px Liberation Serif,Times New Roman'><p>one <b style='padding:$padding'>two</b>")
+            let s = css.compute(t, css.Input { env: css.Env { width: 200.0, height: 100.0 }, base: "file:///x" })
+            let fonts = own_fonts()
+            let l = compute(t, s, mut fonts, [], 200.0, 100.0)
+            for i in 0..t.nodes.len() { if t.nodes[i].kind == .Element && t.nodes[i].tag == "b" { highs.push(l.boxes[l.of_node[i].to_u64()].border.h) } }
+        }
+        assert highs.len() == 3 && highs[0] > 15.0 && highs[1] == highs[0] && highs[2] == highs[0]
+    }
+}

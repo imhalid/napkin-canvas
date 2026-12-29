@@ -8,6 +8,9 @@ pub const DEFAULT_CANVAS_URL: str = "http://127.0.0.1:4318"
 /// Header carrying the calling agent's display name.
 pub const AGENT_HEADER: str = "X-Canvas-Agent"
 
+/// Header naming the board a call is about, and the one an answer is from.
+pub const BOARD_HEADER: str = "x-canvas-board"
+
 priv const LOOPBACK_CONNECT_SECONDS: u64 = 5
 priv const CONNECT_SECONDS: u64 = 10
 priv const REQUEST_SECONDS: u64 = 120
@@ -159,7 +162,7 @@ impl std.Show for CanvasClient {
 pub fn CanvasClient.new(base_url: str) -> CanvasClient { CanvasClient.with_token(base_url, .None) }
 
 pub fn CanvasClient.with_token(base_url: str, token: Option<str>) -> CanvasClient {
-    let trimmed = base_url.trim()
+    let trimmed = web.split_query(base_url.trim(), "board").0
     let end = trimmed.len()
     while end > 0 && trimmed.byte(end - 1) == '/' { end -= 1 }
     let base = if end == 0 { DEFAULT_CANVAS_URL.clone() } else { trimmed[0..end].clone() }
@@ -187,11 +190,13 @@ pub fn CanvasClient.call(c: CanvasClient, op: str, project: str, agent: Option<s
 {
     let never = web.Stop.new()
     defer never.release()
-    perform(c, op, project, agent, payload, never)?
+    let from = ""
+    perform(c, "", op, project, agent, payload, never, mut from)?
 }
 
-/// [[CanvasClient.call]] that gives up when `stop` says so.
-priv fn perform(c: CanvasClient, op: str, project: str, agent: Option<str>, payload: std.json.Value, stop: web.Stop) -> std.json.Value
+/// [[CanvasClient.call]] that gives up when `stop` says so. `board` names the board to ask, the one
+/// in front when empty; `from` becomes the one that answered, also when it refused.
+priv fn perform(c: CanvasClient, board: str, op: str, project: str, agent: Option<str>, payload: std.json.Value, stop: web.Stop, mut from: str) -> std.json.Value
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process }
     fails { McpError }
 {
@@ -209,6 +214,12 @@ priv fn perform(c: CanvasClient, op: str, project: str, agent: Option<str>, payl
         }
         headers.push((ascii_lower(AGENT_HEADER), name.clone()))
     }
+    if !board.is_empty() {
+        if !is_header_value(board) {
+            fail McpError.InvalidParams("the board `$board` in the server address cannot be sent in an HTTP header: use the address from the menu of its tab")
+        }
+        headers.push((BOARD_HEADER.clone(), board.clone()))
+    }
     let request = Request {
         url: c.endpoint(op, project),
         base_url: c.base_url(),
@@ -223,6 +234,7 @@ priv fn perform(c: CanvasClient, op: str, project: str, agent: Option<str>, payl
     } else {
         exchange(request, stop)?
     }
+    from = reply.board.clone()
     decode_reply(reply)?
 }
 
@@ -239,8 +251,8 @@ priv fn decode_reply(reply: Reply) -> std.json.Value fails { McpError } {
         true
     }
     if blank { return vobj([("ok", vbool(true))]) }
-    match parse_json(reply.body.view_of()) {
-        .Ok(value) => value.clone()
+    match move parse_json(reply.body.view_of()) {
+        .Ok(value) => move value
         .Err(_) => .Str(std.text.from_utf8_lossy(reply.body.view_of()))
     }
 }

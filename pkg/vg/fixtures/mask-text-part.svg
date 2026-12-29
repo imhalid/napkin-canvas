@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<defs><linearGradient id="g"><stop stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>
+<mask id="m" maskUnits="userSpaceOnUse" width="200" height="200"><rect width="200" height="200" fill="url(#g)"/></mask></defs>
+<text x="10" y="100" font-family="Times" font-size="28"><tspan mask="url(#m)">masked</tspan> or not</text>
+</svg>

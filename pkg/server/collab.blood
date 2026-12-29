@@ -229,7 +229,8 @@ priv struct Outlook {
 
 priv fn outlook(p: model.PresenceHub, now: u64) -> Outlook {
     let agents = p.agents()
-    for i in 0..agents.len() { agents[i].last_seen_ms = 0 }
+    // Not when it was last here, but whether it goes on working.
+    for i in 0..agents.len() { agents[i].last_seen_ms = if agents[i].is_working(now) { 1 } else { 0 } }
     Outlook { now, agents, claims: p.claims(now) }
 }
 
@@ -289,6 +290,17 @@ pub fn ProjectHub.join(h: ProjectHub, agent: str, status: model.AgentStatus, not
     }
     h.wake_told()
     out
+}
+
+/// Takes the agent, and what it claimed, off the project.
+pub fn ProjectHub.leave(h: ProjectHub, agent: str) needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let _ = s.presence.leave(agent)
+        tell_if_changed(mut s, h.project, before)
+    }
+    h.wake_told()
 }
 
 /// What `agent.cursor` changes; nothing stays as it was.
@@ -480,6 +492,16 @@ priv fn set_waker(mut s: HubState, id: u64, move waker: std.sys.Waker) -> Option
     std.mem.replace(mut s.listeners[at].waker, .Some(move waker))
 }
 
+/// The next event, however long it takes. Like every wait without a limit it costs nothing meanwhile.
+pub fn Subscription.wait(s: Subscription) -> Heard {
+    let now = s.next(0)
+    if !(now is .Quiet) { return now }
+    match (try s.events.recv()) {
+        .Ok(event) => .Event(event)
+        .Err(_) => .Quiet
+    }
+}
+
 /// The next event, waiting up to `timeout_ms` (0 only looks, for a thread that must not block).
 pub fn Subscription.next(s: Subscription, timeout_ms: u64) -> Heard {
     if s.events.try_recv() is .Ok(event) { return .Event(event) }
@@ -654,12 +676,13 @@ pub fn CollabState.maintain(c: CollabState, idle_ms: u64) needs { std.sys.Clock 
     }
 }
 
-/// Wakes every waiter of every project.
-fn CollabState.ring_all(c: CollabState) {
+/// Wakes every waiter and every listener of every project.
+fn CollabState.wake_all(c: CollabState) {
     for project in c.projects() {
         let hub = c.hub(project)
         defer ProjectHub.release(move hub)
         hub.ring_all()
+        let _ = hub.publish(.Ping { timestamp_ms: 0 })
     }
 }
 

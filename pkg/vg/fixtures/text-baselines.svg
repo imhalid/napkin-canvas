@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<style>.m { alignment-baseline: middle } .up { baseline-shift: super; font-size: 60% }</style>
+<path d="M0 25h200M0 60h200M0 95h200M0 130h200" stroke="#999"/>
+<g font-family="Times" font-size="22">
+<text class="m" x="5" y="25">Hxg<tspan fill="red">on</tspan></text><text x="70" y="25" alignment-baseline="hanging" dominant-baseline="central">Hxg</text><text x="130" y="25">E=mc<tspan class="up">2</tspan></text>
+<text x="5" y="60" baseline-shift="super">Hx<tspan fill="red" font-size="14">up</tspan></text><text x="70" y="60" baseline-shift="-8">Hxg</text><g baseline-shift="super"><text x="130" y="60">Hxg</text></g>
+<text x="5" y="95" dominant-baseline="middle">Hx<tspan fill="red" dominant-baseline="no-change">no</tspan></text><text x="70" y="95" dominant-baseline="hanging">Hx<tspan fill="red" dominant-baseline="auto">au</tspan></text><text x="130" y="95" dominant-baseline="text-top">Hxg</text>
+</g>
+<!-- Heights are whole pixels of the picture, not of so small a space. -->
+<g transform="translate(5 130) scale(8)" font-family="Times" font-size="2.6"><text dominant-baseline="central">Hxg</text><text x="8" dominant-baseline="text-before-edge">Hxg</text><text x="16" text-decoration="overline line-through">Hxg</text></g>
+</svg>

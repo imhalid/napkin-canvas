@@ -9,7 +9,7 @@ test "shortcuts go by the key's place whatever the layout" {
     assert shortcut_key(.Character("+"), .Code(.Equal)) == "="
     assert shortcut_key(.Named(.Escape), .Code(.Escape)) == "Escape"
     assert shortcut_key(.Named(.ArrowLeft), .Code(.ArrowLeft)) == "ArrowLeft"
-    assert shortcut_key(.Character("5"), .Code(.Digit5)) == "5"
+    assert shortcut_key(.Character("5"), .Code(.Digit5)) == "Digit5"
     assert shortcut_key(.Dead("´"), .Unidentified(9)) == ""
 }
 

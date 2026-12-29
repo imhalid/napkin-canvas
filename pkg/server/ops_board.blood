@@ -1,6 +1,11 @@
 /// Board operations: reading it, and adding, changing, removing and connecting cards.
 namespace server
 
+/// Enough of a picture file to hold its size, after the camera's notes and a colour profile.
+priv const HEAD_BYTES: u64 = 256 * 1024
+/// The most of one that is read when its beginning does not say.
+priv const MOST_READ: u64 = 256 * 1024 * 1024
+
 priv fn board_get(ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
     let board = board_of(ctx)?
     let (agents, claims) = ctx.hub.agents_and_claims()
@@ -33,7 +38,7 @@ priv fn card_add(ctx: Ctx, input: Input) -> str needs { OpServices } fails { Ser
         let image = image_ref(ctx, raw)?
         if !is_url(image) {
             if add.w.is_none() && add.h.is_none() {
-                let (w, h) = image_frame(size_of_image(image))
+                let (w, h) = frame_of(image)
                 add.w = .Some(w)
                 add.h = .Some(h)
             }
@@ -51,12 +56,47 @@ priv fn card_add(ctx: Ctx, input: Input) -> str needs { OpServices } fails { Ser
     to_json(card)
 }
 
-priv fn size_of_image(file: str) -> Option<[u32; 2]> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(file)) catch { _ => return .None }
-    image_size(bytes)
+/// On-board size of an image card for a picture file, from what the file says of itself: nothing is
+/// unpacked. None when it is not a picture.
+pub fn picture_frame(file: str) -> Option<(f64, f64)> needs { mac.ImageIo, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = beginning_of(file, HEAD_BYTES)?
+    let size = picture_size(bytes)
+    if size.is_none() && !is_svg_text(bytes) {
+        // Before the size there may be a preview.
+        if bytes.len() < HEAD_BYTES { return .None }
+        size = picture_size(std.sys.Fs.read_regular_bounded(file, MOST_READ)?)
+        if size.is_none() { return .None }
+    }
+    .Some(image_frame(size))
 }
 
-/// On-board size of an image card: as for artboards, 480 wide (less for tall images).
+/// Width and height of a picture as it is shown, from its header. None when there is none that says it.
+pub fn picture_size(bytes: [u8]) -> Option<[u32; 2]> needs { mac.ImageIo } {
+    if image_size(bytes) is .Some(size) { return .Some(size) }
+    // Of some kinds only the system knows.
+    if mac.image_dimensions(bytes) is .Some((w, h)) { .Some([w, h]) } else { .None }
+}
+
+/// The same with the size of other cards for what cannot be read.
+priv fn frame_of(file: str) -> (f64, f64) needs { mac.ImageIo, std.sys.Fs } {
+    match (try picture_frame(file)) {
+        .Ok(.Some(frame)) => frame
+        _ => image_frame(.None)
+    }
+}
+
+/// The first `most` bytes of a file, or all of a shorter one.
+priv fn beginning_of(file: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(file, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    while out.len() < most {
+        if std.sys.Fs.read_at(fd, out.len(), most - out.len(), mut out)? == 0 { break }
+    }
+    out
+}
+
+/// As for artboards, 480 wide (less for tall images).
 priv fn image_frame(size: Option<[u32; 2]>) -> (f64, f64) { model.artboard_frame(size ?? [320, 240]) }
 
 priv fn card_update(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {

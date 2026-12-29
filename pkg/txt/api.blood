@@ -317,7 +317,7 @@ pub fn Prepared.hard_lines(p: Prepared) -> (Vec<f32>, Vec<(u32, u64)>) {
     (wide, floats)
 }
 /// Breaks and aligns the lines in a content box `width` wide.
-pub fn Prepared.lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts: LineOptions) -> Paragraph { set_lines(p, s, width, bands, opts) }
+pub fn Prepared.lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts: LineOptions, shapes: Vec<Vec<[f32; 4]>> = []) -> Paragraph { set_lines(p, s, width, bands, opts, shapes) }
 
 /// How high a line is with `line-height: normal`.
 pub fn Fonts.usual_line(mut f: Fonts, move t: css.TextStyle) -> f32 needs { sk.Lib } {
@@ -329,7 +329,11 @@ pub fn Fonts.usual_line(mut f: Fonts, move t: css.TextStyle) -> f32 needs { sk.L
 /// One line in a style, for SVG text and list markers: starts at x 0 with its baseline at y 0. The
 /// spaces at its end are in no line; `Paragraph.width` has them.
 pub fn line(mut fonts: Fonts, s: css.Styles, style: u32, text: str) -> Paragraph needs { sk.Lib } {
-    let p = Prepared { pieces: [.Text { style, id: 0, text: text.clone() }], style, tail: true }
+    line_of(mut fonts, s, style, [.Text { style, id: 0, text: text.clone() }])
+}
+/// The same for a line of several pieces, in the direction of `style`.
+pub fn line_of(mut fonts: Fonts, s: css.Styles, style: u32, move pieces: Vec<Piece>) -> Paragraph needs { sk.Lib } {
+    let p = Prepared { pieces, style, tail: true }
     build(mut p, mut fonts, s)
     for i in 0..p.looks.len() {
         p.looks[i].wrap = false

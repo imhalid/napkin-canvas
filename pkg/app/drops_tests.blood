@@ -1,0 +1,63 @@
+namespace app
+
+test "dropped pictures and pages become cards around the pointer, as one step" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = canonical(temp.path())
+        let (from, dir) = ("$root/from", "$root/board")
+        for folder in [from.clone(), "$from/site.html", dir.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        let page = "<html><head><title>Our &amp; plan</title><meta name=\"canvas-viewport\" content=\"1080x1080\"><link rel=\"stylesheet\" href=\"tokens.css\"></head><body>Hi</body></html>"
+        std.sys.write_text("$from/plan.html", page)?
+        std.sys.write_text("$from/tokens.css", "body { margin: 0 }")?
+        std.sys.write_text("$from/notes.txt", "text")?
+        std.sys.Fs.write("$from/photo.png", plain_png(960, 480))?
+        std.sys.write_text("$dir/old.htm", "<p>Old</p>")?
+        let running = server_in(dir, "drops", true)?
+        defer running.close()
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("drops", model.Board {})? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        v.it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+
+        v.on_event(mut ui, .FilesHovered { x: 10.0, y: 10.0, count: 2 })
+        assert v.hovered_files == 2
+        v.on_event(mut ui, .FilesHoverLeft)
+        assert v.hovered_files == 0
+        v.on_event(mut ui, .FilesHovered { x: 900.0, y: 900.0, count: 2 })
+        v.on_event(mut ui, .FilesDropped { x: 1000.0, y: 900.0, paths: ["$from/plan.html", "$from/photo.png"] })
+        assert v.hovered_files == 0 && v.board.cards.len() == 2 && v.sync.saves == 1
+        let (slide, photo) = (v.board.cards[0].clone(), v.board.cards[1].clone())
+        assert slide.kind == .Artboard && slide.html_path == .Some("$dir/plan.html") && slide.title == .Some("Our & plan")
+        assert slide.viewport == .Some([1080, 1080]) && slide.rect() == model.Rect.new(510.0, 660.0, 480.0, 480.0)
+        assert photo.kind == .Image && photo.image == .Some("$dir/images/photo.png") && photo.rect() == model.Rect.new(1010.0, 660.0, 480.0, 240.0)
+        assert v.it.selected_cards == [slide.id.clone(), photo.id.clone()]
+        assert text_of("$dir/plan.html")? == page && text_of("$from/plan.html")? == page
+        // The watcher leaves it alone, or there would be a second card for it.
+        assert v.manager.guard.is_self_write("$dir/plan.html", watcher.sha256_hex(std.sys.Fs.read("$dir/plan.html")?))
+        assert v.toast.take() is .Some(t) && t.text.contains("plan.html needs tokens.css")
+
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards.is_empty() && is_file("$dir/plan.html")
+        v.on_shortcut(mut ui, "z", true, true, false)
+        assert v.board.cards.len() == 2 && v.board.cards[0].html_path == slide.html_path
+
+        // A page of the board's own folder stays where it is and has one card. Another of the same name goes beside it.
+        v.on_event(mut ui, .FilesDropped { x: 0.0, y: 0.0, paths: ["$dir/old.htm", "$dir/plan.html"] })
+        assert v.board.cards.len() == 3 && v.board.cards[2].html_path == .Some("$dir/old.htm") && v.board.cards[2].title == .Some("old")
+        assert v.toast.take() is .Some(t) && t.text == "1 of 2 not added: plan.html is on the board already"
+        std.sys.write_text("$dir/tokens.css", "")?
+        v.on_event(mut ui, .FilesDropped { x: 0.0, y: 0.0, paths: ["$from/plan.html"] })
+        assert v.board.cards.len() == 4 && v.board.cards[3].html_path == .Some("$dir/plan-2.html") && v.toast.is_none()
+
+        // Neither of these has a card.
+        let saves = v.sync.saves
+        v.on_event(mut ui, .FilesDropped { x: 0.0, y: 0.0, paths: ["$from/site.html"] })
+        assert v.toast.take() is .Some(t) && t.text.contains("site.html is a folder")
+        v.on_event(mut ui, .FilesDropped { x: 0.0, y: 0.0, paths: ["$from/notes.txt"] })
+        assert v.toast.take() is .Some(t) && t.text.starts_with("Not added: notes.txt is neither")
+        assert v.board.cards.len() == 4 && v.sync.saves == saves
+    }
+}

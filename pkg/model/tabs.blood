@@ -1,0 +1,67 @@
+/// The tabs of the window, kept in `tabs.json` beside the list of boards, so that they are there
+/// again when the app opens.
+namespace model
+
+/// Starts in a row that may end before the tabs were kept again. After them the next start opens none:
+/// a board that ends the app would do so every time.
+priv const MOST_STARTS: u32 = 2
+
+/// Open boards in the order of their tabs, and the place of the one in front.
+@derive(Eq)
+pub struct OpenTabs {
+    pub boards: Vec<BoardRecord> = []
+    pub front: u64 = 0
+}
+
+@derive(std.Json)
+priv struct TabsFile {
+    boards: Vec<BoardRecord> = []
+    front: u64 = 0
+    /// Starts that began with these tabs since they were kept.
+    starts: u32 = 0
+}
+
+/// Written by the window that holds it. Reading never fails: a missing or damaged file has no tabs.
+@derive(Eq, Show)
+pub struct TabList {
+    priv path: str
+}
+
+pub fn TabList.beside(l: BoardList) -> TabList { TabList { path: std.path.join(l.home(), "tabs.json") } }
+
+/// Takes the list for one window, until what this returns is closed or the program ends. `None` when
+/// another window has it.
+pub fn TabList.hold(t: TabList) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(parent_of(t.path) ?? ".") ?? ()
+    let file: std.os.Fd = move (try std.sys.Fs.open("${t.path}.lock", .ReadWriteCreate)).ok() ?? return .None
+    if (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)).is_ok() { return .Some(move file) }
+    std.sys.Fs.close_quiet(move file)
+    .None
+}
+
+/// The tabs of the last time, for a start that is about to open them. None after starts that did not
+/// get as far as `save`.
+pub fn TabList.begin(t: TabList) -> OpenTabs needs { std.sys.Fs } {
+    let file: TabsFile = try {
+        let bytes: Vec<u8> = std.sys.Fs.read(t.path)?
+        std.json.decode_bytes<TabsFile>(bytes)?
+    } catch {
+        std.sys.IoError { .. } => TabsFile {},
+        std.json.Bad { .. } => TabsFile {},
+    }
+    if file.boards.is_empty() || file.starts >= MOST_STARTS { return OpenTabs {} }
+    let tabs: OpenTabs = OpenTabs { boards: file.boards.clone(), front: file.front }
+    t.write(tabs, file.starts + 1) ?? ()
+    tabs
+}
+
+/// Keeps `tabs`. A start does this once it is clear that it can live with them.
+pub fn TabList.save(t: TabList, tabs: OpenTabs) needs { std.sys.Fs } fails { std.sys.IoError } { t.write(tabs, 0)? }
+
+priv fn TabList.write(t: TabList, tabs: OpenTabs, starts: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text: str = std.json.encode_pretty(TabsFile { boards: tabs.boards.clone(), front: tabs.front, starts })
+    text.push("\n")
+    std.sys.Fs.make_dir_all(parent_of(t.path) ?? ".")?
+    // Replaced in one step: a crash leaves the old file or the new one.
+    std.sys.Fs.write_atomic(t.path, std.bytes.of_str(text))?
+}

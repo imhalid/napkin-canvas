@@ -1,0 +1,212 @@
+/// The row of tabs as the person uses it: pressing, dragging and scrolling it, and the menu of a tab.
+///
+/// It knows the boards only by their names and places. What the person asks for is left in `ask` for
+/// `Screens`, which has the boards.
+namespace app
+
+/// How far a pressed tab has to be pulled before it is dragged.
+priv const DRAG_FROM: f64 = 4.0
+/// Between the window buttons and the first tab, and the edge of the window and the first tab in full
+/// screen.
+priv const AFTER_BUTTONS: f64 = 14.0
+priv const AT_EDGE: f64 = 12.0
+
+@derive(Copy, Eq)
+pub enum StripAsk {
+    Show(u64)
+    Close(u64)
+    /// Move the first tab to the place of the second.
+    Move(u64, u64)
+    /// The button after the last tab.
+    Pick
+    Reveal(u64)
+    CopyPath(u64)
+    CopyAddress(u64)
+    OpenWindow(u64)
+}
+
+/// A tab under the pressed button.
+@derive(Copy)
+priv struct Carry {
+    index: u64
+    /// Where in the tab it was pressed, and where in the window.
+    grip: f64
+    from: f64
+    left: f64
+    moving: bool = false
+    /// It was in front already: let go of where it is, it opens its menu.
+    was_front: bool
+}
+
+pub struct Strip {
+    labels: Vec<render.TabLabel> = []
+    pub front: Option<u64> = .None
+    row: render.TabRow = render.TabRow {}
+    pub targets: Vec<render.HudHitTarget> = []
+    scroll: f64 = 0.0
+    /// Where the pointer is, while it is the strip's.
+    cursor: Option<model.Point> = .None
+    pressed: Option<str> = .None
+    carry: Option<Carry> = .None
+    pub menu: Option<u64> = .None
+    /// The next frame scrolls to the tab in front.
+    follow: bool = false
+    /// Something is open over the board that a press on the strip closes.
+    pub covered: bool = false
+    pub ask: Option<StripAsk> = .None
+    /// Where presses are the strip's, as the window was told.
+    told: Option<Vec<(f64, f64, f64, f64)>> = .None
+}
+
+/// Takes the tabs as they are now; whether anything about them is new.
+pub fn Strip.set(mut s: Strip, labels: Vec<render.TabLabel>, front: Option<u64>) -> bool {
+    let same = s.front == front && s.labels.len() == labels.len()
+    if same { for i in 0..labels.len() { if labels[i].name != s.labels[i].name || labels[i].live != s.labels[i].live { same = false } } }
+    if same { return false }
+    if s.front != front || s.labels.len() != labels.len() { s.follow = true }
+    if s.menu is .Some(i) && i >= labels.len() { s.menu = .None }
+    if s.labels.len() != labels.len() { s.carry = .None }
+    s.labels = labels.clone()
+    s.front = front
+    true
+}
+
+/// Whether the pointer at height `y` is the strip's.
+pub fn Strip.has(s: Strip, y: f64) -> bool needs { mac.Sys } { s.menu.is_some() || s.carry.is_some() || s.pressed.is_some() || y < strip_height() }
+
+fn Strip.target_at(s: Strip, at: model.Point) -> str { if render.hud_hit_test(s.targets, at) is .Some(t) { t.id.clone() } else { "" } }
+
+fn Strip.hovered(s: Strip) -> str { if s.cursor is .Some(at) && !(s.carry is .Some(c) && c.moving) { s.target_at(at) } else { "" } }
+
+pub fn Strip.on_moved(mut s: Strip, at: model.Point) needs { mac.Sys } {
+    let before = s.hovered()
+    if s.cursor.is_none() { mac.set_cursor(.Default) }
+    s.cursor = .Some(at)
+    if s.carry is .Some(c) { s.carry_to(c, at.x) }
+    if s.hovered() != before { mac.request_redraw() }
+}
+
+fn Strip.carry_to(mut s: Strip, c: Carry, x: f64) needs { mac.Sys } {
+    if c.index >= s.row.tabs.len() || !c.moving && (x - c.from).abs() < DRAG_FROM { return }
+    let area = s.row.area
+    let width = s.row.tabs[c.index].w
+    let left = std.f64.clamp(x - c.grip, area.x, std.f64.max(area.right() - width, area.x))
+    // Held against an end where there are more tabs, the row goes on under it.
+    let pull = x - c.grip - left
+    if s.row.max_scroll > 0.0 { s.scroll = std.f64.clamp(s.scroll + std.f64.clamp(pull, -12.0, 12.0), 0.0, s.row.max_scroll) }
+    let to = s.row.place_of(c.index, left + s.scroll)
+    if to != c.index { s.ask = .Some(.Move(c.index, to)) }
+    s.menu = .None
+    s.carry = .Some(Carry { index: to, left, moving: true, ..c })
+    mac.request_redraw()
+}
+
+/// The pointer went on to something else.
+pub fn Strip.on_left(mut s: Strip) needs { mac.Sys } {
+    if s.cursor.take().is_some() { mac.request_redraw() }
+}
+
+/// Nothing counts as pressed any more.
+pub fn Strip.let_go(mut s: Strip) needs { mac.Sys } {
+    if s.carry.is_some() || s.pressed.is_some() || s.menu.is_some() { mac.request_redraw() }
+    s.carry = .None
+    s.pressed = .None
+    s.menu = .None
+}
+
+pub fn Strip.on_pressed(mut s: Strip, at: model.Point, button: mac.MouseButton, control: bool) needs { mac.Sys } {
+    s.on_moved(at)
+    mac.request_redraw()
+    let id = s.target_at(at)
+    let tab = index_after(id, render.TAB_PREFIX)
+    let had = s.menu
+    if !id.starts_with(render.TAB_MENU) { s.menu = .None }
+    if button == .Right || button == .Left && control {
+        if tab is .Some(i) { s.menu = .Some(i) }
+        return
+    }
+    if button == .Middle {
+        if tab is .Some(i) { s.ask = .Some(.Close(i)) }
+        return
+    }
+    if button != .Left { return }
+    // Pressing beside an open menu closes it and does nothing else, except on another tab.
+    if had.is_some() && s.menu.is_none() && (tab.is_none() || tab == had) { return }
+    let .Some(i) = tab else {
+        if !id.is_empty() { s.pressed = .Some(id) }
+        return
+    }
+    let was_front = s.front == .Some(i)
+    if !was_front { s.ask = .Some(.Show(i)) }
+    let left = s.row.tabs[i].x - s.scroll
+    s.carry = .Some(Carry { index: i, grip: at.x - left, from: at.x, left, was_front })
+}
+
+pub fn Strip.on_released(mut s: Strip, at: model.Point) needs { mac.Sys } {
+    let id = s.target_at(at)
+    if s.carry.take() is .Some(c) {
+        mac.request_redraw()
+        if !c.moving && c.was_front && index_after(id, render.TAB_PREFIX) == .Some(c.index) { s.menu = .Some(c.index) }
+        s.on_moved(at)
+        return
+    }
+    if s.pressed.take() == .Some(id.clone()) { s.on_click(id) }
+}
+
+fn Strip.on_click(mut s: Strip, id: str) needs { mac.Sys } {
+    mac.request_redraw()
+    if id == render.TAB_NEW { s.ask = .Some(.Pick) }
+    if index_after(id, render.TAB_CLOSE_PREFIX) is .Some(i) { s.ask = .Some(.Close(i)) }
+    let .Some(i) = s.menu else { return }
+    let asks: [(str, StripAsk); 5] = [
+        (render.TAB_MENU_REVEAL, .Reveal(i)), (render.TAB_MENU_COPY_PATH, .CopyPath(i)), (render.TAB_MENU_COPY_ADDRESS, .CopyAddress(i)),
+        (render.TAB_MENU_WINDOW, .OpenWindow(i)), (render.TAB_MENU_CLOSE, .Close(i)),
+    ]
+    for (row, ask) in asks {
+        if row == id {
+            s.menu = .None
+            s.ask = .Some(ask)
+        }
+    }
+}
+
+pub fn Strip.on_wheel(mut s: Strip, dx: f64, dy: f64) needs { mac.Sys } {
+    if s.carry.is_some() { return }
+    s.menu = .None
+    s.scroll = std.f64.clamp(s.scroll - if dx.abs() > dy.abs() { dx } else { dy }, 0.0, s.row.max_scroll)
+    mac.request_redraw()
+}
+
+/// Draws the row over the top of the window, and has the window know where in it presses are ours.
+pub fn Strip.paint(mut s: Strip, mut c: gfx.Canvas, mut ui: render.Ui, theme: render.ThemeMode) needs { mac.Sys, sk.Lib } {
+    let (w, h) = window_size()
+    let height = strip_height()
+    let buttons = mac.title_bar().buttons_end
+    s.paint_in(mut c, mut ui, theme, (w, h), if buttons > 0.0 { buttons + AFTER_BUTTONS } else { AT_EDGE })
+
+    let ours: Vec<(f64, f64, f64, f64)> = []
+    if s.menu.is_some() || s.covered { ours.push((0.0, 0.0, w, height)) } else {
+        for t in s.targets { if index_after(t.id, render.TAB_PREFIX).is_some() || t.id == render.TAB_NEW { ours.push((t.rect.x, 0.0, t.rect.w, height)) } }
+    }
+    if s.told != .Some(ours.clone()) {
+        mac.set_title_bar(height, ours)
+        s.told = .Some(ours)
+    }
+}
+
+/// Draws the row into a window of the size `window`, with its first tab at `left`.
+fn Strip.paint_in(mut s: Strip, mut c: gfx.Canvas, mut ui: render.Ui, theme: render.ThemeMode, window: (f64, f64), left: f64) needs { mac.Sys, sk.Lib } {
+    let (w, h) = window
+    let height = strip_height()
+    s.row = render.TabRow.new(mut ui, (w.to_f32(), height.to_f32()), left.to_f32(), s.labels)
+    s.scroll = std.f64.clamp(s.scroll, 0.0, s.row.max_scroll)
+    if std.mem.replace(mut s.follow, false) && s.front is .Some(i) && s.carry.is_none() { s.scroll = s.row.scroll_to_show(i, s.scroll) }
+    let hovered = s.hovered()
+    s.targets = render.draw_tab_strip(mut c, render.TabStrip {
+        viewport: (w.to_f32(), h.to_f32()), height: height.to_f32(), theme: render.Theme.for_mode(theme), row: s.row, labels: s.labels, front: s.front,
+        hovered: .Some(hovered), scroll: s.scroll.to_f32(), menu: s.menu,
+        carried: if s.carry is .Some(held) && held.moving { .Some((held.index, held.left.to_f32())) } else { .None },
+    }, mut ui)
+    // What is under the pointer may have changed with the frame.
+    if s.hovered() != hovered { mac.request_redraw() }
+}

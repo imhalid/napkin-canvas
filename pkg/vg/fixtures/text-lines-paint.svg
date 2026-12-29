@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<g font-family="Times" font-size="34" text-decoration="line-through">
+<text x="5" y="35" fill="blue" stroke="gold"><tspan fill="green" text-decoration="underline"><tspan fill="pink" stroke="brown">Te</tspan><tspan fill="pink" stroke="brown" text-decoration="underline">xt</tspan></tspan></text>
+<text x="100" y="35" fill="teal">Plain</text>
+</g>
+<g font-family="Times" font-size="34" stroke-width="3">
+<text x="5" y="85" fill="green" stroke="blue" paint-order="stroke" text-decoration="underline">First</text>
+<text x="100" y="85" fill="green" stroke="blue" text-decoration="underline"><tspan paint-order="stroke">Part</tspan></text>
+</g>
+<g font-family="Times" font-size="30"><text x="5" y="130" rotate="5mm">Not turned</text><text x="5" y="170" textLength="0">Not squeezed</text></g>
+</svg>

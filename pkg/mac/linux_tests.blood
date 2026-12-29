@@ -1,0 +1,47 @@
+namespace mac
+
+test "the keys of a Linux keyboard are those of a Mac's by their place" {
+    // The number the kernel has for a key, and what a Mac calls the one in the same place.
+    let cases: [(u32, u32)] = [
+        (30, 0x00), (44, 0x06), (2, 0x12), (15, 0x30), (28, 0x24), (57, 0x31), (14, 0x33), (111, 0x75), (105, 0x7b), (106, 0x7c), (103, 0x7e), (108, 0x7d), (102, 0x73), (107, 0x77),
+    ]
+    for case in cases { assert scancode_of(case.0) == case.1 }
+    let seen: Vec<u32> = []
+    for key in 1..250 {
+        let code = scancode_of(key.to_u32())
+        assert !seen.contains(code)
+        seen.push(code)
+    }
+}
+
+priv fn told(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for byte in std.bytes.of_str(text) { out.push(byte) }
+    out
+}
+
+test "what the window says becomes an event" {
+    let key = said_event(Said { kind: 16, a: 44, b: 8, c: 1 }, told("z\0z\0z\0"))
+    let .KeyboardInput(pressed) = key else { assert false; return }
+    assert pressed.state == .Pressed && !pressed.repeat && pressed.physical_key == .Code(.KeyZ)
+    let held = said_event(Said { kind: 16, a: 105, c: 3 }, [])
+    let .KeyboardInput(again) = held else { assert false; return }
+    assert again.repeat && again.logical_key == .Named(.ArrowLeft)
+    let .ModifiersChanged(mods) = said_event(Said { kind: 17, a: 9 }, []) else { assert false; return }
+    assert mods.shift && mods.meta && !mods.control && !mods.alt
+    let .PointerButton { state, button, x, y, .. } = said_event(Said { kind: 13, a: 1, c: 1, x: 3.0, y: 4.0 }, []) else { assert false; return }
+    assert state == .Pressed && button == .Right && x == 3.0 && y == 4.0
+    let .Ime(.Commit(text)) = said_event(Said { kind: 19 }, told("ã")) else { assert false; return }
+    assert text == "ã"
+    assert said_event(Said { kind: 18 }, []) is .Ime(.Preedit(_, .None))
+    let .FilesDropped { paths, .. } = said_event(Said { kind: 22, x: 1.0, y: 2.0 }, told("/a b.png\0/ç.html\0")) else { assert false; return }
+    assert paths == ["/a b.png", "/ç.html"]
+}
+
+test "a folder dialog is cancelled, answered or not there" {
+    assert said_event(Said { kind: 23, n: 7 }, []) is .DialogClosed { token: 7, path: .None }
+    let .DialogClosed { token: 7, path: .Some(folder) } = said_event(Said { kind: 23, a: 1, n: 7 }, told("/home/x/deck")) else { assert false; return }
+    assert folder == "/home/x/deck"
+    let .DialogClosed { token: 7, path: .Some(none) } = said_event(Said { kind: 23, a: 1, n: 7 }, []) else { assert false; return }
+    assert none.is_empty()
+}

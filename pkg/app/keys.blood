@@ -6,7 +6,7 @@ namespace app
 priv fn shortcut_key(logical: mac.Key, physical: mac.PhysicalKey) -> str {
     if physical is .Code(code) {
         match code {
-            .Digit0 | .Digit1 | .Digit2 => return code.name()
+            .Digit0 | .Digit1 | .Digit2 | .Digit3 | .Digit4 | .Digit5 | .Digit6 | .Digit7 | .Digit8 | .Digit9 => return code.name()
             .Minus => return "-"
             .Equal => return "="
             .BracketLeft => return "["

@@ -706,7 +706,7 @@ priv fn pseudo(mut d: Db, mut s: Draft, parent: u32, depth: u32) fails { Bad } {
                 d.any_visited = true
                 .State(t.word)
             }
-            .TargetCurrent | .Root | .Empty | .AnyLink | .Checked | .Disabled | .Enabled | .ReadOnly | .ReadWrite | .Required | .Optional | .PlaceholderShown | .Default | .Indeterminate | .Defined | .Open => .State(t.word)
+            .TargetCurrent | .Root | .Empty | .AnyLink | .WebkitAnyLink | .Checked | .Disabled | .Enabled | .ReadOnly | .ReadWrite | .Required | .Optional | .PlaceholderShown | .Default | .Indeterminate | .Defined | .Open => .State(t.word)
             .Scope => {
                 d.amp = d.amp || d.in_scope
                 .Scope
@@ -738,7 +738,7 @@ priv fn pseudo(mut d: Db, mut s: Draft, parent: u32, depth: u32) fails { Bad } {
 
 priv fn pseudo_fn(mut d: Db, mut s: Draft, f: W, parent: u32, depth: u32) fails { Bad } {
     match f {
-        .Is | .Matches | .WebkitAny | .MozAny | .Where => {
+        .Is | .WebkitAny | .Where => {
             let list = selector_list(mut d, .Plain, parent, true, depth)?
             if f != .Where {
                 add_spec(mut s, list_spec(d, list))
@@ -751,10 +751,10 @@ priv fn pseudo_fn(mut d: Db, mut s: Draft, f: W, parent: u32, depth: u32) fails 
             s.parts.push(.Not(list))
         }
         .Has => {
-            let outer = d.in_has
+            if d.in_has { fail Bad {} }
             d.in_has = true
             let r = try selector_list(mut d, .Relative, parent, false, depth)
-            d.in_has = outer
+            d.in_has = false
             let list = r?
             add_spec(mut s, list_spec(d, list))
             d.any_has = true

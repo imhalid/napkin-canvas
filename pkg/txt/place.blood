@@ -126,7 +126,7 @@ priv fn has_edges(st: css.Style) -> bool {
 
 /// Whether an inline box is more to Chrome than the text in it.
 priv fn is_real(st: css.Style) -> bool {
-    if has_edges(st) || !(st.position is .Static) || st.opacity < 1.0 || st.outline.width > 0.0 || !st.shadows.is_empty() || !st.backgrounds.is_empty() || st.background.a > 0.0 { return true }
+    if has_edges(st) || !(st.position is .Static) || st.opacity < 1.0 || css.outline_width(st) > 0.0 || !st.shadows.is_empty() || !st.backgrounds.is_empty() || st.background.a > 0.0 { return true }
     for m in st.margin { if !(m is .Px(v) && v == 0.0) { return true } }
     for b in st.border { if b.width > 0.0 { return true } }
     false
@@ -1179,8 +1179,8 @@ priv fn close_fragment(p: Prepared, s: css.Styles, d: Desk, mut out: Paragraph, 
         to = at - margin(s, node.style, f.sides[1], f.width)
     }
     let st = node.style.to_u64()
-    let above = (s.px(s.all[st].padding[f.sides[0]], f.width) ?? 0.0) + s.all[st].border[f.sides[0]].width
-    let below = (s.px(s.all[st].padding[f.sides[2]], f.width) ?? 0.0) + s.all[st].border[f.sides[2]].width
+    let above = s.pad(st, f.sides[0], f.width) + s.all[st].border[f.sides[0]].width
+    let below = s.pad(st, f.sides[2], f.width) + s.all[st].border[f.sides[2]].width
     let first = if b.rtl { edge } else { o.2 }
     let last = if b.rtl { o.2 } else { edge }
     let up = if s.all[st].trim_start { p.looks[node.look.to_u64()].edge_up } else { node.text_up }

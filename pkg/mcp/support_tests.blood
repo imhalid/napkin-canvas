@@ -59,11 +59,27 @@ priv fn mock_canvas(
 )
     needs { std.sys.Net, std.sys.Clock, std.test.Asserts }
 {
+    let replies: Vec<Scripted> = []
+    for _ in 0..count { replies.push(Scripted { status, body: body.clone() }) }
+    mock_replies(ports, requests, replies, delay_ms)
+}
+
+priv struct Scripted {
+    status: u16
+    /// What `X-Canvas-Board` says; no such field when empty.
+    board: str = ""
+    body: str = "{}"
+}
+
+/// [[mock_canvas]] with an answer of its own for each request.
+priv fn mock_replies(ports: std.sync.Channel<u16>, requests: std.sync.Channel<Captured>, replies: Vec<Scripted>, delay_ms: i64)
+    needs { std.sys.Net, std.sys.Clock, std.test.Asserts }
+{
     try {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let _ = ports.send(std.sys.Net.local_port(listener)?)
-        for _ in 0..count {
+        for next in replies {
             let stream = std.sys.Net.accept(listener)?
             defer std.sys.Net.close_quiet(move stream)
             let got: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -76,7 +92,8 @@ priv fn mock_canvas(
                 continue(0)
             }
             std.sys.Clock.sleep(std.time.millis(delay_ms))
-            let reply = "HTTP/1.1 $status Mock\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+            let board = if next.board.is_empty() { "" } else { "x-canvas-board: ${next.board}\r\n" }
+            let reply = "HTTP/1.1 ${next.status} Mock\r\ncontent-type: application/json\r\n${board}content-length: ${next.body.len()}\r\nconnection: close\r\n\r\n${next.body}"
             // A cancelled caller has already hung up.
             std.sys.Net.send(stream, std.bytes.of_str(reply).view_of()) ?? ()
         }

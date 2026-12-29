@@ -1,0 +1,107 @@
+namespace app
+
+/// Presses a button of the mouse and lets it go, as the window tells the board.
+priv fn click_button(mut v: BoardView, mut ui: render.Ui, button: mac.MouseButton, at: model.Point) needs { AppServices } {
+    v.on_event(mut ui, .PointerButton { state: .Pressed, button, x: at.x, y: at.y, clicks: 1, activation: false })
+    v.on_event(mut ui, .PointerButton { state: .Released, button, x: at.x, y: at.y, clicks: 1, activation: false })
+}
+
+/// Draws the board for its controls and clicks one of them. False when it is not there.
+priv fn click_control(mut v: BoardView, mut ui: render.Ui, id: str) -> bool needs { AppServices } {
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 1280.0, 800.0))
+    let targets = v.paint(mut c, mut ui, "")
+    let place = control_at(targets, id)
+    if place is .Ok(at) {
+        v.targets = targets
+        v.on_event(mut ui, .PointerMoved { x: at.x, y: at.y })
+        click_button(mut v, mut ui, .Left, at)
+        // There is no window, so they lie over the cards.
+        v.targets = []
+    }
+    place.is_ok()
+}
+
+test "a right click opens the menu of the cards under it, and its rows do what they say" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.write_text("$dir/page.html", "<h1>Hi</h1>")?
+        let running = server_in(dir, "menu", true)?
+        defer running.close()
+        let deck = with_cards([
+            card("a", .Note, 0.0, 0.0, 200.0, 100.0), card("b", .Note, 300.0, 40.0, 200.0, 100.0), card("c", .Note, 900.0, 700.0, 200.0, 100.0),
+            card("d", .Note, 1300.0, 700.0, 200.0, 100.0), artboard_card("page", "$dir/page.html", 0.0, 1000.0, .Some(1)),
+        ])
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("menu", deck)? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        v.it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+
+        // There is none for the board itself.
+        click_button(mut v, mut ui, .Right, pt(700.0, 400.0))
+        assert v.card_menu.is_none()
+
+        // An agent deletes the card whose menu is open.
+        click_button(mut v, mut ui, .Right, pt(1350.0, 750.0))
+        assert v.card_menu.is_some() && v.it.selected_cards == ["d"]
+        let without = v.board.clone()
+        let _ = without.delete_cards(["d"], .None)
+        hear(mut v, mut ui, v.hub.seq() + 1, without)
+        assert v.card_menu.is_none() && v.board.cards.len() == 4
+
+        // A card that is not selected is selected alone, and Esc closes nothing but the menu.
+        v.it.selected_cards = ["a", "b"]
+        click_button(mut v, mut ui, .Right, pt(950.0, 750.0))
+        assert v.card_menu.is_some() && v.it.selected_cards == ["c"]
+        v.on_key(mut ui, mac.KeyEvent { state: .Pressed, physical_key: .Code(.Escape), logical_key: .Named(.Escape), text: .None, repeat: false })
+        assert v.card_menu.is_none() && v.it.selected_cards == ["c"]
+
+        // Scrolled a little it stays, and goes with the board. So it does for a click beside it.
+        click_button(mut v, mut ui, .Right, pt(950.0, 750.0))
+        v.on_event(mut ui, .MouseWheel { delta: .PointDelta(0.0, 1.0), phase: .Moved, source: .Finger, x: 950.0, y: 750.0 })
+        assert v.card_menu.is_some()
+        v.on_event(mut ui, .MouseWheel { delta: .PointDelta(0.0, 30.0), phase: .Moved, source: .Finger, x: 950.0, y: 750.0 })
+        assert v.card_menu.is_none()
+        v.it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+        click_button(mut v, mut ui, .Right, pt(950.0, 750.0))
+        click_button(mut v, mut ui, .Left, pt(700.0, 400.0))
+        assert v.card_menu.is_none() && v.it.selected_cards.is_empty()
+
+        // Of several selected cards it is the menu of all. The pointer lights a row.
+        v.it.selected_cards = ["a", "b"]
+        click_button(mut v, mut ui, .Right, pt(350.0, 100.0))
+        assert v.it.selected_cards == ["a", "b"] && v.card_menu is .Some(menu) && menu.file.is_none() && !menu.can_copy_png
+        assert click_control(mut v, mut ui, render.CARD_MENU) && v.card_menu.is_some()
+        assert click_control(mut v, mut ui, render.CARD_MENU_TIDY)
+        assert v.card_menu.is_none() && pos(v.board, "a") == (0.0, 0.0) && pos(v.board, "b") == (200.0 + TIDY_GAP, 0.0) && v.sync.saves == 1
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert pos(v.board, "b") == (300.0, 40.0)
+
+        // Ctrl with a click is a right click.
+        v.set_modifiers(mac.ModifiersState { shift: false, control: true, alt: false, meta: false })
+        click_button(mut v, mut ui, .Left, pt(350.0, 100.0))
+        v.set_modifiers(mac.ModifiersState.from_bits(0))
+        assert v.card_menu.is_some() && click_control(mut v, mut ui, render.CARD_MENU_DUPLICATE)
+        assert v.board.cards.len() == 6 && v.it.selected_cards.len() == 2 && !v.it.selected_cards.contains("a")
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards.len() == 4
+
+        click_button(mut v, mut ui, .Right, pt(50.0, 50.0))
+        assert click_control(mut v, mut ui, render.CARD_MENU_FRONT) && ids(v.board) == ["b", "c", "page", "a"]
+        click_button(mut v, mut ui, .Right, pt(50.0, 50.0))
+        assert click_control(mut v, mut ui, render.CARD_MENU_BACK) && ids(v.board) == ["a", "b", "c", "page"]
+        // There is no such row for one card.
+        click_button(mut v, mut ui, .Right, pt(50.0, 50.0))
+        assert !click_control(mut v, mut ui, render.CARD_MENU_ALIGN_TOP) && v.card_menu.is_some()
+        assert click_control(mut v, mut ui, render.CARD_MENU_DELETE) && ids(v.board) == ["b", "c", "page"] && v.card_menu.is_none()
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert ids(v.board) == ["a", "b", "c", "page"]
+
+        // A slide has a file and is a picture.
+        click_button(mut v, mut ui, .Right, pt(50.0, 1050.0))
+        assert v.card_menu is .Some(menu) && menu.file == .Some("$dir/page.html") && menu.can_copy_png
+    }
+}

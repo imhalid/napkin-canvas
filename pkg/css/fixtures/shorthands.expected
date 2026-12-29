@@ -647,7 +647,7 @@ stroke:
   outline-style: solid
 #182 i
   outline-width: 3px
-  outline-style: solid
+  outline-style: auto
 #183 i
 #184 i
   outline-width: 1px

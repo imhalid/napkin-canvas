@@ -76,7 +76,7 @@ priv fn itemize(mut f: Fonts, raw: Vec<Item>, looks: Vec<Look>, text: str, m: Ma
             continue
         }
         let look = looks[it.look.to_u64()]
-        let plain = look.inst != NONE && f.cache.insts[look.inst.to_u64()].plain && !(look.emoji is .Emoji)
+        let plain = look.inst != NONE && f.cache.insts[look.inst.to_u64()].plain && !(look.emoji is .Emoji) && first_for_letters(f, look.set, look.inst)
         if m.scripts.is_empty() && plain {
             x.upright = look.way == UPRIGHT
             x.inst = look.inst

@@ -236,9 +236,19 @@ priv fn filters(mut d: Db) -> V fails { Bad } {
         }
         let w = enter(mut d)
         let arg: V = .Nil
+        let math = peek(d).kind == .Function
         match t.word {
-            .Blur => { arg = if done(d) { .Px(0.0) } else { length(mut d, false, false)? } }
-            .HueRotate => { arg = .Deg(if done(d) { 0.0 } else { angle(mut d, true)? }) }
+            .Blur | .HueRotate => {
+                // Without a unit these are no more a filter in an attribute than in CSS.
+                let old = d.svg_attr
+                d.svg_attr = false
+                defer { d.svg_attr = old }
+                arg = if t.word == .Blur {
+                    if done(d) { .Px(0.0) } else { length(mut d, false, false)? }
+                } else {
+                    .Deg(if done(d) { 0.0 } else { angle(mut d, true)? })
+                }
+            }
             .DropShadow => { arg = shadow(mut d, false)? }
             .Brightness | .Contrast | .Saturate => { arg = if done(d) { .Num(1.0) } else { number_or_share(mut d)? } }
             .Grayscale | .Invert | .Opacity | .Sepia => {
@@ -253,6 +263,11 @@ priv fn filters(mut d: Db) -> V fails { Bad } {
             }
         }
         if arg is .Num(n) && n < 0.0 {
+            if math {
+                close(mut d, w)?
+                out.push(fn_of(mut d, t.word, [.Num(0.0)]))
+                continue
+            }
             leave(mut d, w)
             fail Bad {}
         }
@@ -582,16 +597,22 @@ priv fn shape_args(mut d: Db, f: W) -> V fails { Bad } {
         }
         .Circle | .Ellipse => {
             let extent: W = .Nil
+            let down: W = .Nil
             let sizes: Vec<V> = []
             while !done(d) && kw_here(d) != .At {
-                if (kw_here(d) is .ClosestSide | .ClosestCorner | .FarthestSide | .FarthestCorner) && extent == .Nil {
-                    extent = take_kw(mut d)
-                    // `ellipse(closest-side farthest-side)` has no field: the first one counts.
-                    let _ = one_of_or(mut d, [.ClosestSide, .FarthestSide])
+                if kw_here(d) is .ClosestSide | .ClosestCorner | .FarthestSide | .FarthestCorner {
+                    let w = take_kw(mut d)
+                    if sizes.len() == 0 { extent = w } else { down = w }
+                    sizes.push(.Kw(w))
                 } else {
                     sizes.push(length(mut d, true, false)?)
                 }
             }
+            let corner = extent is .ClosestCorner | .FarthestCorner || down is .ClosestCorner | .FarthestCorner
+            if sizes.len() == 1 && extent != .Nil {
+                sizes.clear()
+                down = extent
+            } else if corner { fail Bad {} }
             if sizes.len() > 2 || (f == .Circle && sizes.len() > 1) || (f == .Ellipse && sizes.len() == 1) {
                 fail Bad {}
             }
@@ -602,7 +623,7 @@ priv fn shape_args(mut d: Db, f: W) -> V fails { Bad } {
             let nil: V = .Nil
             let a = if sizes.len() > 0 { sizes[0] } else { nil }
             let b = if sizes.len() > 1 { sizes[1] } else { nil }
-            fn_of(mut d, f, [.Kw(if extent == .Nil { .ClosestSide } else { extent }), a, b, at.0, at.1])
+            fn_of(mut d, f, [.Kw(if extent == .Nil { .ClosestSide } else { extent }), a, b, at.0, at.1, .Kw(if down == .Nil { .ClosestSide } else { down })])
         }
         .Polygon => {
             let rule: V = .Nil
@@ -663,27 +684,36 @@ priv fn plus(mut d: Db, a: V, b: V) -> V {
     .Calc(d.exprs.len().to_u32() - 1)
 }
 
-/// What `will-change` does ahead of the change: 1 a stacking context, 2 a containing block for
-/// everything inside, 4 a plane as a transform has, 8 a root for `backdrop-filter`.
+/// What `will-change` does ahead of the change: 1 a stacking context and a group, 2 a containing block for
+/// everything inside, 4 a plane as a transform has, 8 a root for `backdrop-filter`, 16 a layer on whole px,
+/// 32 a containing block even as an inline box, 64 one for `position: absolute`, 128 a stacking context
+/// where `z-index` counts, 256 one that does not flatten 3D.
 priv fn will_change(mut d: Db) -> V fails { Bad } {
-    let stacks = false
-    let holds = false
-    let moves = false
-    let effect = false
-    let lands = false
+    let bits = 0u32
     while !done(d) {
-        let w = kw_here(d)
-        moves = moves || (w is .Transform | .Translate | .Rotate | .Scale | .Perspective)
-        lands = lands || (w is .Transform | .Rotate | .Scale | .Perspective)
-        holds = holds || (w is .Transform | .Perspective | .Translate | .Rotate | .Scale | .Filter | .BackdropFilter | .Contain)
-        effect = effect || (w is .Opacity | .Filter | .BackdropFilter | .MixBlendMode | .Mask | .MaskImage | .ClipPath)
-        stacks = stacks || effect || (w is .Isolation | .ZIndex | .Position | .Contain)
-        if !(peek(d).kind is .Ident | .Comma) {
-            fail Bad {}
+        let t = peek(d)
+        if !(t.kind is .Ident | .Comma) { fail Bad {} }
+        if t.kind == .Ident {
+            bits = bits | match prop_of(tok_text(d, t)) {
+                P_TRANSFORM | P_ROTATE | P_SCALE | P_PERSPECTIVE => 2 | 4 | 16
+                P_TRANSLATE => 2 | 4
+                P_TRANSFORM_STYLE | P_OFFSET | P_OFFSET_PATH | P_OFFSET_POSITION | P_CONTAIN => 2 | 256
+                P_FILTER | P_BACKDROP_FILTER => 1 | 2 | 8 | 32
+                P_OPACITY => 1 | 8
+                P_MIX_BLEND_MODE | P_MASK | P_MASK_IMAGE | P_CLIP_PATH => 8 | 256
+                P_ISOLATION | P_WEBKIT_BOX_REFLECT => 256
+                P_POSITION => 64 | 256
+                P_Z_INDEX => 128
+                P_IGNORED | P_NONE => {
+                    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(tok_text(d, t)))
+                    if name == "view-transition-name" || name.starts_with("-webkit-mask-box-image") { 256 } else { 0 }
+                }
+                _ => 0
+            }
         }
         d.at += 1
     }
-    .Num((if stacks { 1.0 } else { 0.0 }) + (if holds { 2.0 } else { 0.0 }) + (if moves { 4.0 } else { 0.0 }) + (if effect { 8.0 } else { 0.0 }) + (if lands { 16.0 } else { 0.0 }))
+    .Num(bits.to_f32())
 }
 /// `contain` as bits.
 priv fn contain(mut d: Db) -> V fails { Bad } {

@@ -31,8 +31,11 @@ priv fn fit_inst(mut f: Fonts, set: u32, inst: u32) needs { sk.Lib } {
     let w = f.cache.sets[set.to_u64()].want
     if w.adjust is .Number { of, value } {
         let k = inst.to_u64()
+        // It takes the place of `size-adjust`.
+        let was = f.cache.insts[k].scale
+        f.cache.insts[k].scale = 1.0
         let own = aspect(mut f, inst, w.size, of)
-        if own > 0.0 && w.size > 0.0 { f.cache.insts[k].scale = floor64(w.size * f.cache.insts[k].scale * value / own) / w.size }
+        f.cache.insts[k].scale = if own > 0.0 && w.size > 0.0 { floor64(w.size * value / own) / w.size } else { was }
     }
 }
 /// Fonts from outside the list are changed as much as the first one in it.

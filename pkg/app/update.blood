@@ -1,0 +1,389 @@
+/// Finds a newer release and puts it in the place of the installed app, for the window and for
+/// `napkin update`. `install.sh` does the same for the first install, with the same names, checks and
+/// variables: a test compares the two.
+///
+/// What is downloaded comes from strangers. Nothing in it is used as a name before `release_of` has
+/// allowed it, nothing is unpacked before its checksum was compared, and no shell sees any of it.
+namespace app
+
+priv const RELEASES: str = "https://github.com/rassul-red/napkin-canvas/releases/latest/download"
+priv const SUMS: str = "SHA256SUMS"
+priv const APP_NAME: str = "Napkin Canvas.app"
+priv const ZIP_START: str = "Napkin-Canvas-"
+priv const ZIP_END: str = "-macos-arm64.zip"
+/// The macOS the app needs.
+priv const LEAST_MACOS: str = "15"
+priv const MOST_SUMS_BYTES: u64 = 65_536
+priv const MOST_ZIP_BYTES: u64 = 536_870_912
+/// How often a tool that runs is asked whether it is still wanted.
+priv const LOOK_NS: u64 = 100_000_000
+
+/// Why there is no update, in words for the person.
+@derive(Eq, Show)
+pub struct UpdateError {
+    pub why: str
+}
+
+/// A release that can be installed.
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub version: str
+    /// The name of its zip: letters, digits, `.` and `-`.
+    pub zip: str
+    /// In small hexadecimal digits.
+    pub sha256: str
+}
+
+/// What `install_release` did.
+pub struct Installed {
+    /// Where the app is.
+    pub app: str
+    /// Another process still runs the version before.
+    pub in_use: bool
+    /// Why the command `napkin` does not lead to it.
+    pub not_linked: Option<str>
+}
+
+// ---- which version is newer
+
+/// `major.minor.patch`, and the words after a `-`.
+priv struct Version {
+    numbers: Vec<u64>
+    pre: Vec<str>
+}
+
+/// A whole number written in digits alone.
+priv fn number_of(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for b in std.bytes.of_str(text) { if !std.text.is_ascii_digit(b) { return .None } }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn version_of(text: str) -> Option<Version> {
+    let end = text.find("-") ?? text.len()
+    let core: str = text[..end].clone()
+    let numbers: Vec<u64> = []
+    for part in std.text.split(core, ".") { numbers.push(number_of(part) ?? return .None) }
+    if numbers.len() != 3 { return .None }
+    let pre: Vec<str> = []
+    if end < text.len() {
+        let words: str = text[end + 1..].clone()
+        for word in std.text.split(words, ".") {
+            if word.is_empty() { return .None }
+            pre.push(word.clone())
+        }
+    }
+    .Some(Version { numbers, pre })
+}
+
+/// Whether `a` came out before `b`. A version with words after it comes before the one without.
+priv fn is_before(a: Version, b: Version) -> bool {
+    for i in 0..3u64 { if a.numbers[i] != b.numbers[i] { return a.numbers[i] < b.numbers[i] } }
+    if a.pre.is_empty() || b.pre.is_empty() { return !a.pre.is_empty() && b.pre.is_empty() }
+    for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+        if a.pre[i] == b.pre[i] { continue }
+        let left = number_of(a.pre[i])
+        let right = number_of(b.pre[i])
+        // `rc.9` comes before `rc.10`, and a number before a word.
+        if left is .Some(x) && right is .Some(y) { return x < y }
+        if left.is_some() || right.is_some() { return left.is_some() }
+        return std.text.cmp(a.pre[i], b.pre[i]) == .Less
+    }
+    a.pre.len() < b.pre.len()
+}
+
+/// Whether `version` is newer than `than`. What is no version never is.
+priv fn is_newer(version: str, than: str) -> bool {
+    let .Some(new) = version_of(version) else { return false }
+    let .Some(old) = version_of(than) else { return false }
+    is_before(old, new)
+}
+
+/// Whether macOS `have` is `least` or later: `15.6.1` is, for `15.0`.
+priv fn is_at_least(have: str, least: str) -> bool {
+    let has = std.text.split(have, ".")
+    let asked = std.text.split(least, ".")
+    for i in 0..asked.len() {
+        let x: u64 = if i < has.len() { number_of(has[i]) ?? 0 } else { 0 }
+        let y: u64 = number_of(asked[i]) ?? return false
+        if x != y { return x > y }
+    }
+    true
+}
+
+// ---- what there is to download
+
+/// The app in one line of `SHA256SUMS`: a checksum, two spaces and the name of its zip.
+priv fn release_of(line: str) -> Option<ReleaseInfo> {
+    if !std.text.is_ascii(line) || line.len() < 66 || line.len() > 160 || line[64..66] != "  " { return .None }
+    let sha256: str = line[..64].clone()
+    for b in std.bytes.of_str(sha256) { if !(std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f') { return .None } }
+    let zip: str = line[66..].clone()
+    let rest = std.text.strip_prefix(zip, ZIP_START) ?? return .None
+    let version = std.text.strip_suffix(rest, ZIP_END) ?? return .None
+    for b in std.bytes.of_str(version) { if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-') { return .None } }
+    if version.contains("..") || version_of(version).is_none() { return .None }
+    .Some(ReleaseInfo { version, zip, sha256 })
+}
+
+/// The app that `SHA256SUMS` names. `None` when it names none, or more than one.
+priv fn release_in(sums: str) -> Option<ReleaseInfo> {
+    let found: Option<ReleaseInfo> = .None
+    for line in std.text.lines(sums) {
+        let .Some(release) = release_of(line) else { continue }
+        if found.is_some() { return .None }
+        found = .Some(release)
+    }
+    found
+}
+
+/// The address of the folder `path`. `curl` takes no space in one.
+priv fn file_url(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Where the files of a release are: `NAPKIN_DOWNLOAD`, an address or a folder, or else the newest one
+/// on GitHub.
+priv fn release_place() -> str needs { std.sys.Env } {
+    let place = std.sys.Env.var("NAPKIN_DOWNLOAD") ?? ""
+    if place.is_empty() { return RELEASES.clone() }
+    if place.starts_with("/") { file_url(place) } else { place }
+}
+
+/// The newest release when it is newer than this program. Gives up when it is no longer `wanted`.
+pub fn newer_release(wanted: () -> bool) -> Option<ReleaseInfo> needs { std.sys.Env, std.sys.Process } fails { UpdateError } {
+    let sums = fetch(SUMS, ["--max-time", "15", "--max-filesize", "$MOST_SUMS_BYTES"], wanted)?
+    let .Some(latest) = release_in(sums) else { fail UpdateError { why: "$SUMS names no app" } }
+    if is_newer(latest.version, server.VERSION) { .Some(latest) } else { .None }
+}
+
+// ---- other programs
+
+/// Runs `cmd` to its end for as long as it is `wanted`.
+priv fn run_tool(cmd: std.sys.Command, wanted: () -> bool) -> std.sys.Output needs { std.sys.Process } fails { UpdateError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let running = true
+        while running {
+            let seen: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(LOOK_NS)
+            if seen is .Err(e) {
+                child.abort()
+                fail e.clone()
+            }
+            running = seen is .Ok(.None)
+            if running && !wanted() {
+                child.abort()
+                fail stopped()
+            }
+        }
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, path } => fail UpdateError { why: "cannot run ${cmd.program}: ${io_text(std.sys.IoError { path: path.clone(), kind })}" }
+        e => fail e
+    }
+}
+
+priv fn stopped() -> UpdateError { UpdateError { why: "it was stopped" } }
+
+priv fn succeeded(out: std.sys.Output) -> bool { out.status is .Code(code) && code == 0 }
+
+/// What a tool of macOS prints, or `None` when it says no. It runs in `dir`, or here when that is empty.
+priv fn ask_tool(program: str, args: [str], dir: str, wanted: () -> bool) -> Option<str> needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, dir)
+    // The same answers whatever the person's language and settings are.
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"])
+    let out = run_tool(cmd, wanted)?
+    if succeeded(out) { .Some(out.stdout.trim().clone()) } else { .None }
+}
+
+/// The first line of what `curl` complained of, without its name and number.
+priv fn complaint_of(out: std.sys.Output) -> str {
+    let lines = out.stderr.trim().split("\n")
+    let said = lines[0].clone()
+    if said.is_empty() { return "curl ended with ${out.status}" }
+    if !said.starts_with("curl: (") { return said }
+    let end = said.find(") ") ?? return said.clone()
+    said[end + 2..].clone()
+}
+
+/// Has `curl` get the file `name` of the release, and returns what it prints. A file that `curl` got is
+/// not marked as downloaded, so macOS opens the app without a warning, as after `install.sh`.
+priv fn fetch(name: str, how: [str], wanted: () -> bool) -> str needs { std.sys.Env, std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command("curl")
+    // `-q` first: the person's own `.curlrc` must not change what is asked.
+    for arg in ["-q", "-fsSL", "--globoff", "--proto", "=https,file", "--proto-redir", "=https", "--connect-timeout", "15"] { std.sys.arg(mut cmd, arg) }
+    for arg in how { std.sys.arg(mut cmd, arg) }
+    for arg in ["--", "${release_place()}/$name"] { std.sys.arg(mut cmd, arg) }
+    let out = run_tool(cmd, wanted)?
+    if !succeeded(out) { fail UpdateError { why: "could not download $name: ${complaint_of(out)}" } }
+    out.stdout.clone()
+}
+
+// ---- installing
+
+/// The app that the program at `exe` is in (`Name.app/Contents/MacOS/napkin`).
+pub fn bundle_of(exe: str) -> Option<str> {
+    let parts = exe.split("/")
+    let n = parts.len()
+    if n < 4 || parts[n - 2] != "MacOS" || parts[n - 3] != "Contents" { return .None }
+    if !parts[n - 4].ends_with(".app") || parts[n - 4].len() <= 4 { return .None }
+    .Some(std.text.join(parts.slice(0, n - 3), "/"))
+}
+
+/// The app this program is in, also when it was started by a link to it.
+pub fn running_app() -> Option<str> needs { std.sys.Fs, std.sys.Process } { bundle_of(canonical(std.sys.Process.self_path() ?? "")) }
+
+/// The version of macOS here. Fails where the app does not run.
+priv fn macos_here(wanted: () -> bool) -> str needs { std.sys.Process } fails { UpdateError } {
+    if !(std.os.target() is .MacOs) { fail UpdateError { why: "the app is for Macs. The README says what runs on Linux." } }
+    let silicon = ask_tool("/usr/sbin/sysctl", ["-n", "hw.optional.arm64"], "", wanted)?
+    if silicon != .Some("1") { fail UpdateError { why: "the app needs a Mac with Apple Silicon (M1 or later), and this one has an Intel processor." } }
+    let macos = ask_tool("/usr/bin/sw_vers", ["-productVersion"], "", wanted)? ?? ""
+    if !is_at_least(macos, LEAST_MACOS) { fail UpdateError { why: "the app needs macOS $LEAST_MACOS or later, and this Mac has macOS $macos." } }
+    macos
+}
+
+/// Where the app may go, the best place first: over the one that is `running`, or where `install.sh`
+/// puts it. `NAPKIN_APP_DIR` leaves no other choice, so that a test cannot reach the real one.
+priv fn places_for(running: Option<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let asked = std.sys.Env.var("NAPKIN_APP_DIR") ?? ""
+    if !asked.is_empty() { return ["${canonical(asked)}/$APP_NAME"] }
+    let places: Vec<str> = []
+    if running is .Some(app) { places.push(app.clone()) }
+    places.push("/Applications/$APP_NAME")
+    if model.home_dir() is .Some(home) { places.push("$home/Applications/$APP_NAME") }
+    places
+}
+
+/// The first of `places` that can be written to, and a new folder beside it to work in: on the same disk,
+/// so that the new app takes the old one's place in one step.
+priv fn make_room(places: Vec<str>, tag: str) -> (str, str) needs { std.sys.Fs } fails { UpdateError } {
+    let why = ""
+    for app in places {
+        let dir = std.path.parent(app) ?? "/"
+        let work = "$dir/.napkin-canvas.$tag"
+        let made: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.create_dir_mode(work, 0o700)?
+        }
+        match made {
+            .Ok(_) => return (app.clone(), work)
+            .Err(e) => why = "could not write to $dir: ${io_text(e)}"
+        }
+    }
+    fail UpdateError { why }
+}
+
+/// Whether anything is at `path`, a link to nothing included.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+/// Puts `fresh` in the place of `app`. What was there goes into `work`: `tidy` brings it back when the
+/// second step fails.
+priv fn swap_apps(fresh: str, app: str, work: str) needs { std.sys.Fs } fails { UpdateError } {
+    if is_there(app) {
+        std.sys.Fs.rename(app, "$work/old.app") catch { e => fail UpdateError { why: "could not replace $app: ${io_text(e)}. Move it to the Trash and try again." } }
+    }
+    std.sys.Fs.rename(fresh, app) catch { e => fail UpdateError { why: "could not put the new version at $app: ${io_text(e)}" } }
+}
+
+/// Clears `work` away. Stopped between the two steps, the old app goes back first, and when it cannot,
+/// it stays where it is.
+priv fn tidy(work: str, app: str) needs { std.sys.Fs } {
+    let old = "$work/old.app"
+    let gone = !(std.sys.Fs.exists(app) ?? false)
+    if gone && is_there(old) && (try std.sys.Fs.rename(old, app)).is_err() { return }
+    std.sys.Fs.remove_tree(work) ?? ()
+}
+
+/// Whether another process runs the app at `app`.
+priv fn is_in_use(app: str) -> bool needs { std.sys.Process } {
+    let own = "${std.sys.Process.pid()}"
+    let pids: Option<str> = ask_tool("/usr/sbin/lsof", ["-t", "$app/Contents/MacOS/napkin"], "", { => true }) ?? .None
+    for pid in std.text.lines(pids ?? "") { if pid != own { return true } }
+    false
+}
+
+/// Whether the file at `path` is an earlier `napkin`, and not another program of that name.
+priv fn is_napkin(path: str) -> bool needs { std.sys.Process } {
+    let kind: Option<str> = ask_tool("/usr/bin/file", ["-b", path.clone()], "", { => true }) ?? .None
+    if !(kind ?? "").contains("Mach-O") { return false }
+    let found: Option<str> = ask_tool("/usr/bin/grep", ["-q", "napkin-canvas", path.clone()], "", { => true }) ?? .None
+    found.is_some()
+}
+
+/// Has the command `napkin` lead to `app`, and says why when it does not. Another program of that name is
+/// left alone.
+priv fn link_command(app: str, tag: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let program = "$app/Contents/MacOS/napkin"
+    let asked = std.sys.Env.var("NAPKIN_BIN_DIR") ?? ""
+    let bin = if asked.is_empty() { "${model.home_dir() ?? ""}/.local/bin" } else { asked }
+    let link = "$bin/napkin"
+    if is_there(link) {
+        let real = canonical(link)
+        if real == canonical(program) { return .None }
+        // A link to nothing is free to take.
+        if is_there(real) && !is_napkin(real) { return .Some("$link is another program and was left alone. The command is $program") }
+    }
+    let fresh = "$link.$tag"
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.symlink(program, fresh)?
+        std.sys.Fs.rename(fresh, link)?
+    }
+    if made is .Ok(_) { return .None }
+    std.sys.Fs.remove(fresh) ?? ()
+    .Some("Could not write $link. The command is $program")
+}
+
+/// Downloads `release`, checks it and puts it in the place of the app, the one that is `running` if it can.
+/// Gives up when it is no longer `wanted`, up to the moment the new app takes the place. A failure leaves
+/// everything as it was.
+pub fn install_release(release: ReleaseInfo, running: Option<str>, wanted: () -> bool) -> Installed
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { UpdateError }
+{
+    let macos = macos_here(wanted)?
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail UpdateError { why: "the system gives no random numbers" } }
+    let tag = "$id"
+    let (app, work) = make_room(places_for(running), tag)?
+    defer tidy(work, app)
+
+    let zip = "$work/${release.zip}"
+    let _ = fetch(release.zip, ["--speed-time", "30", "--speed-limit", "1000", "--max-filesize", "$MOST_ZIP_BYTES", "--output", zip.clone()], wanted)?
+    let sum = ask_tool("/usr/bin/shasum", ["-a", "256", release.zip.clone()], work, wanted)?
+    if sum != .Some("${release.sha256}  ${release.zip}") {
+        fail UpdateError { why: "the checksum of ${release.zip} is wrong. The download may be damaged: try again." }
+    }
+
+    let fresh = "$work/new/$APP_NAME"
+    let unpacked = ask_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), "$work/new"], work, wanted)?
+    // Not a link to somewhere else either.
+    if unpacked.is_none() || !is_dir(fresh) { fail UpdateError { why: "${release.zip} holds no app." } }
+    let signed = ask_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", fresh.clone()], work, wanted)?
+    if signed.is_none() { fail UpdateError { why: "the signature of the app in ${release.zip} is not valid." } }
+    let plist = "$fresh/Contents/Info.plist"
+    let version = ask_tool("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", plist.clone()], work, wanted)? ?? ""
+    if version != release.version { fail UpdateError { why: "the app in ${release.zip} says that it is version $version." } }
+    let least = ask_tool("/usr/bin/plutil", ["-extract", "LSMinimumSystemVersion", "raw", plist.clone()], work, wanted)? ?? LEAST_MACOS.clone()
+    if !is_at_least(macos, least) { fail UpdateError { why: "version $version needs macOS $least or later, and this Mac has macOS $macos." } }
+
+    swap_apps(fresh, app, work)?
+    // The app is there: from here on nothing may fail or be stopped.
+    Installed { app: app.clone(), in_use: is_in_use("$work/old.app"), not_linked: link_command(app, tag) }
+}

@@ -1,0 +1,267 @@
+namespace render
+
+/// `w * h` px of one colour.
+priv fn plain_px(w: i32, h: i32, c: u32) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..w.to_u64() * h.to_u64() { o.push_u32_le(c) }
+    o
+}
+priv fn px_at(t: PreparedTile, x: i32, y: i32) -> u32 { std.bytes.load_u32_le(t.bgra, (y * t.w + x).to_u64() * 4) }
+
+/// Every image is inside of its cell, away from the cell's edges, and no two have the same cell.
+priv fn check_slots(a: ThumbAtlas, keys: [str]) {
+    let ids: Vec<u32> = []
+    a.page_ids(mut ids)
+    let taken: Set<(u32, i32, i32)> = Set.new()
+    for key in keys {
+        let .Some(s) = a.get(key) else { assert false; return }
+        assert ids.contains(s.page.id) && s.page.w == ATLAS_PAGE_SIDE && s.page.h == ATLAS_PAGE_SIDE
+        let (x, y) = (s.src.l.to_i32() / ATLAS_CELL, s.src.t.to_i32() / ATLAS_CELL)
+        assert x >= 0 && x < 8 && y >= 0 && y < 8
+        assert taken.insert((s.page.id, x, y))
+        let cell = gfx.Rect.xywh((x * ATLAS_CELL).to_f32(), (y * ATLAS_CELL).to_f32(), 256.0, 256.0)
+        assert cell.outset(-4.0, -4.0).contains(s.src)
+        assert s.src.width() == s.content_w.to_f32() && s.src.height() == s.content_h.to_f32()
+    }
+}
+priv fn thumb_keys(from: u64, to: u64) -> Vec<str> {
+    let o: Vec<str> = []
+    for i in from..to { o.push("card-$i") }
+    o
+}
+
+test "three hundred images share five pages" {
+    provide { sk.Lib } {
+        let a = ThumbAtlas.new(false)
+        let keys = thumb_keys(0, 300)
+        let new_pages: u64 = 0
+        for i in 0..300u64 {
+            let (w, h) = (1 + (i * 37 % 248).to_i32(), 1 + (i * 91 % 248).to_i32())
+            let .Some((s, write)) = a.put(keys[i], w, h, plain_px(w, h, 0xff000000)) else { assert false; return }
+            assert a.get(keys[i]) == .Some(s) && s.blit().pixels.is_none()
+            assert write.page_id == s.page.id && write.page_side == ATLAS_PAGE_SIDE
+            assert write.x % ATLAS_CELL == 0 && write.y % ATLAS_CELL == 0 && write.w <= ATLAS_CELL && write.h <= ATLAS_CELL
+            assert s.src.l == (write.x + ATLAS_PAD).to_f32() && s.src.t == (write.y + ATLAS_PAD).to_f32()
+            assert write.bgra.len() == write.w.to_u64() * write.h.to_u64() * 4
+            if write.is_new_page { new_pages += 1 }
+        }
+        check_slots(a, keys)
+        assert a.page_count() == 5 && new_pages == 5 && a.slot_count() == 300
+        assert a.bytes() == 5 * 2048 * 2048 * 4 * 4 / 3
+        a.clear()
+        assert a.page_count() == 0 && a.slot_count() == 0 && a.bytes() == 0 && a.get(keys[0]) is .None
+    }
+}
+
+test "cells are used again and empty pages go" {
+    provide { sk.Lib } {
+        let a = ThumbAtlas.new(false)
+        let px = plain_px(20, 10, 0xff112233)
+        let keys = thumb_keys(0, 300)
+        for k in keys { assert a.put(k, 20, 10, px).is_some() }
+        for i in 0..100u64 { a.remove(keys[i * 3]) }
+        a.remove("nobody")
+        assert a.slot_count() == 200 && a.page_count() == 5
+        let left: Vec<str> = []
+        for i in 0..300u64 { if i % 3 != 0 { left.push(keys[i].clone()) } }
+        for k in thumb_keys(300, 400) {
+            let .Some((_, write)) = a.put(k, 20, 10, px) else { assert false; return }
+            assert !write.is_new_page
+            left.push(k.clone())
+        }
+        check_slots(a, left)
+        assert a.slot_count() == 300 && a.page_count() == 5
+
+        // All that one page has
+        let .Some(first) = a.get(left[0]) else { assert false; return }
+        for k in left { if a.get(k) is .Some(s) && s.page == first.page { a.remove(k) } }
+        assert a.page_count() == 4
+        let ids: Vec<u32> = []
+        a.page_ids(mut ids)
+        assert ids.len() == 4 && !ids.contains(first.page.id)
+        for k in left { a.remove(k) }
+        assert a.page_count() == 0 && a.slot_count() == 0
+    }
+}
+
+test "a new image for a key goes where the old one was" {
+    provide { sk.Lib } {
+        let a = ThumbAtlas.new(false)
+        for k in thumb_keys(0, 70) { assert a.put(k, 9, 9, plain_px(9, 9, 1)).is_some() }
+        let .Some(old) = a.get("card-65") else { assert false; return }
+        let .Some((s, write)) = a.put("card-65", 200, 100, plain_px(200, 100, 2)) else { assert false; return }
+        assert s.page == old.page && s.src.l == old.src.l && s.src.t == old.src.t && !write.is_new_page
+        assert s.content_w == 200 && s.content_h == 100 && a.get("card-65") == .Some(s)
+        assert a.slot_count() == 70 && a.page_count() == 2
+        // What cannot be used changes nothing
+        assert a.put("card-65", 200, 100, plain_px(200, 99, 3)).is_none() && a.put("card-65", 0, 100, []).is_none() && a.put("other", -1, -1, plain_px(1, 1, 3)).is_none()
+        assert a.get("card-65") == .Some(s) && a.slot_count() == 70
+    }
+}
+
+test "the pages have a limit" {
+    provide { sk.Lib } {
+        let a = ThumbAtlas.new(false)
+        let px = plain_px(1, 1, 7)
+        for k in thumb_keys(0, 1024) { assert a.put(k, 1, 1, px).is_some() }
+        assert a.page_count() == ATLAS_MAX_PAGES
+        assert a.put("one more", 1, 1, px).is_none() && a.slot_count() == 1024
+        assert a.put("card-1000", 1, 1, px).is_some()
+        a.remove("card-3")
+        assert a.put("one more", 1, 1, px).is_some()
+    }
+}
+
+test "a thousand small tiles share four pages" {
+    provide { sk.Lib } {
+        let a = ThumbAtlas.new_small(false)
+        let (px, keys) = (plain_px(120, 80, 0xff102030), thumb_keys(0, 1000))
+        let taken: Set<(u32, i32, i32)> = Set.new()
+        for k in keys {
+            let .Some(t) = prepare_tile_within(120, 80, px, ATLAS_SMALL_CONTENT) else { assert false; return }
+            let .Some((s, w)) = a.place(k, move t) else { assert false; return }
+            assert (s.content_w, s.content_h) == (120, 80) && small_tile_width(300, 200) == 120
+            assert w.x % ATLAS_SMALL_CELL == 0 && w.y % ATLAS_SMALL_CELL == 0 && w.x + w.w <= 2048 && w.y + w.h <= 2048 && w.w <= ATLAS_SMALL_CELL
+            assert taken.insert((w.page_id, w.x, w.y))
+        }
+        assert a.page_count() == 4 && a.bytes() < 90 * 1024 * 1024
+        // One made for the usual cells does not fit, and what is there stays.
+        assert a.put("card-1", 240, 160, plain_px(240, 160, 7)).is_none() && a.get("card-1").is_some()
+        for k in keys { a.remove(k) }
+        assert a.page_count() == 0
+
+        // With fewer pages allowed than there are, none is added.
+        let few = ThumbAtlas.new(false)
+        for k in thumb_keys(0, 128) { assert few.has_room(1) && few.put(k, 1, 1, plain_px(1, 1, 7)).is_some() }
+        few.limit_pages(1)
+        assert !few.has_room(0) && few.put("more", 1, 1, plain_px(1, 1, 7)).is_none() && few.slot_count() == 128
+    }
+}
+
+test "images keep their shape and are not made larger" {
+    for (w, h, cw, ch) in [(1920i32, 1080i32, 248i32, 140i32), (1080, 1920, 140, 248), (248, 248, 248, 248), (249, 100, 248, 100), (30, 20, 30, 20), (5000, 1, 248, 1)] {
+        assert atlas_content_size(w, h) == (cw, ch)
+        let .Some(t) = prepare_tile(w, h, plain_px(w, h, 0xff336699)) else { assert false; return }
+        assert t.content_w == cw && t.content_h == ch
+        assert t.w >= t.content_w + 8 && t.w < t.content_w + 12 && t.w % 4 == 0 && t.w <= ATLAS_CELL
+        assert t.h >= t.content_h + 8 && t.h < t.content_h + 12 && t.h % 4 == 0 && t.h <= ATLAS_CELL
+        for y in 0..t.h { for x in 0..t.w { assert px_at(t, x, y) == 0xff336699 } }
+    }
+    // Half clear, premultiplied: scaling neither darkens nor lightens it
+    let .Some(t) = prepare_tile(600, 300, plain_px(600, 300, 0x80402010)) else { assert false; return }
+    let c = px_at(t, 100, 60)
+    for (shift, want) in [(0u32, 0x10i32), (8, 0x20), (16, 0x40), (24, 0x80)] {
+        let d = (c >> shift & 255).to_i32() - want
+        assert d >= -1 && d <= 1
+    }
+}
+
+test "the edges of an image are repeated around it" {
+    // Each pixel says where it is
+    let (w, h) = (13i32, 6i32)
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w { px.push_u32_le(0xff000000 | y.to_u32() << 8 | x.to_u32()) } }
+    let .Some(t) = prepare_tile(w, h, px) else { assert false; return }
+    assert (t.w, t.h) == (24, 16)
+    for y in 0..t.h {
+        for x in 0..t.w {
+            let (fx, fy) = (std.num.clamp(x - 4, 0, w - 1), std.num.clamp(y - 4, 0, h - 1))
+            assert px_at(t, x, y) == 0xff000000 | fy.to_u32() << 8 | fx.to_u32()
+        }
+    }
+}
+
+/// More than one image went into this pixel.
+priv const MIXED: u32 = 0xffffffff
+/// Whose pixels a page's are.
+priv struct Owners { side: u64, who: Vec<u32> }
+/// The next smaller size.
+priv fn Owners.half(o: Owners) -> Owners {
+    let side = o.side / 2
+    let who: Vec<u32> = Vec.with_capacity(side * side)
+    for y in 0..side {
+        for x in 0..side {
+            let (a, b) = (2 * y * o.side + 2 * x, (2 * y + 1) * o.side + 2 * x)
+            let v = o.who[a]
+            who.push(if o.who[a + 1] == v && o.who[b] == v && o.who[b + 1] == v { v } else { MIXED })
+        }
+    }
+    Owners { side, who }
+}
+/// Whether reading between pixels at `q`, in px of the page, meets only `v`. `scale` is how many of those a pixel has.
+priv fn Owners.only(o: Owners, q: gfx.Point, scale: f32, v: u32) -> bool {
+    let (x, y) = (q.x / scale - 0.5, q.y / scale - 0.5)
+    let (x0, y0) = (x.floor(), y.floor())
+    for (px, wx) in [(x0, 1.0 - (x - x0)), (x0 + 1.0, x - x0)] {
+        for (py, wy) in [(y0, 1.0 - (y - y0)), (y0 + 1.0, y - y0)] {
+            if wx <= 0.0 || wy <= 0.0 { continue }
+            if px < 0.0 || py < 0.0 || px >= o.side.to_f32() || py >= o.side.to_f32() { return false }
+            if o.who[py.to_u64() * o.side + px.to_u64()] != v { return false }
+        }
+    }
+    true
+}
+
+test "no size that is read has a neighbour in it" {
+    provide { sk.Lib } {
+        // Of small cells a page has four times as many
+        for (small, n, most) in [(false, 64u64, ATLAS_MAX_CONTENT), (true, 256, ATLAS_SMALL_CONTENT)] {
+            let a = if small { ThumbAtlas.new_small(false) } else { ThumbAtlas.new(false) }
+            let page = Owners { side: ATLAS_PAGE_SIDE.to_u64(), who: Vec.filled(2048 * 2048, 0u32) }
+            let keys = thumb_keys(0, n)
+            // Large ones first, whose pixels stay beside the smaller ones that take their cells
+            for round in 0..2u32 {
+                for i in 0..n {
+                    let (w, h) = if round == 0 { (most, most) } else { (most - (i % 64).to_i32(), most * 2 / 5 + (i % 64).to_i32()) }
+                    let who = round * 1000 + i.to_u32() + 1
+                    let .Some((_, t)) = a.put(keys[i], w, h, plain_px(w, h, who)) else { assert false; return }
+                    for y in 0..t.h {
+                        for x in 0..t.w { page.who[(t.y + y).to_u64() * page.side + (t.x + x).to_u64()] = std.bytes.load_u32_le(t.bgra, (y * t.w + x).to_u64() * 4) }
+                    }
+                }
+            }
+            assert a.page_count() == 1
+            let scale: f32 = 1.0
+            for level in 0..4u32 {
+                let clean = true
+                for i in 0..n {
+                    let .Some(s) = a.get(keys[i]) else { assert false; return }
+                    let r = s.src.outset(-0.5, -0.5)
+                    for x in [r.l, r.l + 0.7, r.center().x, r.r - 0.7, r.r] {
+                        for y in [r.t, r.t + 0.7, r.center().y, r.b - 0.7, r.b] {
+                            if !page.only(gfx.Point { x, y }, scale, 1001 + i.to_u32()) { clean = false }
+                        }
+                    }
+                }
+                // The first that `gpu` does not read is the first that would show
+                assert clean == (level.to_f32() <= gpu.SHARED_LEVEL)
+                page = page.half()
+                scale *= 2.0
+            }
+        }
+    }
+}
+
+test "without a graphics card each image is kept by itself" {
+    provide { sk.Lib } {
+        let a = ThumbAtlas.new(true)
+        let blue_left = plain_px(10, 4, 0xff0000ff)
+        std.bytes.store_u32_le_slice(mut blue_left, 0, 0xffff0000)
+        let .Some((s, _)) = a.put("a", 10, 4, blue_left) else { assert false; return }
+        assert (s.page.w, s.page.h) == (10, 4) && s.src == gfx.Rect.xywh(0.0, 0.0, 10.0, 4.0)
+        assert s.blit().image == s.page && !s.blit().pixels.is_none()
+        // Red, green, blue, alpha
+        assert s.pixels.pixels(0, 0, 2, 1) == [255, 0, 0, 255, 0, 0, 255, 255]
+        let ui_images = sk.Handles.new()
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 20.0, 8.0))
+        let dst = SkRect.xywh(0.0, 0.0, 20.0, 8.0)
+        put_rrect(mut c, dst, 0.0, s.paint(ui_images.image(s.pixels), dst))
+        let drawn = shot.image_of_picture(c.finish(), ui_images, 20, 8)
+        assert drawn.pixels(12, 6, 1, 1) == [0, 0, 255, 255]
+        drawn.free()
+        let .Some((again, _)) = a.put("a", 20, 20, plain_px(20, 20, 0xff00ff00)) else { assert false; return }
+        assert again.page.id != s.page.id && a.slot_count() == 1 && a.bytes() == 1600
+        a.clear()
+        assert a.bytes() == 0
+    }
+}

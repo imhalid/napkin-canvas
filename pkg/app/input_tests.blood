@@ -720,6 +720,80 @@ test "resizing an artboard keeps its aspect ratio" {
     }
 }
 
+test "a dragged card comes to the lines of the others, not with Cmd held, and Shift keeps it on its axis" {
+    provide { std.sys.Host } {
+        let board = with_cards([card("a", .Note, 0.0, 0.0, 200.0, 100.0), card("b", .Note, 503.0, 300.0, 200.0, 100.0)])
+        let history = new_history()
+        let it = identity()
+        let _ = it.on_pointer_down(pt(50.0, 50.0), mut board, mut history)
+        let _ = it.on_pointer_move(pt(550.0, 90.0), mut board)
+        assert pos(board, "a") == (503.0, 40.0) && !it.guides.is_empty()
+        it.set_modifiers(false, true)
+        let _ = it.on_pointer_move(pt(550.0, 90.0), mut board)
+        assert pos(board, "a") == (500.0, 40.0) && it.guides.is_empty()
+        it.set_modifiers(true, false)
+        let _ = it.on_pointer_move(pt(550.0, 90.0), mut board)
+        assert pos(board, "a") == (503.0, 0.0) && !it.guides.is_empty()
+        it.set_modifiers(false, false)
+        let cmds = it.on_pointer_up(pt(550.0, 90.0), mut board, mut history)
+        assert cmds == [.SaveBoard] && it.guides.is_empty() && history.undo_len() == 1
+
+        // Zoomed out, the same distance on screen is a longer one on the board.
+        it.camera = model.Camera { x: 0.0, y: 0.0, z: 0.25 }
+        let _ = drag(mut it, pt(151.0, 12.5), pt(146.0, 152.5), mut board, mut history)
+        assert pos(board, "a") == (503.0, 560.0)
+    }
+}
+
+test "cards that are dragged together keep their places among themselves" {
+    provide { std.sys.Host } {
+        let board = with_cards([
+            card("a", .Note, 0.0, 0.0, 200.0, 100.0), card("b", .Note, 230.5, 40.0, 100.0, 100.0), card("c", .Note, 900.0, 600.0, 200.0, 100.0),
+        ])
+        let history = new_history()
+        let it = identity()
+        it.selected_cards = ["a", "b"]
+        let _ = drag(mut it, pt(50.0, 50.0), pt(947.0, 250.0), mut board, mut history)
+        assert pos(board, "a") == (900.0, 200.0) && pos(board, "b") == (1130.5, 240.0) && pos(board, "c") == (900.0, 600.0)
+    }
+}
+
+test "a resized card comes to the edges of the others, and never below its least size" {
+    provide { std.sys.Host } {
+        let board = with_cards([card("a", .Note, 0.0, 0.0, 200.0, 100.0), card("b", .Note, 503.0, 300.0, 200.0, 100.0)])
+        let history = new_history()
+        let it = identity()
+        it.selected_cards = ["a"]
+        let _ = drag(mut it, pt(200.0, 50.0), pt(500.0, 50.0), mut board, mut history)
+        assert board.cards[0].rect() == model.Rect.new(0.0, 0.0, 503.0, 100.0) && it.guides.is_empty()
+
+        let narrow = with_cards([card("a", .Note, 0.0, 0.0, 200.0, 100.0), card("b", .Note, 137.0, 300.0, 300.0, 100.0)])
+        let _ = drag(mut it, pt(200.0, 50.0), pt(120.0, 50.0), mut narrow, mut history)
+        assert narrow.cards[0].rect() == model.Rect.new(0.0, 0.0, 140.0, 100.0)
+    }
+}
+
+test "the bracket keys put cards over and under the others, one step each" {
+    provide { std.sys.Host } {
+        let board = with_cards([card("a", .Note, 0.0, 0.0, 100.0, 80.0), card("b", .Note, 20.0, 0.0, 100.0, 80.0), card("c", .Note, 40.0, 0.0, 100.0, 80.0)])
+        let history = new_history()
+        let it = identity()
+        assert key(mut it, "]", false, false, mut board, mut history).is_empty()
+        it.selected_cards = ["a"]
+        assert key(mut it, "]", false, false, mut board, mut history) == [.SaveBoard] && ids(board) == ["b", "c", "a"]
+        // There already.
+        assert key(mut it, "]", false, false, mut board, mut history).is_empty() && history.undo_len() == 1
+        it.selected_cards = ["c", "a"]
+        assert key(mut it, "[", false, false, mut board, mut history) == [.SaveBoard] && ids(board) == ["c", "a", "b"]
+        let _ = key(mut it, "z", true, false, mut board, mut history)
+        assert ids(board) == ["b", "c", "a"]
+        let _ = key(mut it, "z", true, false, mut board, mut history)
+        assert ids(board) == ["a", "b", "c"]
+        let _ = key(mut it, "z", true, true, mut board, mut history)
+        assert ids(board) == ["b", "c", "a"]
+    }
+}
+
 test "arrow keys nudge selected cards" {
     provide { std.sys.Host } {
         let board = with_cards([card("area", .Area, 0.0, 0.0, 600.0, 400.0), card("in", .Note, 50.0, 50.0, 100.0, 80.0), card("other", .Note, 900.0, 0.0, 100.0, 80.0)])

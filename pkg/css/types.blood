@@ -179,8 +179,11 @@ pub enum GridLine {
     SpanNamed { name: str, count: u32 }
 }
 
+/// How wide the line around a box is drawn: `outline: auto` has a width of its own.
+pub fn outline_width(s: Style) -> f32 { if s.outline.style is .Auto { 2.0 * std.f32.max(1.0, s.zoom) } else { s.outline.width } }
+
 @derive(Copy, Eq, Show)
-pub enum LineStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset }
+pub enum LineStyle { None, Hidden, Auto, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset }
 @derive(Copy, Eq, Show)
 pub struct Edge {
     /// Used width: 0 when the style is none or hidden.
@@ -355,12 +358,26 @@ pub enum Shape {
     /// `inset()`, `rect()` and `xywh()`: sides, then corner radii.
     Inset { sides: [Len; 4], radii: [Pair; 4] }
     Circle { radius: Option<Len>, extent: Extent, at: Pair }
-    Ellipse { radii: Option<Pair>, extent: Extent, at: Pair }
+    /// A side goes by `extent` across and by `down` downwards where `radii` has none or `.Auto`.
+    Ellipse { radii: Option<Pair>, extent: Extent, down: Extent, at: Pair }
     /// `round` is the radius of its corners.
     Polygon { even_odd: bool, points: Vec<Pair>, round: Len }
     Path { even_odd: bool, d: str }
     /// `shape()`
     Commands { even_odd: bool, from: Pair, list: Vec<ShapeCommand> }
+}
+/// The outline of floats of one style and size whose `shape-outside` is a picture, a path or a `shape()`.
+pub struct Outline {
+    style: u32
+    /// The box it is measured in, on the page.
+    w: f32
+    h: f32
+    /// Lines run down the page beside it.
+    down: bool
+    /// The float is an image, which `object-fit` may move.
+    replaced: bool
+    /// Straight pieces, from the corner of that box.
+    lines: Vec<[f32; 4]> = []
 }
 /// A shape of `border-shape` and the box it is measured in.
 pub struct EdgeShape {
@@ -900,6 +917,14 @@ pub struct Style {
     zoom: f32 = 1.0
     /// `will-change` makes it the containing block of everything inside.
     holds_all: bool = false
+    /// The same where it is an inline box, which a transform does nothing to.
+    holds_spans: bool = false
+    /// `will-change: position`: the containing block of what is positioned absolutely.
+    holds_abs: bool = false
+    /// `will-change: z-index`: a stacking context where `z-index` counts.
+    ordered: bool = false
+    /// `will-change` makes it a stacking context, but not a group of its own in a 3D scene.
+    stacks: bool = false
     /// `will-change` names an effect that keeps `backdrop-filter` inside from seeing further out.
     holds_backdrop: bool = false
     /// `will-change: transform`: treated as an element with a transform that does nothing.
@@ -1102,7 +1127,10 @@ pub struct SvgStyle {
     /// start, middle, end
     text_anchor: i32 = 0
     dominant_baseline: str = "auto"
+    alignment_baseline: str = "auto"
     baseline_shift: Len = .Px(0.0)
+    /// 1 for `super`, -1 for `sub`: half the height of the font, up or down.
+    baseline_half: f32 = 0.0
     paint_order: str = "normal"
     non_scaling_stroke: bool = false
     /// `url(#id)` references, as ids; empty for none.
@@ -1145,6 +1173,8 @@ pub struct Styles {
     page_crops: bool = false
     /// By `dom` node id.
     entries: Vec<Entry>
+    /// For SVG elements as a `<use>` shows them, where selectors may find something else.
+    copies: Map<u32, Entry> = Map.new()
     all: Vec<Style>
     svg: Vec<SvgStyle>
     /// Programs of `Len.Calc`.
@@ -1180,6 +1210,8 @@ pub struct Styles {
     containers: Vec<u32> = []
     /// `<object>`s whose data cannot be shown, so that what is in them is. Whoever loads it says so.
     lost: Set<u32> = Set.new()
+    /// What layout asked for with `Layout.asks`.
+    outlines: Vec<Outline> = []
     /// Lengths in the attributes of MathML elements, by `dom` id.
     math: Map<u32, MathLens> = Map.new()
     /// What is behind the page: white, or dark when the root's `color-scheme` is.
@@ -1252,6 +1284,45 @@ pub fn Styles.view_box(s: Styles, st: Style, w: f32, h: f32) -> Option<[f32; 4]>
     if vw > 0.0 && vh > 0.0 { .Some([x, y, vw, vh]) } else { .None }
 }
 
+/// Padding of a style on `side`: a `calc()` that comes out negative is none.
+pub fn Styles.pad(s: Styles, st: u64, side: u64, basis: f32) -> f32 { std.f32.max(0.0, s.px(s.all[st].padding[side], basis) ?? 0.0) }
+/// Centre and radii of a `circle()` or an `ellipse()` in a box `w` by `h`.
+pub fn Styles.oval(s: Styles, shape: Shape, w: f32, h: f32) -> Option<[f32; 4]> {
+    match shape {
+        .Circle { radius, extent, at } => {
+            let x = s.px(at.x, w) ?? (w / 2.0)
+            let y = s.px(at.y, h) ?? (h / 2.0)
+            let (rx, ry) = (to_side(extent, x, w), to_side(extent, y, h))
+            let k = match radius {
+                .Some(l) => std.f32.max(0.0, s.px(l, std.f32.hypot(w, h) / 1.4142135) ?? 0.0)
+                .None => match extent {
+                    .ClosestSide => std.f32.min(rx, ry)
+                    .FarthestSide => std.f32.max(rx, ry)
+                    _ => std.f32.hypot(rx, ry)
+                }
+            }
+            .Some([x, y, k, k])
+        }
+        .Ellipse { radii, extent, down, at } => {
+            let x = s.px(at.x, w) ?? (w / 2.0)
+            let y = s.px(at.y, h) ?? (h / 2.0)
+            let grow: f32 = if extent is .FarthestCorner | .ClosestCorner { 1.4142135 } else { 1.0 }
+            let rx = to_side(extent, x, w) * grow
+            let ry = to_side(down, y, h) * grow
+            if radii is .Some(p) {
+                rx = std.f32.max(0.0, s.px(p.x, w) ?? rx)
+                ry = std.f32.max(0.0, s.px(p.y, h) ?? ry)
+            }
+            .Some([x, y, rx, ry])
+        }
+        _ => .None
+    }
+}
+priv fn to_side(e: Extent, at: f32, size: f32) -> f32 {
+    let a = std.f32.abs(at)
+    let b = std.f32.abs(size - at)
+    if e is .FarthestSide | .FarthestCorner { std.f32.max(a, b) } else { std.f32.min(a, b) }
+}
 /// px of a length against `basis`; `.None` for auto and the content keywords, and for a
 /// percentage of an indefinite (NaN) basis.
 pub fn Styles.px(s: Styles, l: Len, basis: f32) -> Option<f32> {

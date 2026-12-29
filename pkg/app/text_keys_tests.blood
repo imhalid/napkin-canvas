@@ -1,0 +1,19 @@
+namespace app
+
+test "the keys that go by words and lines are those of the system" {
+    let mac = std.os.target() is .MacOs
+    let e = src.InlineTextEditor.plain("n", "one two three")
+    edit_text(mut e, .End, false, false, false)
+    // Cmd goes to the end of the line on a Mac, and Ctrl by words on Linux; both are `primary`.
+    edit_text(mut e, .Backspace, true, false, false)
+    assert e.buffer == (if mac { "" } else { "one two " })
+    let e = src.InlineTextEditor.plain("n", "one two three")
+    edit_text(mut e, .End, false, false, false)
+    edit_text(mut e, .Backspace, false, false, true)
+    assert e.buffer == (if mac { "one two " } else { "one two thre" })
+    let e = src.InlineTextEditor.plain("n", "one two three")
+    edit_text(mut e, .Home, false, false, false)
+    edit_text(mut e, .End, false, true, false)
+    edit_text(mut e, .Delete, false, false, false)
+    assert e.buffer.is_empty()
+}

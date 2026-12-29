@@ -6,12 +6,16 @@ namespace css
 priv struct Counter {
     name: u32
     value: i32
-    /// Depth of the element that made it; it is in scope for that element's later siblings too.
+    /// Depth of the element that made it; it is in scope for that element's later siblings too, unless there is
+    /// one of the name around them.
     depth: u32
+    by: u32
 }
 priv struct Flow {
     counters: Vec<Counter> = []
     quotes: u32 = 0
+    /// The element whose counters are being made.
+    by: u32 = NONE
     list_item: u32 = NONE
     /// Counters below this index are outside `contain: style`: they are read but not changed.
     wall: u64 = 0
@@ -31,7 +35,7 @@ priv fn reset_counter(mut f: Flow, name: u32, value: i32, depth: u32) {
             break
         }
     }
-    f.counters.push(Counter { name, value, depth })
+    f.counters.push(Counter { name, value, depth, by: f.by })
 }
 /// The innermost counter of that name, made here when there is none.
 priv fn counter_at(mut f: Flow, name: u32, depth: u32) -> u64 {
@@ -42,12 +46,20 @@ priv fn counter_at(mut f: Flow, name: u32, depth: u32) -> u64 {
             return k
         }
     }
-    f.counters.push(Counter { name, value: 0, depth })
+    f.counters.push(Counter { name, value: 0, depth, by: f.by })
     f.counters.len() - 1
 }
-priv fn close_counters(mut f: Flow, depth: u32) {
+priv fn close_counters(mut f: Flow, at: u32, depth: u32) {
     while f.counters.len() > 0 && f.counters[f.counters.len() - 1].depth > depth {
         let _ = f.counters.try_pop()
+    }
+    // What element `at` made hides a counter of the same name from what is in it, not from what comes after it.
+    let k = f.counters.len()
+    while k > f.wall && f.counters[k - 1].by == at {
+        k -= 1
+        let j = f.wall
+        while j < k && (f.counters[j].name != f.counters[k].name || f.counters[j].depth >= depth) { j += 1 }
+        if j < k { let _ = try f.counters.remove(k) }
     }
 }
 
@@ -103,6 +115,7 @@ priv fn int_attr(t: dom.Tree, e: u32, name: str) -> Option<i32> {
 /// Runs an element's counters, those that lists have by themselves included, and answers the
 /// number it shows as a list item.
 priv fn enter_counters(d: Db, t: dom.Tree, mut f: Flow, e: u32, s: Style, x: Aux, depth: u32) -> i32 {
+    f.by = e
     let tag: view str = t.nodes[e.to_u64()].tag
     let short = tag.len() < 5 && t.nodes[e.to_u64()].ns == .Html
     if short && (tag == "ol" || tag == "ul" || tag == "menu" || tag == "dir") && !names_counter(d, x.reset, f.list_item) {

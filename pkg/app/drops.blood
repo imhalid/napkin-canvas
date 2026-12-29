@@ -1,0 +1,79 @@
+/// Files dragged onto the window from the Finder: pictures and pages become cards where they are let go of.
+namespace app
+
+/// Whether a file with this name is a page, which an artboard shows.
+priv fn is_page(path: str) -> bool {
+    let ending = name_parts(file_name(path) ?? "").1
+    ending == "html" || ending == "htm"
+}
+
+/// So many files are held over the board; 0 when they are gone again.
+fn BoardView.hover_files(mut v: BoardView, count: u32) needs { mac.Sys } {
+    // Told again for every step of the pointer.
+    if v.hovered_files == count { return }
+    v.hovered_files = count
+    mac.request_redraw()
+}
+
+/// One step of undo, as a paste is. Files that are taken from elsewhere are copied into the board's folder.
+fn BoardView.drop_files(mut v: BoardView, mut ui: render.Ui, at: model.Point, files: [str]) needs { AppServices } {
+    v.hover_files(0)
+    let _ = v.close_menus()
+    v.commit_text(mut ui)
+    if v.it.drag.is_some() { v.pointer_up(mut ui, v.cursor) }
+    v.cursor = at
+    if v.cursor_shown.is_none() {
+        mac.set_cursor(.Default)
+        v.cursor_shown = .Some(.Default)
+    }
+    if files.len() > MOST_FILES { return v.show_toast("Not added: ${files.len()} files, and $MOST_FILES at once is the most") }
+    let cards: Vec<model.CardAddInput> = []
+    let refused: Vec<str> = []
+    let warnings: Vec<str> = []
+    for file in files {
+        match move v.take_dropped(file, mut warnings) {
+            .Ok(card) => cards.push(card)
+            .Err(why) => refused.push(why)
+        }
+    }
+    v.put_cards(mut ui, cards)
+    if refused.is_empty() { return v.tell_warnings(warnings) }
+    v.show_toast(if files.len() == 1 { "Not added: ${refused[0]}" } else { "${refused.len()} of ${files.len()} not added: ${refused[0]}" })
+}
+
+/// The card for a dropped file. What a page leaves behind is said in `warnings`.
+fn BoardView.take_dropped(mut v: BoardView, file: str, mut warnings: Vec<str>) -> Result<model.CardAddInput, str> needs { AppServices } {
+    if is_page(file) && !is_dir(file) { return v.take_page(file, mut warnings) }
+    let name = file_name(file) ?? file.clone()
+    if is_dir(file) { return .Err("$name is a folder. Dropped on the home screen it opens as a board") }
+    if !mac.is_supported_extension(name_parts(name).1) { return .Err("$name is neither an HTML page nor a ${picture_kinds()} picture") }
+    v.take_file(file)
+}
+
+/// The card for a page, which goes into the board's folder unless it is there already.
+fn BoardView.take_page(mut v: BoardView, file: str, mut warnings: Vec<str>) -> Result<model.CardAddInput, str> needs { AppServices } {
+    let name = file_name(file) ?? file.clone()
+    let real = canonical(file)
+    let html = read_shown(real, name, MOST_PAGE) catch { lost => return .Err(lost.why.clone()) }
+    let folder = canonical(v.folder)
+    let path = real.clone()
+    // A page has one card, as it does when an agent opens it.
+    for card in v.board.cards {
+        if card.kind is .Artboard && card.html_path == .Some(real.clone()) { return .Err("$name is on the board already") }
+    }
+    if !real.starts_with("$folder/") {
+        path = std.path.join(folder, free_name(folder, name))
+        // Before it is there: the watcher would put a card for it on the board too.
+        v.manager.guard.mark_self_write(path, html)
+        std.sys.Fs.write_durable(path, html, .Stable) catch { _ => return .Err("$name cannot be saved in the board's folder") }
+        if left_behind(path, name, html) is .Some(why) { warnings.push(why.clone()) }
+    }
+    // Where it comes from its stylesheets are there, and they may say its size.
+    let size = watcher.detect_viewport(real) ?? [1920, 1080]
+    let (w, h) = model.artboard_frame(size)
+    let title = watcher.page_title(std.text.from_utf8_lossy(html)) ?? name_parts(name).0
+    .Ok(model.CardAddInput {
+        kind: .Artboard, w: .Some(w), h: .Some(h), exact: true, title: .Some(title), html_path: .Some(path), viewport: .Some(size),
+        revision: .Some(watcher.sha256_hex(html)),
+    })
+}

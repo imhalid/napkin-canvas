@@ -10,6 +10,8 @@ struct Ink {
     info: [f32; 4] = ZERO
     part: [f32; 4] = ZERO
     image: u64 = 0
+    /// Other images lie beside this one.
+    shared: bool = false
 }
 /// Where drawing is: the matrix to the device and the clip, whose outermost rect is `box`.
 @derive(Copy)
@@ -62,12 +64,16 @@ fn image_ink(t: Texture, place: gfx.Matrix, sampling: i32, tile: i32, part: gfx.
     let (kx, ky) = (t.w.to_f32() / t.real_w.to_f32(), t.h.to_f32() / t.real_h.to_f32())
     let back = gfx.Matrix.scale(kx, ky).concat(back0)
     let c = unit(a)
+    let level = level_of(back, sampling)
+    if t.shared { level = std.f32.min(level, SHARED_LEVEL) }
     .Some(Ink {
         kind: BY_IMAGE | (tile.to_u32() << TILE_SHIFT) | (if sampling == gfx.NEAREST { NEAREST } else { 0 }), color: [c, c, c, c],
         to_paint: [back.sx, back.ky, back.kx, back.sy], paint_at: [back.tx, back.ty],
-        info: [1.0 / t.w.to_f32(), 1.0 / t.h.to_f32(), level_of(back, sampling), 0.0], part: [part.l * kx, part.t * ky, part.r * kx, part.b * ky], image: t.raw,
+        info: [1.0 / t.w.to_f32(), 1.0 / t.h.to_f32(), level, 0.0], part: [part.l * kx, part.t * ky, part.r * kx, part.b * ky], image: t.raw, shared: t.shared,
     })
 }
+/// From the middles of the outermost pixels of `r` to each other: reading there takes nothing from beside it.
+fn middles(r: gfx.Rect) -> gfx.Rect { r.outset(-std.f32.min(0.5, r.width() * 0.5), -std.f32.min(0.5, r.height() * 0.5)) }
 
 /// `None` when this package has no way to paint so.
 fn Gpu.ink(mut g: Gpu, p: gfx.Paint, m: gfx.Matrix) -> Option<Ink> needs { Metal, Cpu } {

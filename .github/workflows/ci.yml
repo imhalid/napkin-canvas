@@ -30,7 +30,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang fontconfig-config fonts-dejavu-core fonts-liberation fonts-noto-core
+            clang libx11-dev libxi-dev libxrandr-dev libxcb-present-dev \
+            fontconfig-config fonts-dejavu-core fonts-liberation fonts-noto-core mesa-vulkan-drivers
       - name: Blood
         run: |
           curl -fsSL -o blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -39,8 +40,9 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood check
+      # On Linux Mesa plays the graphics card. Without one the tests that draw with it would pass and test nothing.
       - name: Tests
-        run: PAINT_OUT="$RUNNER_TEMP" scripts/test.sh
+        run: PAINT_OUT="$RUNNER_TEMP" NEEDS_GPU=1 scripts/test.sh
       # What AppKit and Metal answer can come from the wrong register in a release build alone.
       - name: Tests of mac, release
         if: runner.os == 'macOS'
@@ -54,11 +56,23 @@ jobs:
           target/release/napkin shot examples/tideline/01-brand.html -o "$RUNNER_TEMP/brand.png"
       - run: scripts/stop_test.sh
       - run: scripts/few_threads_test.sh
+      - run: scripts/install_linux_test.sh
+        if: runner.os == 'Linux'
+      - name: The window
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xdotool xclip x11-xkb-utils dbus dbus-daemon imagemagick \
+            libx11-6 libxi6 libxrandr2 libxcursor1 libxext6 libxcb-present0 libxkbcommon0 libdbus-1-3 \
+            python3-gi gir1.2-gtk-3.0 xdg-desktop-portal xdg-desktop-portal-gtk
+          python3 -I tools/linux_window.py --out "$RUNNER_TEMP/window"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: shots-${{ matrix.name }}
-          path: ${{ runner.temp }}/*.p*
+          path: |
+            ${{ runner.temp }}/*.p*
+            ${{ runner.temp }}/window
           if-no-files-found: ignore
 
   docker:

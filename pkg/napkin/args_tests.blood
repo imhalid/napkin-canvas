@@ -32,7 +32,7 @@ test "the table of commands is consistent" {
             for id in a.alongside { assert ids.contains(id) || c.group(id).is_some() }
         }
     }
-    assert names.len() == 11
+    assert names.len() == 12
 }
 
 test "no arguments prints help" {
@@ -201,6 +201,15 @@ test "api flags" {
     assert full.agent == .Some("Claude") && full.token == .Some("api-secret")
     assert api_url(full.url, "artboard.inspect", full.project)?.shown() == "http://127.0.0.1:5000/api/artboard.inspect?project=demo"
     assert refused(["api"]) == .Some(.Missing)
+}
+
+test "update flags" {
+    let .Update(args) = typed(["update"])? else { fail failure("unexpected") }
+    assert !args.check
+    let .Update(look) = typed(["update", "--check"])? else { fail failure("unexpected") }
+    assert look.check
+    assert refused(["update", "0.5.0"]) == .Some(.UnknownArgument)
+    assert refused(["update", "--check=now"]) == .Some(.TooManyValues)
 }
 
 test "bench flags" {

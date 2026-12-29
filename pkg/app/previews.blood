@@ -24,14 +24,14 @@ priv const PREVIEW_VERSION: u32 = 2
 
 /// A file a picture was made from, as it was then. No `size` means it was not there.
 @derive(Eq, std.Json)
-priv struct Stamp {
+struct Stamp {
     path: str
     size: Option<u64>
     @std.Json(rename: "changedNs")
     changed_ns: i64
 }
 
-priv fn Stamp.of(path: str) -> Stamp needs { std.sys.Fs } {
+fn Stamp.of(path: str) -> Stamp needs { std.sys.Fs } {
     let info = std.sys.Fs.stat(path) catch { _ => return Stamp { path: path.clone(), size: .None, changed_ns: 0 } }
     Stamp { path: path.clone(), size: .Some(info.len), changed_ns: info.modified.ns }
 }

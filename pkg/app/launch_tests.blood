@@ -1,44 +1,5 @@
 namespace app
 
-test "a board is called after its folder" {
-    assert board_name("/work/pitch deck", "default") == "pitch deck"
-    assert board_name("/work/deck", "draft-2") == "deck · draft-2"
-    assert board_name("/", "default") == "/"
-}
-
-test "the menu lists the other boards that are still there" {
-    provide { std.sys.Host } {
-        let temp = std.test.TempDir.new()?
-        defer std.test.TempDir.close_quiet(move temp)
-        let scratch = canonical(temp.path())
-        let list = model.BoardList.at("$scratch/home")
-        let count = render.HUD_BOARDS_ROWS + 3
-        for i in 0..count {
-            let folder = "$scratch/deck-$i"
-            std.sys.Fs.make_dir_all(folder)?
-            list.note_opened(folder, "$folder/.canvas-data", "default")?
-            std.sys.Clock.sleep(std.time.millis(2))
-        }
-        // The last one opened is the window's own; the one before it has since been deleted.
-        let here = "$scratch/deck-${count - 1}"
-        std.sys.Fs.remove_tree("$scratch/deck-${count - 2}")?
-
-        let open = load_menu(here, "http://127.0.0.1:4318", .Some(list), model.now_ms())
-        assert open.menu.folder == model.display_path(here)
-        assert open.menu.server == "http://127.0.0.1:4318"
-        let names = ""
-        for row in open.menu.others { names.push("${row.name} ") }
-        assert names == "deck-6 deck-5 deck-4 deck-3 deck-2 deck-1 "
-        assert open.menu.more == 1
-        assert open.menu.others[0].detail == "empty · opened just now"
-        assert open.others.len() == open.menu.others.len()
-        assert open.others[0].folder == "$scratch/deck-6"
-
-        let alone = load_menu(here, "", .None, 0)
-        assert alone.menu.others.len() == 0 && alone.menu.more == 0
-    }
-}
-
 test "a window for tests is quiet only beside the tests' socket, and so is one it opens" {
     let board = model.BoardRecord { folder: "/work/deck", data_dir: "/work/deck/.canvas-data", project: "default", opened_ms: 0, opens: 1 }
     let cases: [([(str, str)], Quiet, str)] = [
@@ -78,5 +39,25 @@ test "another board opens in its own window on a free port" {
         board.project = "draft"
         let other = open_command("/bin/napkin", board, .Dark)
         assert std.text.join(other.args, "|") == "open|/work/pitch deck|--port|0|--project|draft|--data-dir|/data/pitch|--dark"
+    }
+}
+
+test "the new version opens once this one has ended, with its tabs and whatever its folder is called" {
+    let odd = "/Apps/$$(touch x); \"y\" 'z'/Napkin Canvas.app"
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("NAPKIN_HOME", "/h/a b"), ("NAPKIN_TOKEN", "secret"), ("PATH", "/bin")])?) } {
+        let command = reopen_command(4321, odd)
+        assert command.program == "/bin/sh" && command.args[0] == "-c"
+        assert command.args[1] == "pid=$$1; shift; while kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done; open -n \"$$@\""
+        assert std.text.join(command.args.slice(2, command.args.len()), "|") == "_|4321|--env|HOME=/h|--env|NAPKIN_HOME=/h/a b|$odd"
+    }
+}
+
+test "a file is shown in its folder, and a folder itself" {
+    let deck = reveal_command("/work/deck", true)
+    let page = reveal_command("/work/deck/01.html", false)
+    if std.os.target() is .MacOs {
+        assert deck.program == "open" && deck.args == ["-R", "/work/deck"] && page.args == ["-R", "/work/deck/01.html"]
+    } else {
+        assert deck.program == "xdg-open" && deck.args == ["/work/deck"] && page.args == ["/work/deck"]
     }
 }

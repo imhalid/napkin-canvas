@@ -2,7 +2,8 @@ namespace mcp
 
 /// Operations `canvas-server` implements (ARCHITECTURE.md); `selection.set`, `projects.delete` and
 /// `projects.restore` are human-only.
-priv const SERVER_OPS: [str; 39] = [
+priv const SERVER_OPS: [str; 41] = [
+    "boards.list", "board.use",
     "board.get", "card.add", "card.update", "card.delete", "connect", "disconnect", "board.restore", "show", "draw",
     "mentions", "mention.reply", "mention.done", "mention.wait", "artboard.list", "artboard.open", "artboard.create",
     "artboard.duplicate", "artboard.inspect", "artboard.tree", "artboard.patch", "artboard.shot", "export.pdf",
@@ -28,7 +29,7 @@ priv fn find_tool(tools: Vec<std.json.Value>, name: str) -> std.json.Value needs
 
 test "tools_list_is_valid" {
     let tools = tool_definitions()
-    assert tools.len() == 36
+    assert tools.len() == 38
     assert tools.len() == TOOL_OPS.len()
     let names: Vec<str> = []
     for tool in tools {

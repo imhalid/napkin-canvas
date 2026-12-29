@@ -1,0 +1,297 @@
+/// Picture files through ImageIO, the system's own reader, which also reads HEIC, AVIF and TIFF. Any thread
+/// may call. Where there is no ImageIO every answer is `None`, as it is for a file that ImageIO cannot read:
+/// `pix` may still make something of it.
+namespace mac
+
+pub struct DecodedImage {
+    pub w: u32
+    pub h: u32
+    /// Red, green, blue and alpha bytes in sRGB, the top row first.
+    pub rgba: Vec<u8>
+    /// What `sk.Image.from_rgba` wants to know of them.
+    pub premultiplied: bool
+    /// All alphas are 255.
+    pub opaque: bool
+}
+
+/// The longest side and the most pixels of a picture that is unpacked.
+priv const MOST_SIDE: i64 = 65535
+priv const MOST_OF_FILE: i64 = 64_000_000
+
+// `kCFNumberSInt64Type`, `kCFStringEncodingUTF8`
+priv const CF_I64: i64 = 4
+priv const CF_UTF8: u32 = 0x0800_0100
+/// `kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`. A canvas cannot have colours that are not premultiplied.
+priv const RGBA_PREMULTIPLIED: u32 = 1 | 4 << 12
+/// `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little`, as textures have them.
+priv const BGRA_PREMULTIPLIED: u32 = 2 | 2 << 12
+/// `kCGBlendModeCopy`
+priv const BLEND_COPY: i32 = 17
+
+/// Any thread. What returns an `Owned` is one of the system's `Create` and `Copy` functions; an `Obj` belongs to what it was asked of.
+pub shareable extern service ImageIo {
+    // -- CoreFoundation. An allocator of 0 is the usual one --
+    fn release_ref(o: Owned) = "CFRelease"
+    fn kind_of(o: Obj) -> u64 = "CFGetTypeID"
+    fn kind_number() -> u64 = "CFNumberGetTypeID"
+    fn data(allocator: u64, bytes: [u8]) -> Option<Owned> = "CFDataCreate"
+    fn number(allocator: u64, kind: i64, @ptr value: [i64]) -> Option<Owned> = "CFNumberCreate"
+    fn number_value(number: Obj, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue"
+    fn string_bytes(string: Obj, mut out: [u8], encoding: u32) -> u8 = "CFStringGetCString"
+    fn dictionary(
+        allocator: u64, @ptr keys: [u64], @ptr values: [u64], count: i64, of_keys: std.ffi.Ptr<u8>, of_values: std.ffi.Ptr<u8>,
+    ) -> Option<Owned> = "CFDictionaryCreate"
+    fn value(dictionary: Owned, key: Obj) -> Option<Obj> = "CFDictionaryGetValue"
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn keys_are_objects() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn values_are_objects() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFBooleanTrue") fn yes() -> std.ffi.Ptr<Obj>
+
+    // -- ImageIO. Options of 0 are none --
+    fn source(data: Owned, options: u64) -> Option<Owned> = "CGImageSourceCreateWithData"
+    fn source_type(source: Owned) -> Option<Obj> = "CGImageSourceGetType"
+    fn count(source: Owned) -> u64 = "CGImageSourceGetCount"
+    fn primary(source: Owned) -> u64 = "CGImageSourceGetPrimaryImageIndex"
+    fn status_at(source: Owned, index: u64) -> i32 = "CGImageSourceGetStatusAtIndex"
+    fn properties(source: Owned, index: u64, options: u64) -> Option<Owned> = "CGImageSourceCopyPropertiesAtIndex"
+    fn thumbnail(source: Owned, index: u64, options: Owned) -> Option<Owned> = "CGImageSourceCreateThumbnailAtIndex"
+    @c_symbol("kCGImagePropertyPixelWidth") fn pixel_width() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCGImagePropertyPixelHeight") fn pixel_height() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCGImagePropertyOrientation") fn orientation() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCGImageSourceCreateThumbnailFromImageAlways") fn from_whole() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCGImageSourceCreateThumbnailWithTransform") fn upright() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCGImageSourceShouldCacheImmediately") fn unpack_now() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCGImageSourceThumbnailMaxPixelSize") fn longest_side() -> std.ffi.Ptr<Obj>
+
+    // -- CoreGraphics --
+    fn image_width(image: Owned) -> u64 = "CGImageGetWidth"
+    fn image_height(image: Owned) -> u64 = "CGImageGetHeight"
+    fn color_space(name: Obj) -> Option<Owned> = "CGColorSpaceCreateWithName"
+    @c_symbol("kCGColorSpaceSRGB") fn srgb_name() -> std.ffi.Ptr<Obj>
+    /// `pixels` of 0 has the canvas bring its own memory.
+    fn canvas(
+        pixels: u64, w: u64, h: u64, bits: u64, row: u64, space: Owned, layout: u32,
+    ) -> Option<Owned> = "CGBitmapContextCreate"
+    fn canvas_pixels(canvas: Owned) -> Option<Addr> = "CGBitmapContextGetData"
+    fn blend(canvas: Owned, mode: i32) = "CGContextSetBlendMode"
+    fn draw_image(canvas: Owned, move at: Rect, image: Owned) = "CGContextDrawImage"
+
+    // -- the runtime and C --
+    fn push_pool() -> Addr = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: Addr) = "objc_autoreleasePoolPop"
+    fn load_ref(mut out: Obj, from: std.ffi.Ptr<Obj>, bytes: u64) -> Addr = "memcpy"
+    fn load_pixels(@ptr mut out: [u8], from: Addr, bytes: u64) -> Addr = "memcpy"
+}
+
+/// Whether files with this ending, in small letters and without the dot, are pictures that can be shown here.
+pub fn is_supported_extension(ext_lower: str) -> bool {
+    match ext_lower {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" => true
+        "heic" | "heif" | "avif" | "tif" | "tiff" => std.os.target() is .MacOs
+        _ => false
+    }
+}
+
+/// Width and height of the picture as it is shown, turned as EXIF says, without unpacking it. None for one
+/// that [[mac.decode_image]] would refuse for its size.
+pub fn image_dimensions(bytes: [u8]) -> Option<(u32, u32)> needs { ImageIo } { if std.os.target() is .MacOs { shown_size(bytes) } else { .None } }
+priv fn shown_size(bytes: [u8]) -> Option<(u32, u32)> needs { ImageIo } {
+    let pool = ImageIo.push_pool()
+    defer ImageIo.pop_pool(pool)
+    let .Some(source) = source_of(bytes) else { return .None }
+    defer drop_ref(move source)
+    let .Some((w, h)) = size_at(source, shown_index(source, bytes)) else { return .None }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+/// The picture upright and no larger than `max_edge` on its longer side, and no larger than it is.
+pub fn decode_thumbnail(bytes: [u8], max_edge: u32) -> Option<DecodedImage> needs { ImageIo } {
+    if std.os.target() is .MacOs { fitted(bytes, max_edge) } else { .None }
+}
+priv fn fitted(bytes: [u8], max_edge: u32) -> Option<DecodedImage> needs { ImageIo } {
+    let pool = ImageIo.push_pool()
+    defer ImageIo.pop_pool(pool)
+    let .Some((image, w, h)) = unpacked(bytes, max_edge.to_u64()) else { return .None }
+    let .Some(canvas) = drawn(move image, w, h, RGBA_PREMULTIPLIED) else { return .None }
+    defer drop_ref(move canvas)
+    let .Some(pixels) = ImageIo.canvas_pixels(canvas) else { return .None }
+    let size = w * h * 4
+    let rgba = Vec.zeroed_u8(size)
+    let _ = ImageIo.load_pixels(mut rgba, pixels, size)
+    .Some(DecodedImage { w: w.to_u32(), h: h.to_u32(), opaque: all_opaque(rgba), rgba, premultiplied: true })
+}
+
+/// An unpacked picture in the system's own memory: blue, green, red and alpha bytes in sRGB, premultiplied, the top row
+/// first and no gaps. `mac.metal.write_canvas` has it in a texture without another copy, which for 24 million px are 96 MB each.
+pub linear struct Canvas { priv of: Owned, priv at: Addr, pub w: u32, pub h: u32 }
+
+/// What `decode_thumbnail` would give. It ends with `free`.
+pub fn unpack_canvas(bytes: [u8], max_edge: u32) -> Option<Canvas> needs { ImageIo } {
+    if std.os.target() is .MacOs { fitted_canvas(bytes, max_edge) } else { .None }
+}
+priv fn fitted_canvas(bytes: [u8], max_edge: u32) -> Option<Canvas> needs { ImageIo } {
+    let pool = ImageIo.push_pool()
+    defer ImageIo.pop_pool(pool)
+    let .Some((image, w, h)) = unpacked(bytes, max_edge.to_u64()) else { return .None }
+    let .Some(canvas) = drawn(move image, w, h, BGRA_PREMULTIPLIED) else { return .None }
+    let .Some(at) = ImageIo.canvas_pixels(canvas) else {
+        drop_ref(move canvas)
+        return .None
+    }
+    .Some(Canvas { of: move canvas, at, w: w.to_u32(), h: h.to_u32() })
+}
+pub fn Canvas.free(move c: Canvas) needs { ImageIo } {
+    let Canvas { of, .. } = move c
+    if std.os.target() is .MacOs { drop_ref(move of) } else {
+        // There is none: nothing else has `CFRelease`
+        let Owned { raw } = of
+        let _ = raw
+    }
+}
+
+/// The whole picture, upright.
+pub fn decode_image(bytes: [u8]) -> Option<DecodedImage> needs { ImageIo } { decode_thumbnail(bytes, MOST_SIDE.to_u32()) }
+
+/// The same with colours that are not premultiplied, as `pix.Pixels` has them.
+@overflow(wrap)
+pub fn DecodedImage.into_straight(move d: DecodedImage) -> DecodedImage {
+    if d.premultiplied && !d.opaque {
+        for i in 0..d.rgba.len() / 4 {
+            let a = d.rgba[4 * i + 3].to_u32()
+            if a == 0 || a == 255 { continue }
+            for k in 0..3u64 { d.rgba[4 * i + k] = std.num.min((d.rgba[4 * i + k].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+    }
+    d.premultiplied = false
+    d
+}
+
+priv fn all_opaque(rgba: [u8]) -> bool {
+    for i in 0..rgba.len() / 4 { if rgba[4 * i + 3] != 255 { return false } }
+    true
+}
+
+priv fn drop_ref(move o: Owned) needs { ImageIo } {
+    ImageIo.release_ref(o)
+    let Owned { raw } = o
+    let _ = raw
+}
+
+/// The value of a constant such as `kCFBooleanTrue`.
+priv fn named(at: std.ffi.Ptr<Obj>) -> Obj needs { ImageIo } {
+    let o = Obj { raw: 0 }
+    let _ = ImageIo.load_ref(mut o, at, 8)
+    o
+}
+
+/// Whether the file begins like the pictures named above. ImageIO reads many more kinds, with code that
+/// files from strangers should not reach.
+priv fn is_picture(d: [u8]) -> bool {
+    if d.len() < 16 { return false }
+    let four = d[0..4]
+    if four.eq(b"\x89PNG") || four.eq(b"GIF8") || d[0..3].eq(b"\xff\xd8\xff") || d[0..2].eq(b"BM") || is_icon(d) || is_tiff(d) { return true }
+    if four.eq(b"RIFF") { return d[8..12].eq(b"WEBP") }
+    if !d[4..8].eq(b"ftyp") { return false }
+    for brand in ["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1", "avif", "avis"] {
+        if d[8..12].eq(std.bytes.of_str(brand)) { return true }
+    }
+    false
+}
+priv fn is_icon(d: [u8]) -> bool { d[0..4].eq(b"\x00\x00\x01\x00") }
+priv fn is_tiff(d: [u8]) -> bool { d[0..4].eq(b"II*\x00") || d[0..4].eq(b"MM\x00*") }
+
+priv fn source_of(bytes: [u8]) -> Option<Owned> needs { ImageIo } {
+    if !is_picture(bytes) { return .None }
+    // A copy: ImageIO may hold on to its data for longer than `bytes` is there
+    let .Some(data) = ImageIo.data(0, bytes) else { return .None }
+    defer drop_ref(move data)
+    let .Some(source) = ImageIo.source(data, 0) else { return .None }
+    // What cameras write as they see it begins like a TIFF
+    if ImageIo.count(source) > 0 && (!is_tiff(bytes) || has_type(source, b"public.tiff\x00")) { return .Some(move source) }
+    drop_ref(move source)
+    .None
+}
+
+/// `name` with the NUL after it.
+priv fn has_type(source: Owned, name: [u8]) -> bool needs { ImageIo } {
+    let .Some(string) = ImageIo.source_type(source) else { return false }
+    let said: [u8; 64] = [0; 64]
+    ImageIo.string_bytes(string, mut said, CF_UTF8) != 0 && said[0..name.len()].eq(name)
+}
+
+/// Which of the pictures in the file is the one to show: the largest of an icon.
+priv fn shown_index(source: Owned, bytes: [u8]) -> u64 needs { ImageIo } {
+    if !is_icon(bytes) { return ImageIo.primary(source) }
+    let best: u64 = 0
+    let most: u64 = 0
+    for i in 0..std.num.min(ImageIo.count(source), 256) {
+        if size_at(source, i) is .Some((w, h)) && w * h > most {
+            most = w * h
+            best = i
+        }
+    }
+    best
+}
+
+/// Upright width and height, none for more than is unpacked.
+priv fn size_at(source: Owned, index: u64) -> Option<(u64, u64)> needs { ImageIo } {
+    let .Some(about) = ImageIo.properties(source, index, 0) else { return .None }
+    defer drop_ref(move about)
+    let w = count_in(about, ImageIo.pixel_width())
+    let h = count_in(about, ImageIo.pixel_height())
+    if w < 1 || h < 1 || w > MOST_SIDE || h > MOST_SIDE || w * h > MOST_OF_FILE { return .None }
+    let way = count_in(about, ImageIo.orientation())
+    .Some(if way >= 5 && way <= 8 { (h.to_u64(), w.to_u64()) } else { (w.to_u64(), h.to_u64()) })
+}
+
+/// 0 when it is not there.
+priv fn count_in(dictionary: Owned, key: std.ffi.Ptr<Obj>) -> i64 needs { ImageIo } {
+    let .Some(found) = ImageIo.value(dictionary, named(key)) else { return 0 }
+    let out: i64 = 0
+    if ImageIo.kind_of(found) == ImageIo.kind_number() && ImageIo.number_value(found, CF_I64, mut out) != 0 { out } else { 0 }
+}
+
+/// The picture upright, and the size to draw it at.
+priv fn unpacked(bytes: [u8], max_edge: u64) -> Option<(Owned, u64, u64)> needs { ImageIo } {
+    let .Some(source) = source_of(bytes) else { return .None }
+    defer drop_ref(move source)
+    let index = shown_index(source, bytes)
+    let .Some((w, h)) = size_at(source, index) else { return .None }
+    let long = std.num.max(w, h)
+    let edge = std.num.clamp(max_edge, 1, long)
+    let .Some(options) = how_to_unpack(edge) else { return .None }
+    defer drop_ref(move options)
+    let .Some(image) = ImageIo.thumbnail(source, index, options) else { return .None }
+    // `kCGImageStatusUnexpectedEOF` and `kCGImageStatusInvalidData`: `pix` shows as much of such files as Chrome does
+    if ImageIo.status_at(source, index) is -5 | -4 {
+        drop_ref(move image)
+        return .None
+    }
+    let (sw, sh) = (std.num.max(w * edge / long, 1), std.num.max(h * edge / long, 1))
+    // ImageIO rounds the shorter side in its own way. When it differs by more, the file says that its pixels are not
+    // square, which browsers do not mind
+    let (iw, ih) = (ImageIo.image_width(image), ImageIo.image_height(image))
+    if edge < long && iw + 1 >= sw && iw <= sw + 1 && ih + 1 >= sh && ih <= sh + 1 { return .Some((move image, iw, ih)) }
+    .Some((move image, sw, sh))
+}
+
+priv fn how_to_unpack(edge: u64) -> Option<Owned> needs { ImageIo } {
+    let .Some(side) = ImageIo.number(0, CF_I64, [edge.to_i64()]) else { return .None }
+    defer drop_ref(move side)
+    let yes = named(ImageIo.yes()).raw
+    let keys: [u64; 4] = [named(ImageIo.from_whole()).raw, named(ImageIo.upright()).raw, named(ImageIo.unpack_now()).raw, named(ImageIo.longest_side()).raw]
+    // The dictionary counts `side` for itself
+    let values: [u64; 4] = [yes, yes, yes, raw_of(side)]
+    ImageIo.dictionary(0, keys, values, 4, ImageIo.keys_are_objects(), ImageIo.values_are_objects())
+}
+priv fn raw_of(o: Owned) -> u64 { o.raw }
+
+/// A canvas with `image` over all of it.
+priv fn drawn(move image: Owned, w: u64, h: u64, layout: u32) -> Option<Owned> needs { ImageIo } {
+    defer drop_ref(move image)
+    let .Some(space) = ImageIo.color_space(named(ImageIo.srgb_name())) else { return .None }
+    defer drop_ref(move space)
+    let .Some(canvas) = ImageIo.canvas(0, w, h, 8, 4 * w, space, layout) else { return .None }
+    ImageIo.blend(canvas, BLEND_COPY)
+    ImageIo.draw_image(canvas, Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: w.to_f64(), height: h.to_f64() } }, image)
+    .Some(move canvas)
+}

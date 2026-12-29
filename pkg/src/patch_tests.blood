@@ -328,6 +328,36 @@ test "delete removes whole line or inline span" {
     }
 }
 
+test "deleting the last line of a crlf file drops the carriage return too" {
+    let html: str = "<p>a</p>\r\n<div>x</div>"
+    let map = SourceMap.parse(html)
+    assert delete_element(html, elem(map, "div"))?.html == "<p>a</p>"
+
+    let lf: str = "<p>a</p>\n<div>x</div>"
+    let lf_map = SourceMap.parse(lf)
+    assert delete_element(lf, elem(lf_map, "div"))?.html == "<p>a</p>"
+
+    let only: str = "<div>x</div>\r\n"
+    let only_map = SourceMap.parse(only)
+    assert delete_element(only, elem(only_map, "div"))?.html == ""
+
+    let trailed: str = "<p>a</p>\r\n<div>x</div>\r\n"
+    let trailed_map = SourceMap.parse(trailed)
+    assert delete_element(trailed, elem(trailed_map, "div"))?.html == "<p>a</p>\r\n"
+
+    let middle: str = "<p>a</p>\r\n<div>x</div>\r\n<span>z</span>"
+    let middle_map = SourceMap.parse(middle)
+    assert delete_element(middle, elem(middle_map, "div"))?.html == "<p>a</p>\r\n<span>z</span>"
+
+    let first: str = "<p>a</p>\r\n<div>x</div>"
+    let first_map = SourceMap.parse(first)
+    assert delete_element(first, elem(first_map, "p"))?.html == "<div>x</div>"
+
+    let single: str = "<div>x</div>"
+    let single_map = SourceMap.parse(single)
+    assert delete_element(single, elem(single_map, "div"))?.html == ""
+}
+
 test "apply patch chains text styles and nudge" {
     provide { std.sys.Host } {
         let overview: str = fixture("02-overview.html")?

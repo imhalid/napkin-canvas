@@ -138,6 +138,29 @@ test "gives up oversized textures when the budget is short" {
     }
 }
 
+test "a photo in use never gives its texture to one that comes after it" {
+    provide { sk.Lib } {
+        let c = cards(9)
+        let t = ArtboardTextures.of_photos(texture_bytes(PAGE, 1920) + 4 * texture_bytes(PAGE, 1024))
+        let _ = settle(mut t, c, |i| if i == 0 { .Some(1920) } else { .None })
+        // Eight more do not fit beside it. It is there in every frame until it is there again, smaller.
+        let built: Vec<u32> = []
+        for _ in 0..20 {
+            let more = run(mut t, c, |_| .Some(1024))
+            assert t.image("card-0").is_some() && t.bytes() <= t.max_bytes + texture_bytes(PAGE, 1024)
+            built.append_move(more)
+        }
+        assert t.edge("card-0") == .Some(1024) && t.len() > 5
+        for edge in built { assert edge == 1024 }
+        // The first one gets room from those after it.
+        let _ = t.clear()
+        let _ = settle(mut t, c, |i| if i == 8 { .Some(1920) } else { .None })
+        assert run(mut t, c, |i| if i == 0 { .Some(1920) } else { .Some(512) }).len() > 0
+        assert t.edge("card-0") == .Some(1920)
+        t.clear()
+    }
+}
+
 test "follows pictures recorded again and removed" {
     provide { sk.Lib } {
         let c = cards(3)
@@ -207,8 +230,8 @@ test "the pool paints regions" {
         let picture = sk.Recorded.new(c.finish(), 100.0, 100.0, [])
         let pool = RasterPool.new()
         // The right half only, at twice the size.
-        pool.submit("card", picture, sk.Rect { x: 50.0, y: 0.0, w: 50.0, h: 100.0 }, (100, 200), .Detail(7), 0)
-        pool.submit("card", picture, sk.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, (10, 10), .Texture(512), 0)
+        pool.submit(3, "card", picture, sk.Rect { x: 50.0, y: 0.0, w: 50.0, h: 100.0 }, (100, 200), .Detail(7), 0)
+        pool.submit(3, "card", picture, sk.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, (10, 10), .Texture(512), 0)
         pool.close()
         pool.work(|| ())
         for _ in 0..2 {

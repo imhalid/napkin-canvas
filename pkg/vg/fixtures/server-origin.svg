@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<defs>
+<radialGradient id="r" gradientTransform="scale(.5)" transform-origin=".5 .5"><stop stop-color="black"/><stop offset="1" stop-color="gold"/></radialGradient>
+<linearGradient id="l" gradientUnits="userSpaceOnUse" x1="70" x2="120" gradientTransform="rotate(90)" style="transform-origin: 95px 35px"><stop stop-color="teal"/><stop offset="1" stop-color="gold"/></linearGradient>
+<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse" patternTransform="rotate(45)" transform-origin="160 35"><path d="M0 0h10v10h-10z" fill="teal"/></pattern>
+<clipPath id="c" transform="rotate(45)" transform-origin="35 95"><path d="M15 75h40v40h-40z"/></clipPath>
+<linearGradient id="down" gradientTransform="rotate(90)"><stop stop-color="navy"/><stop offset="1" stop-color="white"/></linearGradient>
+<linearGradient id="empty" gradientTransform="" href="#down"/>
+<linearGradient id="none" gradientTransform="none" href="#down"/>
+<linearGradient id="linear" color-interpolation="linearRGB"><stop stop-color="red"/><stop offset="1" stop-color="lime"/></linearGradient>
+<linearGradient id="off" display="none"><stop stop-color="red"/></linearGradient>
+<clipPath id="open" display="none"><path d="M0 0h1v1z"/></clipPath>
+</defs>
+<rect x="10" y="10" width="50" height="50" fill="url(#r)"/>
+<rect x="70" y="10" width="50" height="50" fill="url(#l)"/>
+<rect x="135" y="10" width="50" height="50" fill="url(#p)" stroke="#333"/>
+<rect y="70" width="70" height="60" fill="teal" clip-path="url(#c)"/>
+<rect x="75" y="75" width="50" height="50" fill="url(#empty)"/>
+<rect x="135" y="75" width="50" height="50" fill="url(#none)"/>
+<rect x="10" y="140" width="110" height="20" fill="url(#linear)"/>
+<rect x="10" y="170" width="50" height="20" fill="url(#off) olive"/>
+<rect x="135" y="140" width="50" height="50" fill="olive" clip-path="url(#open)"/>
+</svg>

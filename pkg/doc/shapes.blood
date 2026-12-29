@@ -1,0 +1,72 @@
+/// Outlines of floats that layout cannot make itself: `shape-outside` with a picture, a path or a `shape()`.
+namespace doc
+
+/// How many pixels one picture is drawn with at most, and all of a layout. A larger one is drawn smaller, and once
+/// they are used up the lines keep clear of the whole box.
+priv const SHAPE_PIXELS: f32 = 1048576.0
+priv const ALL_SHAPE_PIXELS: f32 = 16777216.0
+priv const PATH_PIECES: u64 = 100000
+
+/// Makes the outlines the last layout asked for. Whether there is a new one.
+fn ArtboardDoc.outline_floats(mut d: ArtboardDoc, mut e: Engine) -> bool needs { sk.Lib } {
+    let asks = std.mem.take(mut d.layout.asks)
+    let had = d.styles.outlines.len()
+    let left = ALL_SHAPE_PIXELS
+    for o in d.styles.outlines { left -= std.f32.min(o.w * o.h, SHAPE_PIXELS) }
+    for a in asks {
+        let k = a.style.to_u64()
+        let box = layout.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h }
+        let o = a.clone()
+        match d.styles.all[k].shape {
+            .Path { d: text, .. } => {
+                let zoom = d.styles.all[k].zoom
+                o.lines = vg.pieces_of(vg.whole_path(text) ?? [], PATH_PIECES)
+                for q in mut o.lines { q = [q[0] * zoom, q[1] * zoom, q[2] * zoom, q[3] * zoom] }
+            }
+            .Commands { from, list, .. } => { o.lines = vg.pieces_of(vg.command_verbs(d.styles, from, list, box), PATH_PIECES) }
+            _ => {
+                left -= std.f32.min(a.w * a.h, SHAPE_PIXELS)
+                if left < 0.0 {
+                    o.lines = [[0.0, 0.0, a.w, 0.0], [a.w, 0.0, a.w, a.h], [a.w, a.h, 0.0, a.h], [0.0, a.h, 0.0, 0.0]]
+                } else {
+                    o.lines = d.picture_outline(mut e, a)
+                }
+            }
+        }
+        d.styles.outlines.push(move o)
+    }
+    d.styles.outlines.len() > had
+}
+
+/// From the first to the last pixel of each row that is not too transparent, or of each column beside lines that run down.
+fn ArtboardDoc.picture_outline(d: ArtboardDoc, mut e: Engine, a: css.Outline) -> Vec<[f32; 4]> needs { sk.Lib } {
+    if !(a.w > 0.0 && a.h > 0.0) { return [] }
+    let k = std.f32.min(1.0, std.f32.sqrt(SHAPE_PIXELS / (a.w * a.h)))
+    let w = std.f32.clamp(std.f32.ceil(a.w * k - 0.01), 1.0, SHAPE_PIXELS).to_i32()
+    let h = std.f32.clamp(std.f32.ceil(a.h * k - 0.01), 1.0, SHAPE_PIXELS / w.to_f32()).to_i32()
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32()))
+    c.scale(k, k)
+    paint.draw_shape_picture(mut c, d.tree, d.styles, d.layout, mut e.fonts, d.assets, paint.Options { width: a.w, height: a.h }, a.style, a.replaced, a.w, a.h)
+    let px = shot.pixels_of_picture(c.finish(), d.handles(), w, h)
+    let (across, count) = if a.down { (h, w) } else { (w, h) }
+    if px.len() < across.to_u64() * count.to_u64() * 4 { return [] }
+    let least = d.styles.all[a.style.to_u64()].shape_threshold * 255.0
+    let out: Vec<[f32; 4]> = []
+    // From a pixel to the next, along a row or down a column, and from there to the next one of them.
+    let (step, line) = if a.down { (w.to_u64() * 4, 4u64) } else { (4u64, w.to_u64() * 4) }
+    for i in 0..count {
+        let first = 0
+        let at = i.to_u64() * line + 3
+        while first < across && px[at + first.to_u64() * step].to_f32() <= least { first += 1 }
+        if first == across { continue }
+        let last = across
+        while px[at + (last - 1).to_u64() * step].to_f32() <= least { last -= 1 }
+        for v in [first, last] {
+            let (from, to, x) = (i.to_f32() / k, (i + 1).to_f32() / k, v.to_f32() / k)
+            // The same as in the row before: that piece goes on.
+            let n = out.len()
+            if n >= 2 && a.down && out[n - 2][1] == x && out[n - 2][2] == from { out[n - 2][2] = to } else if n >= 2 && !a.down && out[n - 2][0] == x && out[n - 2][3] == from { out[n - 2][3] = to } else { out.push(if a.down { [from, x, to, x] } else { [x, from, x, to] }) }
+        }
+    }
+    out
+}

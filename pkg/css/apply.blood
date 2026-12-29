@@ -40,6 +40,7 @@ priv fn set_font(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V, parent: Tex
             let old = parent.weight
             s.text.weight = match v {
                 .Num(n) => n
+                .Calc(_) => if len(mut e, v, s.text) is .Px(n) { std.f32.clamp(n, 1.0, 1000.0) } else { old }
                 .Kw(.Bolder) => if old < 350.0 { 400.0 } else if old < 550.0 { 700.0 } else { std.f32.max(old, 900.0) }
                 _ => if old < 100.0 { old } else if old < 550.0 { 100.0 } else if old < 750.0 { 400.0 } else { 700.0 }
             }
@@ -583,6 +584,10 @@ priv fn set_prop(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V) {
             s.moves = bits & 4 != 0
             s.holds_backdrop = bits & 8 != 0
             s.lands = bits & 16 != 0
+            s.holds_spans = bits & 32 != 0
+            s.holds_abs = bits & 64 != 0
+            s.ordered = bits & 128 != 0
+            s.stacks = bits & 256 != 0
         }
         P_CONTAIN => { s.contain = plain(v).to_u8() }
         P_CONTENT_VISIBILITY => { x.shown = w }
@@ -871,13 +876,10 @@ priv fn set_svg(mut e: Eng, mut g: SvgStyle, mut x: Aux, p: u16, v: V, tx: TextS
             g.lighting_current = shows_current(e.d, v)
         }
         P_DOMINANT_BASELINE => { g.dominant_baseline = word_text(w) }
+        P_ALIGNMENT_BASELINE => { g.alignment_baseline = word_text(w) }
         P_BASELINE_SHIFT => {
-            g.baseline_shift = match w {
-                .Baseline => .Px(0.0)
-                .Sub => .Px(tx.size * -0.2)
-                .Super => .Px(tx.size * 0.4)
-                _ => len(mut e, v, tx)
-            }
+            g.baseline_half = match w { .Sub => -1.0, .Super => 1.0, _ => 0.0 }
+            g.baseline_shift = if w is .Baseline | .Sub | .Super { .Px(0.0) } else { len(mut e, v, tx) }
         }
         P_VECTOR_EFFECT => { g.non_scaling_stroke = w == .NonScalingStroke }
         P_COLOR_INTERPOLATION => { g.linear_colors = w == .Linearrgb }

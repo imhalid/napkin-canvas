@@ -76,3 +76,61 @@ test "reading the list again keeps the selection and what was known" {
         assert shelf.selected_index().is_none()
     }
 }
+
+/// The loader has found the board's folder.
+priv fn look(mut s: Shelf, i: u64) {
+    let record = s.entries[i].record.clone()
+    s.entries[i].summary = .Some(model.BoardSummary {
+        name: record.name(), record, exists: true, unreadable: false, artboards: 1, cards: 1, projects: [], changed_ms: .None,
+    })
+    s.keep_selection_visible()
+}
+
+test "the picker has the best matches first, the most recent first among equals" {
+    provide { std.sys.Host, sk.Lib } {
+        let shelf = shelf_of(["Tideline", "Model", "Pitch deck", "roadmap", "design-2026", "Осенний Каталог"])
+        shelf.entries[3].place = "~/clients/Delta/roadmap"
+        shelf.picking = true
+        // Nobody has looked yet whether their folders are there.
+        assert shelf.visible().is_empty()
+        for i in 0..shelf.entries.len() { look(mut shelf, i) }
+        shelf.set_filter("de")
+        assert shown(shelf) == "Pitch deck, design-2026, Tideline, Model, roadmap" && shelf.selected_index() == .Some(0)
+        // Every word counts, and the weakest of them decides.
+        shelf.set_filter("pitch EC")
+        assert shown(shelf) == "Pitch deck"
+        shelf.set_filter("2026")
+        assert shown(shelf) == "design-2026"
+        shelf.set_filter("кат")
+        assert shown(shelf) == "Осенний Каталог"
+        shelf.set_filter("")
+        assert shown(shelf) == "Tideline, Model, Pitch deck, roadmap, design-2026, Осенний Каталог"
+        // On the home screen the cards stay in their order, and only names count.
+        shelf.picking = false
+        shelf.set_filter("de")
+        assert shown(shelf) == "Tideline, Model, Pitch deck, design-2026"
+        // A board whose folder is gone, and the one in front, are not offered.
+        shelf.picking = true
+        shelf.without = "/boards/Pitch deck"
+        if shelf.entries[0].summary.take() is .Some(gone) {
+            gone.exists = false
+            shelf.entries[0].summary = .Some(gone)
+        }
+        shelf.set_filter("")
+        assert shown(shelf) == "Model, roadmap, design-2026, Осенний Каталог"
+    }
+}
+
+test "the picker's selection stays on the best match until the person moves it" {
+    provide { std.sys.Host, sk.Lib } {
+        let shelf = shelf_of(["a", "b", "c"])
+        shelf.picking = true
+        look(mut shelf, 1)
+        assert shelf.selected == .Some("/boards/b")
+        look(mut shelf, 0)
+        assert shelf.selected == .Some("/boards/a")
+        shelf.step(1, 0, 1)
+        look(mut shelf, 2)
+        assert shelf.selected == .Some("/boards/b")
+    }
+}

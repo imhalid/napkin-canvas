@@ -61,6 +61,15 @@ test "format_tool_result_nested_and_plain" {
     assert str_at(plain, "content.0.text") == r#"{"cards":[],"ok":true}"#
 }
 
+test "a parsed tool reply keeps the same image order and JSON" {
+    let reply = j(r#"{"z":{"pngBase64":"BBBB"},"a":[{"pngBase64":"AAAA"}],"pngBase64":"CCCC"}"#)
+    let out = format_sorted_result(reply)
+    assert encode(out) == encode(format_tool_result(reply))
+    assert str_at(out, "content.1.data") == "CCCC"
+    assert str_at(out, "content.2.data") == "AAAA"
+    assert str_at(out, "content.3.data") == "BBBB"
+}
+
 test "jsonrpc_error_codes" {
     provide { std.sys.Host } {
         let mcp = server()
@@ -244,7 +253,7 @@ test "stdio_loop_parse_error_and_order" {
             assert str_at(messages[0], "result.protocolVersion") == "2025-03-26"
             assert at(messages[1], "id").is_null()
             assert error_code(messages[1]) == PARSE_ERROR && error_code(messages[1]) == -32700
-            assert at(messages[2], "result.tools").len() == 36
+            assert at(messages[2], "result.tools").len() == 38
             assert at(messages[3], "id").as_i64() == .Some(3)
             assert error_code(messages[3]) == -32602
         }
@@ -345,9 +354,16 @@ test "over_http_remembers_nothing" {
 
     // Only its own clients are told so.
     let list = j(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
-    let here = encode(mcp.handle_with(list) { _ => .Null } ?? .Null)
+    let here = encode(mcp.handle_with(list) { _ => call_result(.Ok(.Null)) } ?? .Null)
     let stdio = server()
-    let there = encode(stdio.handle_with(list) { _ => .Null } ?? .Null)
+    let there = encode(stdio.handle_with(list) { _ => call_result(.Ok(.Null)) } ?? .Null)
     assert here.contains("nothing is remembered between calls") && !here.contains("remembered for this session")
     assert there.contains("remembered for this session") && !there.contains("nothing is remembered")
+
+    // Nor can they change a board that is not remembered.
+    assert there.contains("board_use") && !here.contains("board_use") && !here.contains("boards_list")
+    assert stdio.instructions().contains("board_use") && !mcp.instructions().contains("board_use")
+    let use = j(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_use","arguments":{"board":"x"}}}"#)
+    let refused = mcp.handle_with(use) { _ => call_result(.Ok(.Null)) } ?? .Null
+    assert encode(refused).contains("board_use") && member(refused, "error") is .Some(_)
 }

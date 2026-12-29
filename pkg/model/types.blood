@@ -541,6 +541,14 @@ pub struct AgentPresence {
     pub last_seen_ms: u64,
 }
 
+/// An agent counts as working for this long after its last call.
+pub const WORKING_MS: u64 = 120_000
+
+/// Whether the agent is doing something on the board right now, and has not only been left standing.
+pub fn AgentPresence.is_working(a: AgentPresence, now_ms: u64) -> bool {
+    a.status is .Inspecting | .Editing | .Rendering && now_ms < std.u64.saturating_add(a.last_seen_ms, WORKING_MS)
+}
+
 /// Advisory soft-claim lease held by an agent on an artboard/card/area.
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")

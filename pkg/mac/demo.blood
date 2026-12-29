@@ -55,6 +55,15 @@ pub fn quoted(s: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+priv fn quoted_all(paths: [str]) -> str {
+    let list = ""
+    for i in 0..paths.len() {
+        let sep = if i > 0 { "," } else { "" }
+        list = "$list$sep${quoted(paths[i])}"
+    }
+    list
+}
+
 priv fn key_json(key: mac.Key) -> str {
     match key {
         .Named(name) => "{\"named\":\"${name.name()}\"}",
@@ -94,6 +103,7 @@ pub fn event_json(event: mac.Event) -> str {
         .RedrawRequested => "{\"event\":\"RedrawRequested\"}",
         .CloseRequested => "{\"event\":\"CloseRequested\"}",
         .QuitRequested => "{\"event\":\"QuitRequested\"}",
+        .CheckForUpdates => "{\"event\":\"CheckForUpdates\"}",
         .SurfaceResized { width, height, scale_factor } =>
             "{\"event\":\"SurfaceResized\",\"width\":$width,\"height\":$height,\"scale\":$scale_factor}",
         .ScaleFactorChanged { width, height, scale_factor } =>
@@ -148,14 +158,11 @@ pub fn event_json(event: mac.Event) -> str {
             },
             .Commit(text) => "{\"event\":\"Ime\",\"commit\":${quoted(text)}}",
         },
-        .OpenFiles(paths) => {
-            let list = ""
-            for i in 0..paths.len() {
-                let sep = if i > 0 { "," } else { "" }
-                list = "$list$sep${quoted(paths[i])}"
-            }
-            "{\"event\":\"OpenFiles\",\"paths\":[$list]}"
-        },
+        .OpenFiles(paths) => "{\"event\":\"OpenFiles\",\"paths\":[${quoted_all(paths)}]}",
+        .FilesHovered { x, y, count } => "{\"event\":\"FilesHovered\",\"x\":$x,\"y\":$y,\"count\":$count}",
+        .FilesHoverLeft => "{\"event\":\"FilesHoverLeft\"}",
+        .FilesDropped { x, y, paths } =>
+            "{\"event\":\"FilesDropped\",\"x\":$x,\"y\":$y,\"paths\":[${quoted_all(paths)}]}",
         .Reopen { has_visible_windows } =>
             "{\"event\":\"Reopen\",\"has_visible_windows\":$has_visible_windows}",
         .DialogClosed { token, path } => {

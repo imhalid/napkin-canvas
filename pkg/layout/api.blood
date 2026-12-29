@@ -24,7 +24,7 @@ pub fn compute(t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, natural: Vec<Na
     let gaps = gap_lines(mut e, s)
     let repeats = repeats_of(e)
     let shards = shards_of(e, s)
-    Layout { boxes: e.boxes, text: e.text, of_node: e.of_node, pieces: e.pieces, gaps, repeats, shards, columns: columns_of(e, s), width: w, height: h }
+    Layout { boxes: e.boxes, text: e.text, of_node: e.of_node, pieces: e.pieces, gaps, repeats, shards, columns: columns_of(e, s), asks: e.asks, width: w, height: h }
 }
 
 priv fn columns_of(e: Eng, s: css.Styles) -> Vec<(u32, u32)> {
@@ -63,7 +63,7 @@ pub fn compute_part(t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, natural: V
     let gaps = gap_lines(mut e, s)
     let repeats = repeats_of(e)
     let shards = shards_of(e, s)
-    Layout { boxes: e.boxes, text: e.text, of_node: e.of_node, pieces: e.pieces, gaps, repeats, shards, width: w, height: h, part: true }
+    Layout { boxes: e.boxes, text: e.text, of_node: e.of_node, pieces: e.pieces, gaps, repeats, shards, asks: e.asks, width: w, height: h, part: true }
 }
 
 /// Makes the boxes and prepares their text.

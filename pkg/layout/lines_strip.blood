@@ -54,7 +54,7 @@ priv fn lines_in_strip(mut e: Eng, s: css.Styles, id: u64, p: u64, at: u64, sp: 
     for i in 0..n + 1 {
         if i < n && e.held[p].floats[i] == letter { continue }
         for _ in 0..200 {
-            e.text[at] = e.prep[p].lines(s, cw, gapped(e, bfc, ox, oy, cw, gaps), opts)
+            e.text[at] = e.prep[p].lines(s, cw, gapped(e, bfc, ox, oy, cw, gaps), opts, e.outlines)
             let upto = e.text[at].lines.len()
             if i < n {
                 for f in e.text[at].floats {

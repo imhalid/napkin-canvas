@@ -133,6 +133,24 @@ test "what an agent changed after one's own change of the same thing stays as th
     }
 }
 
+test "cards that were put over or under others go back to their places, beside those that agents added" {
+    provide { std.sys.Host } {
+        let b: Board = three_notes()
+        let steps: History<BoardStep> = History.default<BoardStep>()
+        edit(mut steps, mut b, { mut b =>
+            let first: Card = b.cards[0].clone()
+            let _ = try b.cards.remove(0)
+            b.cards.push(first)
+        })
+        b.cards.push(note_with("new", "from an agent", 600.0))
+        assert ids_on(b) == "b c a new"
+        assert take_step(mut steps, mut b, true) && ids_on(b) == "a b c new"
+        assert take_step(mut steps, mut b, false) && ids_on(b) == "b c a new"
+        let _ = b.delete_cards(["c"], .None)
+        assert take_step(mut steps, mut b, true) && ids_on(b) == "a b new"
+    }
+}
+
 test "every field a step changed goes back" {
     provide { std.sys.Host } {
         let b: Board = three_notes()

@@ -33,17 +33,43 @@ priv fn brush(x: Cx, p: css.SvgPaint, alpha: f32, box: Option<layout.Rect>, out:
             }
         }
         .ContextFill | .ContextStroke => {
-            // The shape's own box and space, seen from the marker.
-            if e.host == dom.NONE { return .None }
-            let host = svg_style_of(x, e.host)
-            let fills = p is .ContextFill
-            if (if fills { host.fill is .ContextFill | .ContextStroke } else { host.stroke is .ContextFill | .ContextStroke }) { return .None }
-            let back = if invertible(e.m) { mul(inverse(e.m), e.host_m) } else { PLAIN }
-            let env = Env { host: dom.NONE, ..e }
-            let area = geo_bounds(geo_of(x, e.host, e))
-            brush(x, if fills { host.fill } else { host.stroke }, alpha * (if fills { host.fill_opacity } else { host.stroke_opacity }), area, mul(out, back), env, mut f)
+            let from = if p is .ContextFill { e.context_fill } else { e.context_stroke }
+            if from.color is .Some(c) { return .Paint(gfx.Paint.fill(to_sk(c, alpha * from.alpha))) }
+            if from.from == dom.NONE { return .None }
+            let host = svg_style_of(x, from.from)
+            let paint = if from.strokes { host.stroke } else { host.fill }
+            if paint is .ContextFill | .ContextStroke { return .None }
+            // The other's box and space, seen from here.
+            let back = if invertible(e.m) { mul(inverse(e.m), from.m) } else { PLAIN }
+            brush(x, paint, alpha * from.alpha, from.box, mul(out, back), e, mut f)
         }
     }
+}
+
+/// The paint `p` of an element, for what a marker or a `<use>` shows there. `from` is where the element has it from.
+priv fn context_of(p: css.SvgPaint, strokes: bool, alpha: f32, from: u32, box: Option<layout.Rect>, e: Env) -> Context {
+    match p {
+        .None => Context {}
+        .Color(c) => Context { color: .Some(c), alpha }
+        .Url { .. } => Context { from, strokes, alpha, box, m: e.m }
+        .ContextFill => Context { alpha: alpha * e.context_fill.alpha, ..e.context_fill }
+        .ContextStroke => Context { alpha: alpha * e.context_stroke.alpha, ..e.context_stroke }
+    }
+}
+/// Where an element of a copy has a property from: itself, an element around it in the copy, or what the copy inherits.
+priv fn source_of(x: Cx, id: u32, own: u64, e: Env, otherwise: u32) -> u32 {
+    if !e.used { return id }
+    let k = id
+    while k != dom.NONE && k != e.use_edge {
+        if is_svg(x, k) && entry_of(x, k).sets(own) { return k }
+        k = parent_of(x, k)
+    }
+    otherwise
+}
+/// `e` for what an element shows of others, which may use its paints.
+priv fn lend(x: Cx, id: u32, st: css.SvgStyle, box: Option<layout.Rect>, e: Env, mut env: Env) {
+    env.context_fill = context_of(st.fill, false, 1.0, source_of(x, id, css.OWN_FILL, e, e.fill_from), box, e)
+    env.context_stroke = context_of(st.stroke, true, 1.0, source_of(x, id, css.OWN_STROKE, e, e.stroke_from), box, e)
 }
 
 /// The first of `id` and what it links to that satisfies `has`; at most a few steps.
@@ -82,15 +108,33 @@ priv fn server_length(x: Cx, id: u32, l: Length, axis: Axis, in_box: bool, e: En
 /// Maps the unit square onto a box.
 priv fn box_map(r: layout.Rect) -> [f32; 6] { [r.w, 0.0, 0.0, r.h, r.x, r.y] }
 
-priv fn server_transform(x: Cx, links: Vec<u32>, name: str) -> Option<[f32; 6]> {
-    let id = owner(x, links, name, "")
-    if id == dom.NONE { return .Some(PLAIN) }
-    let m = transform_list(word(x, id, name)) ?? PLAIN
-    if invertible(m) { .Some(m) } else { .None }
+/// The first transform along the links that is one, around its origin.
+priv fn server_transform(x: Cx, links: Vec<u32>, name: str, e: Env) -> Option<[f32; 6]> {
+    for id in links {
+        let st = style_of(x, id)
+        let m: [f32; 6] = PLAIN
+        if transform_list(word(x, id, name)) is .Some(own) && !word(x, id, name).trim_view().is_empty() {
+            m = own
+        } else if !st.transforms.is_empty() && attr(x, id, "transform").is_none() {
+            m = transform_ops(x, st.transforms, e.vw, e.vh, PLAIN)
+        } else {
+            continue
+        }
+        if !invertible(m) { return .None }
+        return .Some(around_origin(x, st, m, e))
+    }
+    .Some(PLAIN)
+}
+/// Where `transform-origin` is from the viewport.
+priv fn around_origin(x: Cx, st: css.Style, m: [f32; 6], e: Env) -> [f32; 6] {
+    let ox = x.s.px(st.transform_origin.x, e.vw) ?? 0.0
+    let oy = x.s.px(st.transform_origin.y, e.vh) ?? 0.0
+    if ox == 0.0 && oy == 0.0 { m } else { mul(mul(move_by(ox, oy), m), move_by(- ox, - oy)) }
 }
 
 /// `.None` when the gradient cannot be used and the fallback counts.
 priv fn gradient(x: Cx, id: u32, alpha: f32, box: Option<layout.Rect>, out: [f32; 6], e: Env) -> Option<Brush> {
+    let x = original(x)
     let links = chain(x, id, "linearGradient radialGradient")
     let in_box = chain_word(x, links, "gradientUnits") != "userSpaceOnUse"
     let m = out
@@ -99,7 +143,7 @@ priv fn gradient(x: Cx, id: u32, alpha: f32, box: Option<layout.Rect>, out: [f32
         if r.w <= 0.0 || r.h <= 0.0 { return .None }
         m = mul(m, box_map(r))
     }
-    let .Some(own) = server_transform(x, links, "gradientTransform") else { return .None }
+    let .Some(own) = server_transform(x, links, "gradientTransform", e) else { return .None }
     m = mul(m, own)
 
     let colors: Vec<gfx.Color> = []
@@ -128,7 +172,7 @@ priv fn gradient(x: Cx, id: u32, alpha: f32, box: Option<layout.Rect>, out: [f32
         "repeat" => gfx.TILE_REPEAT
         _ => gfx.TILE_CLAMP
     }
-    let stops = gfx.Stops { colors, positions, tile, premultiplied: false, space: gfx.IN_DESTINATION, matrix: gfx.Matrix.css(m) }
+    let stops = gfx.Stops { colors, positions, tile, premultiplied: false, space: if svg_style_of(x, id).linear_colors { gfx.IN_SRGB_LINEAR } else { gfx.IN_DESTINATION }, matrix: gfx.Matrix.css(m) }
     let zero = Length { v: 0.0, unit: .Pct }
     let full = Length { v: 1.0, unit: .Pct }
     let half = Length { v: 0.5, unit: .Pct }
@@ -156,6 +200,7 @@ priv fn gradient(x: Cx, id: u32, alpha: f32, box: Option<layout.Rect>, out: [f32
 }
 
 priv fn pattern(x: Cx, id: u32, alpha: f32, box: Option<layout.Rect>, out: [f32; 6], e: Env, mut f: txt.Fonts) -> Option<Brush> needs { sk.Lib } {
+    let x = original(x)
     let links = chain(x, id, "pattern")
     let in_box = chain_word(x, links, "patternUnits") != "userSpaceOnUse"
     let area = box ?? layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -168,7 +213,7 @@ priv fn pattern(x: Cx, id: u32, alpha: f32, box: Option<layout.Rect>, out: [f32;
     }
     if in_box { r = layout.Rect { x: area.x + r.x * area.w, y: area.y + r.y * area.h, w: r.w * area.w, h: r.h * area.h } }
     if !(r.w > 0.0) || !(r.h > 0.0) || !std.f32.is_finite(r.w * r.h) { return .None }
-    let .Some(own) = server_transform(x, links, "patternTransform") else { return .None }
+    let .Some(own) = server_transform(x, links, "patternTransform", e) else { return .None }
 
     let source = dom.NONE
     for link in links {

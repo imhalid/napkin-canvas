@@ -373,7 +373,7 @@ priv struct Held {
     sizes: Vec<f32> = []
 }
 
-/// A text piece inside a relatively positioned inline box. The parts of an element's generated content
+/// A text piece inside an inline box that is relatively positioned or sticky. The parts of an element's generated content
 /// have its id, and differ by style.
 @derive(Copy, Eq)
 priv struct Moved {
@@ -404,6 +404,7 @@ priv struct Eng {
     bfcs: Vec<Vec<FloatBox>> = []
     /// Of floats with a shape, from the corner of their margin box.
     outlines: Vec<Vec<[f32; 4]>> = []
+    asks: Vec<css.Outline> = []
     /// For `top_strut`: floats whose place still hangs on the margins being collapsed.
     near: Vec<u32> = []
     /// Where those margins start, what came before them, and whether they are yet to be added.

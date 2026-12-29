@@ -107,7 +107,7 @@ priv fn box_around(cx: Cx, p: txt.Paragraph, r: txt.Run) -> Option<txt.Fragment>
 /// Whether Chrome keeps a box of its own for an inline element, for something to be seen or moved.
 priv fn is_more_than_text(st: css.Style, b: layout.Box) -> bool {
     st.position != .Static || st.background.a > 0.0 || !st.backgrounds.is_empty() || !st.shadows.is_empty() || !(st.border_image.source is .None)
-        || has_sides(b.border_w) || has_sides(b.padding_w) || has_sides(b.margin_w) || st.outline.width > 0.0 || st.isolate || st.moves || has_effects(st)
+        || has_sides(b.border_w) || has_sides(b.padding_w) || has_sides(b.margin_w) || css.outline_width(st) > 0.0 || st.isolate || st.stacks || st.moves || has_effects(st)
 }
 priv fn has_sides(w: [f32; 4]) -> bool { w[0] != 0.0 || w[1] != 0.0 || w[2] != 0.0 || w[3] != 0.0 }
 

@@ -1,0 +1,716 @@
+/// The tabs of a window that is not there: all of `Screens`, its tasks, its server and the files, with
+/// nothing to draw into.
+namespace app
+
+bundle WindowServices = { AppServices, server.ServeServices }
+
+/// What the machine provides. The server's threads read the environment, so it is the snapshot.
+bundle Machine = {
+    std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+    std.sys.Poll.Live, std.sys.Env.Snapshot, std.tasks.PoolTasks, watcher.FsEvents, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib,
+}
+
+@derive(Show)
+struct Unexpected { what: str }
+
+fn must(yes: bool, what: str) fails { Unexpected } { if !yes { fail Unexpected { what: "expected $what" } } }
+
+const COMMAND: mac.ModifiersState = mac.ModifiersState { shift: false, control: false, alt: false, meta: true }
+const COMMAND_SHIFT: mac.ModifiersState = mac.ModifiersState { shift: true, control: false, alt: false, meta: true }
+const CONTROL: mac.ModifiersState = mac.ModifiersState { shift: false, control: true, alt: false, meta: false }
+const CONTROL_SHIFT: mac.ModifiersState = mac.ModifiersState { shift: true, control: true, alt: false, meta: false }
+const NOTHING_HELD: mac.ModifiersState = mac.ModifiersState { shift: false, control: false, alt: false, meta: false }
+
+/// What is done in a window. A function that forks takes no function value that needs services, so a
+/// test names its scene.
+enum Scene {
+    Order
+    Keys
+    Pointer
+    Typing
+    Resting
+    Agents
+    Updates
+    Drops
+    /// One start after the other, on the same list of tabs.
+    FirstTime
+    AfterCrash
+    CrashAtStart
+    GivenUp
+    FolderGone
+    Beside
+    Last
+}
+
+fn Scene.play(scene: Scene, mut s: Screens, root: str) -> Result<(), Unexpected> needs { WindowServices } {
+    match scene {
+        .Order => try order(mut s, root)
+        .Keys => try keys(mut s, root)
+        .Pointer => try pointer(mut s, root)
+        .Typing => try typing(mut s, root)
+        .Resting => try resting(mut s, root)
+        .Agents => try agents(mut s, root)
+        .Updates => try updates(mut s, root)
+        .Drops => try drops(mut s, root)
+        .FirstTime => try first_time(mut s, root)
+        .AfterCrash => try after_crash(mut s)
+        .CrashAtStart => try crash_at_start(mut s)
+        .GivenUp => try given_up(mut s, root)
+        .FolderGone => try folder_gone(mut s, root)
+        .Beside => try beside(mut s, root)
+        .Last => try must_show(s, "(a)")
+    }
+}
+
+/// Opens the window with the tabs of the last time in `<root>/home`, plays the scene in it and closes
+/// it. What went wrong, or nothing.
+fn in_window(root: str, scene: Scene) -> str needs { WindowServices } {
+    let list = model.BoardList.at("$root/home")
+    let loader = std.sync.Shared.new(Loader.new())
+    let pool = std.sync.Shared.new(Workers.new())
+    let servers = std.sync.Channel.unbounded<std.sync.Shared<server.Boards>>()
+    let duties = std.sync.Channel.unbounded<Duty>()
+    let updater = std.sync.Shared.new(Updater.new(.None))
+    let s = Screens {
+        frames: Frames.on(0, 0, "cpu"), ui: render.Ui.new(), home: Home.new(.Some(list.clone()), loader.share(), [], .Dark),
+        host: "127.0.0.1", port: 0, to_serve: servers.sink(), to_tend: duties.sink(), pool: pool.share(),
+        updater: updater.share(), began_ns: mac.now_ns(),
+    }
+    s.hold_tabs(model.TabList.beside(list))
+    let outcome: Result<(), Unexpected> = scope {
+        let serving = fork { serve_boards(servers) }
+        let tending = fork { tend_boards(duties) }
+        s.restore()
+        if s.showing == .Home { s.home.enter(NOTHING_HELD, .Dark, "", [], false) }
+        let played = scene.play(mut s, root)
+        s.end_boards()
+        serving.join_ok()
+        tending.join_ok()
+        played
+    }
+    s.free()
+    std.sync.Channel.close_drain(move servers) { move boards => release_server(move boards) }
+    std.sync.Channel.close_drain(move duties) { move duty => duty.release() }
+    std.sync.Shared.release_with(move pool, { move p => p.release() })
+    std.sync.Shared.release_with(move loader, { move l => l.release() })
+    std.sync.Shared.release_with(move updater, { move u => u.release() })
+    match outcome {
+        .Ok(_) => ""
+        .Err(why) => dbg(why.what.clone())
+    }
+}
+
+/// The board in `<root>/<name>`, a folder with one page that says so.
+fn page_board(root: str, name: str) -> model.BoardRecord needs { std.sys.Fs } fails { Unexpected } {
+    let folder = "$root/$name"
+    let page = "<!doctype html><html><head><title>Page of $name</title></head><body><h1 id=\"t\">Title of $name</h1></body></html>\n"
+    std.sys.Fs.make_dir_all(folder) catch { why => fail Unexpected { what: "$folder: $why" } }
+    std.sys.write_text("$folder/$name.html", page) catch { why => fail Unexpected { what: "$folder: $why" } }
+    model.BoardRecord { folder, data_dir: "$folder/.canvas-data", project: "default", opened_ms: 1 }
+}
+
+/// Opens a tab for each of `names`, one after the other.
+fn open_all(mut s: Screens, root: str, names: [str]) needs { AppServices } fails { Unexpected } {
+    for name in names { s.open_board(page_board(root, name)?, .None) }
+}
+
+/// The names in the row, the one in front in brackets; those still to be opened with a question mark.
+fn row_of_tabs(s: Screens) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.tab_count() {
+        let name = "${s.tabs[i].name}${if s.tabs[i].is_open() { "" } else { "?" }}"
+        out.push(if i == s.front && s.showing != .Home { "($name)" } else { name })
+    }
+    std.text.join(out, " ")
+}
+
+fn must_show(s: Screens, row: str) fails { Unexpected } { must(row_of_tabs(s) == row, "the tabs $row, not ${row_of_tabs(s)}")? }
+
+/// Waits for what another task is to do.
+fn soon(what: str, mut s: Screens, done: |Screens| -> bool) needs { AppServices } fails { Unexpected } {
+    for _ in 0..500 {
+        for i in 0..s.tab_count() { if s.tabs[i].is_open() { s.tabs[i].view[0].on_wake(mut s.ui) } }
+        if done(s) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Unexpected { what: "waited in vain for $what" }
+}
+
+fn read_or_nothing(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
+
+fn board_file(root: str, name: str) -> str needs { std.sys.Fs } { read_or_nothing("$root/$name/.canvas-data/projects/default/board.json") }
+
+fn in_temp(body: |str| -> str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let failure: str = try { std.r#test.with_temp_dir("canvas-tabs", { dir: str => body(canonical(dir)) })? } catch { why => "$why" }
+    failure
+}
+
+// ---- order
+
+test "tabs open beside the one in front, move, close and come back where they were" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Order) }) == "" }
+}
+
+fn order(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    must(s.showing == .Home && s.tab_count() == 0, "all boards at the first start")?
+    open_all(mut s, root, ["a", "b", "c"])?
+    must_show(s, "a b (c)")?
+    s.go(0)
+    open_all(mut s, root, ["d"])?
+    must_show(s, "a (d) b c")?
+    // One that is open is gone to.
+    open_all(mut s, root, ["c"])?
+    must_show(s, "a d b (c)")?
+
+    s.move_tab(3, 0)
+    must_show(s, "(c) a d b")?
+    s.move_tab(1, 3)
+    must_show(s, "(c) d b a")?
+    s.move_tab(3, 0)
+    must_show(s, "a (c) d b")?
+
+    // The one after it comes to the front, or else the one before.
+    s.close_tab(1)
+    must_show(s, "a (d) b")?
+    s.close_tab(0)
+    must_show(s, "(d) b")?
+    s.go(1)
+    s.close_tab(1)
+    must_show(s, "(d)")?
+
+    s.reopen_tab()
+    must_show(s, "d (b)")?
+    s.reopen_tab()
+    must_show(s, "(a) d b")?
+    s.reopen_tab()
+    must_show(s, "a (c) d b")?
+    s.reopen_tab()
+    must_show(s, "a (c) d b")?
+
+    for _ in 0..4 { s.close_tab(s.front) }
+    must(s.showing == .Home && s.tab_count() == 0, "all boards after the last tab")?
+    must(s.on_shortcut("w", COMMAND, false) && s.showing == .Home, "nothing left to close")?
+    must(s.on_shortcut("t", COMMAND_SHIFT, false), "a shortcut")?
+    must_show(s, "(a)")?
+
+    // Two of one name say where they are.
+    s.open_board(page_board("$root/clients", "a")?, .None)
+    must(s.shown_name(0) == "a — ${file_name(root) ?? ""}" && s.shown_name(1) == "a — clients", "names that differ, not ${s.shown_name(0)} and ${s.shown_name(1)}")?
+}
+
+// ---- keys
+
+test "the shortcuts go through the tabs, and the picker lies over the board in front" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Keys) }) == "" }
+}
+
+fn keys(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    open_all(mut s, root, ["a", "b", "c", "d"])?
+    let steps: [(str, mac.ModifiersState, str); 12] = [
+        ("Tab", CONTROL, "(a) b c d"), ("Tab", CONTROL_SHIFT, "a b c (d)"), ("Tab", CONTROL_SHIFT, "a b (c) d"), ("]", COMMAND_SHIFT, "a b c (d)"),
+        ("]", COMMAND_SHIFT, "(a) b c d"), ("[", COMMAND_SHIFT, "a b c (d)"), ("Digit2", COMMAND, "a (b) c d"), ("Digit9", COMMAND, "a b c (d)"),
+        ("Digit1", COMMAND, "(a) b c d"), ("Digit7", COMMAND, "(a) b c d"), ("w", COMMAND, "(b) c d"), ("t", COMMAND_SHIFT, "(a) b c d"),
+    ]
+    for (key, held, row) in steps {
+        must(s.on_shortcut(key, held, false), "$key to be a shortcut")?
+        must_show(s, row)?
+    }
+    // Held down, it closes one.
+    must(s.on_shortcut("w", COMMAND, true) && s.on_shortcut("t", COMMAND_SHIFT, true), "shortcuts")?
+    must_show(s, "(a) b c d")?
+    for (key, held) in [("w", NOTHING_HELD), ("Tab", NOTHING_HELD), ("Digit1", NOTHING_HELD), ("z", COMMAND), ("Digit0", COMMAND)] {
+        must(!s.on_shortcut(key, held, false), "$key to be the board's")?
+    }
+
+    for key in ["t", "o"] {
+        must(s.on_shortcut(key, COMMAND, false) && s.showing == .Picker && s.home.picker, "the picker for $key")?
+        must_show(s, "(a) b c d")?
+        // The board in front is not offered.
+        must(s.home.shelf.without == "$root/a", "the picker without the board in front")?
+        s.home.request = .Some(.Back)
+        s.follow_up()
+        must(s.showing == .Board, "the board again")?
+    }
+    // In the picker a board that is open is gone to, and another one opens beside.
+    s.show_boards(true)
+    s.home.request = .Some(.Open(page_board(root, "c")?))
+    s.follow_up()
+    must_show(s, "a b (c) d")?
+    s.show_boards(true)
+    s.home.request = .Some(.Open(page_board(root, "e")?))
+    s.follow_up()
+    must_show(s, "a b c (e) d")?
+
+    // All boards take the place of the board, and the tabs stay.
+    s.show_boards(true)
+    s.home.request = .Some(.All)
+    s.follow_up()
+    must(s.showing == .Home && s.tab_count() == 5, "all boards over the tabs")?
+    must(s.on_shortcut("w", COMMAND, false), "a shortcut")?
+    must_show(s, "a b c (e) d")?
+
+    // A folder that is gone opens nothing and is not made anew.
+    s.open_board(model.BoardRecord { folder: "$root/nowhere", data_dir: "$root/nowhere/.canvas-data", project: "default", opened_ms: 1 }, .None)
+    must_show(s, "a b c (e) d")?
+    must(!is_dir("$root/nowhere"), "no folder made")?
+    must(s.tabs[s.front].view[0].toast is .Some(told) && told.text.starts_with("Cannot open nowhere"), "to be told")?
+}
+
+// ---- pointer
+
+test "a pulled tab moves, a pressed one shows, and the front one has its menu" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Pointer) }) == "" }
+}
+
+/// Lays the row out as a frame does.
+fn lay_out(mut s: Screens, width: f64) needs { AppServices } {
+    s.sync_strip()
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, width.to_f32(), 900.0))
+    s.strip.paint_in(mut c, mut s.ui, .Dark, (width, 900.0), 90.0)
+    let _ = c.finish()
+}
+
+fn control(s: Screens, id: str) -> model.Point fails { Unexpected } {
+    for t in s.strip.targets { if t.id == id { return t.rect.center() } }
+    fail Unexpected { what: "no $id in the row" }
+}
+
+fn press(mut s: Screens, button: mac.MouseButton, at: model.Point, down: bool) needs { AppServices } {
+    s.on_pointer_button(down, button, at)
+    s.follow_up()
+    lay_out(mut s, 1440.0)
+}
+
+fn pull(mut s: Screens, at: model.Point) needs { AppServices } {
+    s.on_pointer_moved(at)
+    s.follow_up()
+    lay_out(mut s, 1440.0)
+}
+
+fn pointer(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    open_all(mut s, root, ["a", "b", "c", "d"])?
+    lay_out(mut s, 1440.0)
+    let a = control(s, "tab:0")?
+    pull(mut s, a)
+    press(mut s, .Left, a, true)
+    must_show(s, "(a) b c d")?
+    pull(mut s, model.Point.new(a.x + 3.0, a.y))
+    must(s.strip.carry is .Some(c) && !c.moving, "no drag yet")?
+    // In small steps, out of the row and far past the last one.
+    for i in 1..90u64 { pull(mut s, model.Point.new(a.x + i.to_f64() * 10.0, a.y + i.to_f64())) }
+    must_show(s, "b c d (a)")?
+    press(mut s, .Left, model.Point.new(a.x + 890.0, a.y + 89.0), false)
+    must(s.strip.carry.is_none() && s.strip.menu.is_none() && s.press == .Nobody, "the tab let go")?
+    must_show(s, "b c d (a)")?
+
+    // One step to the left, with one jump of the pointer.
+    let at = control(s, "tab:3")?
+    let before = control(s, "tab:2")?
+    pull(mut s, at)
+    press(mut s, .Left, at, true)
+    pull(mut s, model.Point.new(before.x, before.y))
+    press(mut s, .Left, before, false)
+    must_show(s, "b c (a) d")?
+
+    // Closed under the pointer that holds it.
+    let held = control(s, "tab:2")?
+    press(mut s, .Left, held, true)
+    pull(mut s, model.Point.new(held.x + 30.0, held.y))
+    must(s.on_shortcut("w", COMMAND, false), "a shortcut")?
+    lay_out(mut s, 1440.0)
+    must_show(s, "b c (d)")?
+    pull(mut s, model.Point.new(held.x - 200.0, held.y))
+    press(mut s, .Left, model.Point.new(held.x - 200.0, held.y), false)
+    must_show(s, "b c (d)")?
+
+    let front = control(s, "tab:2")?
+    press(mut s, .Left, front, true)
+    must(s.strip.menu.is_none(), "no menu while it is pressed")?
+    press(mut s, .Left, front, false)
+    must(s.strip.menu == .Some(2), "the menu of the front tab")?
+    // A press beside it closes it and reaches nothing.
+    press(mut s, .Left, model.Point.new(900.0, 500.0), true)
+    press(mut s, .Left, model.Point.new(900.0, 500.0), false)
+    must(s.strip.menu.is_none(), "the menu closed")?
+    must_show(s, "b c (d)")?
+    let back = control(s, "tab:0")?
+    press(mut s, .Right, back, true)
+    press(mut s, .Right, back, false)
+    must(s.strip.menu == .Some(0), "the menu of a back tab")?
+    must_show(s, "b c (d)")?
+    let close = control(s, render.TAB_MENU_CLOSE)?
+    press(mut s, .Left, close, true)
+    press(mut s, .Left, close, false)
+    must_show(s, "c (d)")?
+
+    // The button is there under the pointer.
+    let hovered = control(s, "tab:0")?
+    pull(mut s, hovered)
+    let x = control(s, "tab-close:0")?
+    press(mut s, .Left, x, true)
+    press(mut s, .Left, x, false)
+    must_show(s, "(d)")?
+    let new = control(s, render.TAB_NEW)?
+    pull(mut s, new)
+    press(mut s, .Left, new, true)
+    press(mut s, .Left, new, false)
+    must(s.showing == .Picker, "the picker")?
+    // A press on the row beside it closes it.
+    press(mut s, .Left, control(s, "tab:0")?, true)
+    must(s.showing == .Board && s.strip.carry.is_none(), "the board again")?
+    press(mut s, .Left, control(s, "tab:0")?, false)
+    s.open_board(page_board(root, "b")?, .None)
+    lay_out(mut s, 1440.0)
+    press(mut s, .Middle, control(s, "tab:1")?, true)
+    press(mut s, .Middle, control(s, "tab:0")?, false)
+    must_show(s, "(d)")?
+}
+
+// ---- what each board keeps
+
+test "a note being typed is kept when the keyboard goes to another tab" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Typing) }) == "" }
+}
+
+fn type_key(mut s: Screens, qa: Qa, name: str, held: mac.ModifiersState) needs { AppServices } {
+    let (logical_key, physical_key, text) = qa_key(name)
+    let _ = s.on_event(.ModifiersChanged(held), qa)
+    let _ = s.on_event(.KeyboardInput(mac.KeyEvent { physical_key, logical_key, text, state: .Pressed, repeat: false }), qa)
+    let _ = s.on_event(.ModifiersChanged(NOTHING_HELD), qa)
+}
+
+fn text_on(s: Screens, i: u64) -> str {
+    for card in s.tabs[i].view[0].board.cards { if card.kind == .Note { return card.text.clone() ?? "" } }
+    "no note"
+}
+
+fn typing(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    let qa = Qa.new("")
+    defer qa.release()
+    open_all(mut s, root, ["a", "b"])?
+    s.go(0)
+    let with_note = (try noted(s.tabs[0].view[0].board, "first")).ok() ?? s.tabs[0].view[0].board.clone()
+    s.tabs[0].view[0].board = with_note.clone()
+    s.tabs[0].view[0].save_board()
+    let note = with_note.cards[with_note.cards.len() - 1].id.clone()
+    s.tabs[0].view[0].it.camera = model.Camera { x: 12.0, y: 34.0, z: 0.5 }
+    s.tabs[0].view[0].it.selected_cards = [note.clone()]
+
+    for round in 0..3u64 {
+        s.tabs[0].view[0].begin_card_text(mut s.ui, note)
+        for key in ["h", "o", "!"] { type_key(mut s, qa, key, NOTHING_HELD) }
+        must(s.tabs[0].view[0].card_editor is .Some(open) && open.editor.buffer.ends_with("ho!"), "to type in the note")?
+        type_key(mut s, qa, "Tab", CONTROL)
+        must_show(s, "a (b)")?
+        let kept = text_on(s, 0)
+        must(kept.starts_with("first") && kept.ends_with("ho!") && kept.len() == 5 + 3 * (round + 1), "the text kept, not $kept")?
+        must(s.tabs[0].view[0].card_editor.is_none() && s.tabs[1].view[0].card_editor.is_none(), "no editor left open")?
+        // What is typed now is for the board in front.
+        for key in ["x", "Backspace", "Delete"] { type_key(mut s, qa, key, NOTHING_HELD) }
+        must(text_on(s, 0) == kept && text_on(s, 1) == "no note", "nothing typed on either board")?
+        soon("the note on disk", mut s, { _ => board_file(root, "a").contains(kept) })?
+        must(!board_file(root, "b").contains("first"), "nothing of it on the other board")?
+        type_key(mut s, qa, "Tab", CONTROL_SHIFT)
+        must_show(s, "(a) b")?
+        let v = s.tabs[0].view[0].it
+        must(v.camera == model.Camera { x: 12.0, y: 34.0, z: 0.5 } && v.selected_cards == [note.clone()], "place and selection as they were left")?
+    }
+
+    // Undo belongs to the board: the other one has nothing to take back.
+    s.go(1)
+    type_key(mut s, qa, "KeyZ", COMMAND)
+    must(text_on(s, 0) == "firstho!ho!ho!", "the note as it was")?
+    s.go(0)
+    type_key(mut s, qa, "KeyZ", COMMAND)
+    must(text_on(s, 0) == "firstho!ho!", "the last typing taken back, not ${text_on(s, 0)}")?
+    type_key(mut s, qa, "KeyZ", COMMAND_SHIFT)
+
+    // Closed in the middle of a word, the word is on disk when the tab is gone.
+    s.tabs[0].view[0].begin_card_text(mut s.ui, note)
+    type_key(mut s, qa, "?", NOTHING_HELD)
+    must(s.on_shortcut("w", COMMAND, false), "a shortcut")?
+    must_show(s, "(b)")?
+    must(board_file(root, "a").contains("firstho!ho!ho!?"), "the last word on disk")?
+    s.reopen_tab()
+    must_show(s, "(a) b")?
+    must(text_on(s, 0) == "firstho!ho!ho!?", "it there again")?
+}
+
+test "a tab that rests in the back is as it was when it is shown again" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Resting) }) == "" }
+}
+
+fn resting(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    open_all(mut s, root, ["a", "b"])?
+    s.go(0)
+    let file = "$root/a/a.html"
+    let original = read_or_nothing(file)
+    let card = s.tabs[0].view[0].board.cards[0].id.clone()
+    let retitled: Result<(), Unexpected> = try {
+        let .Some(hit) = s.tabs[0].view[0].manager.find_element(card, "#t") else { fail Unexpected { what: "no title" } }
+        let _ = s.tabs[0].view[0].manager.begin_inline_edit(card, hit)
+        let _ = s.tabs[0].view[0].manager.edit_inline(mut s.ui) { mut e =>
+            e.select_all()
+            e.insert_text("Mine")
+        }
+        let _ = s.tabs[0].view[0].manager.commit_inline_edit() catch { why => fail Unexpected { what: "$why" } }
+    }
+    if retitled is .Err(why) { fail why }
+    s.tabs[0].view[0].record_source_undo(card)
+    must(read_or_nothing(file).contains(">Mine<"), "the edit on disk")?
+    s.go(1)
+    must(s.tabs[0].rest_at.is_some() && s.tabs[1].rest_at.is_none(), "only the back tab to rest")?
+    must(s.next_chore(mac.now_ns()).is_some(), "the window to wake up for it")?
+    s.rest_tabs(mac.now_ns() + REST_NS * 2)
+    must(s.tabs[0].rest_at.is_none() && s.next_chore(mac.now_ns()).is_none(), "nothing left to wake up for")?
+
+    // An agent writes to the file meanwhile: read when the tab is in front.
+    let theirs = read_or_nothing(file).replace("</body>", "<p id=\"p\">Theirs</p></body>")
+    let _ = std.sys.write_text(file, theirs) catch { why => fail Unexpected { what: "$why" } }
+    soon("the change to be heard of", mut s, { w => !w.tabs[0].view[0].stale.is_empty() })?
+    s.go(0)
+    must(s.tabs[0].view[0].stale.is_empty() && s.tabs[0].view[0].manager.find_element(card, "#p").is_some(), "the page as it is now")?
+    must(s.on_shortcut("z", COMMAND, false) == false, "undo to be the board's")?
+    s.tabs[0].view[0].on_shortcut(mut s.ui, "z", true, false, false)
+    must(read_or_nothing(file) == theirs.replace(">Mine<", ">Title of a<"), "the edit taken back and theirs kept, not ${read_or_nothing(file)}")?
+    must(original.contains(">Title of a<"), "the page of the test")?
+}
+
+// ---- agents
+
+test "agents stay on their boards while the person goes from tab to tab" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Agents) }) == "" }
+}
+
+/// The status and the body of one call. Without a `board` it is one of a bridge that knows of none.
+fn call(port: u16, board: str, op: str, agent: str, body: str) -> (u64, str) needs { std.sys.Net } {
+    let fd = move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)).ok() ?? return (0, "no connection")
+    let named = if board.is_empty() { "" } else { "x-canvas-board: $board\r\n" }
+    let head = "POST /api/$op HTTP/1.1\r\nhost: 127.0.0.1:$port\r\nconnection: close\r\ncontent-type: application/json\r\nx-canvas-agent: $agent\r\n${named}content-length: ${body.len()}\r\n\r\n"
+    let answer = std.bytes.Bytes.with_capacity(4096)
+    if (try std.sys.Net.send(fd, std.bytes.of_str("$head$body"))).is_ok() {
+        while (try std.sys.Net.recv_upto(fd, mut answer, 65536)) is .Ok(got) && got > 0 {}
+    }
+    std.sys.Net.close_quiet(move fd)
+    let text = std.text.from_utf8_lossy(answer.view_of())
+    let status = if text.len() > 12 { std.text.parse_u64(text[9..12]) ?? 0 } else { 0 }
+    (status, text)
+}
+
+fn port_of(s: Screens) -> u16 { std.sync.Shared.with(s.server[0], { b => b.port() }) }
+
+fn agents(mut s: Screens, root: str) needs { WindowServices } fails { Unexpected } {
+    open_all(mut s, root, ["a", "b", "c"])?
+    let port = port_of(s)
+    let (a, b) = (s.tabs[0].id.clone(), s.tabs[1].id.clone())
+    for round in 0..12u64 {
+        s.go(round % 3)
+        let of_a = call(port, a, "artboard.list", "Ada", "{}")
+        let of_b = call(port, b, "artboard.list", "Bob", "{}")
+        must(of_a.0 == 200 && of_a.1.contains("Page of a") && !of_a.1.contains("Page of b"), "Ada on a, not ${of_a.1}")?
+        must(of_b.0 == 200 && of_b.1.contains("Page of b") && !of_b.1.contains("Page of a"), "Bob on b, not ${of_b.1}")?
+        // A bridge from before the tabs, and curl.
+        let front = call(port, "", "artboard.list", "Old", "{}")
+        must(front.1.contains("Page of ${["a", "b", "c"][round % 3]}"), "the board in front for who names none")?
+    }
+
+    // Work on a board in the back: on disk, on the board, and its tab says so.
+    s.go(2)
+    must(call(port, a, "card.add", "Ada", "{\"kind\":\"note\",\"text\":\"from the back\"}").0 == 200, "a note")?
+    must(board_file(root, "a").contains("from the back") && !board_file(root, "c").contains("from the back"), "the note in its own folder")?
+    soon("the note in the back tab", mut s, { w => text_on(w, 0) == "from the back" })?
+    must(text_on(s, 2) == "no note", "nothing of it in front")?
+    must(call(port, a, "artboard.inspect", "Ada", "{\"cardId\":\"a.html\"}").0 == 200, "a look at the page")?
+    soon("news of Ada", mut s, { w => w.tabs[0].view[0].agents_news })?
+    s.sync_strip()
+    must(s.strip.labels[0].live && !s.strip.labels[2].live, "the light on Ada's tab alone")?
+
+    // Closed under an agent that waits: told at once, with what to do.
+    for op in ["mention.wait", "events.wait"] {
+        let (status, text, took) = closed_under(mut s, 0, port, a, op)
+        must(status == 410 && text.contains("was closed") && text.contains("boards_list") && text.contains("board_use"), "$op to say what to do, not $text")?
+        must(took < 2_500, "$op to end at once, not after $took ms")?
+        must(call(port, a, "board.get", "Ada", "{}").0 == 410, "the next call to say so too")?
+        must(call(port, a, "boards.list", "Ada", "{}").1.contains("\"id\":\"$b\""), "the list all the same")?
+        s.reopen_tab()
+        must_show(s, "(a) b c")?
+        must(call(port, a, "artboard.list", "Ada", "{}").1.contains("Page of a"), "Ada to go on where she was")?
+    }
+    // The wait of an old bridge ends with the board in front, and its next call goes to the next one.
+    let (status, text, _) = closed_under(mut s, 0, port, "", "mention.wait")
+    must(status == 410 && text.contains("was closed"), "the old bridge to be told, not $text")?
+    must(call(port, "", "artboard.list", "Old", "{}").1.contains("Page of b"), "the old bridge on the board in front")?
+}
+
+/// Closes tab `i` while an agent waits: what it is told, and after how many ms.
+fn closed_under(mut s: Screens, i: u64, port: u16, board: str, op: str) -> (u64, str, u64) needs { WindowServices } {
+    scope {
+        let waiting = fork { call(port, board, op, "Ada", "{\"seconds\":60}") }
+        std.sys.Clock.sleep(std.time.millis(300))
+        let from = mac.now_ns()
+        s.close_tab(i)
+        let told = std.tasks.Task.join_ok(move waiting)
+        (told.0, told.1, (mac.now_ns() - from) / 1_000_000)
+    }
+}
+
+// ---- updates
+
+test "an update is offered, installed once however often it is pressed, and opens the app again" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Updates) }) == "" }
+}
+
+/// Has the updater say `news`. Whether the app is to end for it.
+fn hears(mut s: Screens, news: UpdateNews) -> bool needs { AppServices } {
+    std.sync.Shared.with(s.updater, { u => u.tell(news, || ()) })
+    s.hear_updates()
+}
+
+/// What the updater is asked to do next.
+fn next_job(s: Screens) -> str {
+    match std.sync.Shared.with(s.updater, { u => u.jobs.try_recv().ok() }) {
+        .Some(.Check(asked)) => if asked { "check" } else { "check quietly" }
+        .Some(.Install) => "install"
+        .None => "nothing"
+    }
+}
+
+fn toast_of(s: Screens) -> str { if s.tabs[s.front].view[0].toast is .Some(t) { t.text.clone() } else { "" } }
+
+fn updates(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    open_all(mut s, root, ["a"])?
+    let qa = Qa.new("")
+    defer qa.release()
+    must(s.update_label().is_none(), "no pill without an update")?
+    let _ = s.on_event(.CheckForUpdates, qa)
+    must(next_job(s) == "check", "the menu to look for one")?
+    must(!hears(mut s, .UpToDate) && toast_of(s) == "Napkin Canvas ${server.VERSION} is up to date" && s.update_label().is_none(), "to be told that this is the newest")?
+    must(!hears(mut s, .Failed("Update check failed: no network")) && toast_of(s) == "Update check failed: no network", "to be told what went wrong")?
+
+    // Found without being asked for, it is said by the pill alone.
+    s.tell("before")
+    must(!hears(mut s, .Available { version: "99.0.0", asked: false }), "the app to stay")?
+    must(toast_of(s) == "before" && s.update_label() == .Some("Update 99.0.0"), "the pill and no message")?
+    s.tabs[0].view[0].wants_update = true
+    s.follow_up()
+    must(next_job(s) == "install" && s.update_label() == .Some("Updating…"), "it installed")?
+    s.home.request = .Some(.Update)
+    s.follow_up()
+    let _ = s.on_event(.CheckForUpdates, qa)
+    must(next_job(s) == "nothing", "nothing else begun meanwhile")?
+    must(!hears(mut s, .UpToDate) && !hears(mut s, .Downloading("99.0.0")) && s.update_label() == .Some("Updating…"), "a check that ends late to change nothing")?
+    must(!hears(mut s, .Failed("Update failed: no disk")) && s.update_label() == .Some("Update 99.0.0"), "it offered again")?
+
+    // The real thing would open the app: only what leads to it is looked at.
+    must(hears(mut s, .ReadyToRestart { app: "/x/Napkin Canvas.app", version: "99.0.0" }), "the app to end")?
+    must(s.reopen.take() == .Some("/x/Napkin Canvas.app") && s.update_label().is_none(), "the new version to open")?
+    // A window that would not come back as it is stays.
+    s.tabs[0].view[0].save_error = .Some("no room")
+    must(!hears(mut s, .ReadyToRestart { app: "/x/Napkin Canvas.app", version: "99.0.0" }) && s.reopen.is_none(), "an unsaved board to stay open")?
+    must(toast_of(s).contains("99.0.0 is installed"), "to be told to open it again")?
+    s.tabs[0].view[0].save_error = .None
+}
+
+// ---- files from the Finder
+
+test "files let go of go onto the board in front, and a folder over the boards opens as one" {
+    provide { Machine } { assert in_temp({ root => in_window(root, .Drops) }) == "" }
+}
+
+fn drops(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    open_all(mut s, root, ["a"])?
+    let _ = page_board(root, "b")?
+    let qa = Qa.new("")
+    defer qa.release()
+    let at = model.Point.new(600.0, 400.0)
+    s.tabs[0].view[0].it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+    let _ = s.on_event(.FilesHovered { x: at.x, y: at.y, count: 2 }, qa)
+    must(s.tabs[0].view[0].hovered_files == 2, "the board to say what a drop does")?
+    let _ = s.on_event(.FilesHoverLeft, qa)
+    must(s.tabs[0].view[0].hovered_files == 0, "that gone with the files")?
+    // The board begins under the row of tabs.
+    let _ = s.on_event(.FilesDropped { x: at.x, y: at.y, paths: ["$root/b/b.html"] }, qa)
+    let cards = s.tabs[0].view[0].board.cards.clone()
+    must(cards.len() == 2 && cards[1].html_path == .Some("$root/a/b.html"), "a copy of the page on the board")?
+    must(cards[1].x == 360.0 && cards[1].y == std.f64.round(at.y - strip_height() - 135.0), "it around the pointer")?
+
+    s.show_boards(false)
+    must(s.showing == .Home, "all boards")?
+    let _ = s.on_event(.FilesHovered { x: at.x, y: at.y, count: 1 }, qa)
+    let _ = s.on_event(.FilesDropped { x: at.x, y: at.y, paths: ["$root/photo.png"] }, qa)
+    must(s.showing == .Home && s.home.toast is .Some(t) && t.text.contains("Drop a folder"), "to be told what can be dropped here")?
+    let _ = s.on_event(.FilesDropped { x: at.x, y: at.y, paths: ["$root/b"] }, qa)
+    must_show(s, "a (b)")?
+    must(s.tabs[0].view[0].hovered_files == 0, "nothing said on a board in the back")?
+}
+
+// ---- the next time
+
+test "the tabs come back, also after a crash, and not when they are what crashes" {
+    provide { Machine } { assert in_temp({ root => next_times(root) }) == "" }
+}
+
+/// Ends as a crash does: nothing is kept any more.
+fn crash(mut s: Screens) { s.kept = .None }
+
+fn open_rest(mut s: Screens) needs { AppServices } { while s.next_unopened().is_some() { s.open_next() } }
+
+/// The starts of the app one after the other, on the same list of tabs.
+fn next_times(root: str) -> str needs { WindowServices } {
+    for scene in [Scene.FirstTime, Scene.AfterCrash, Scene.CrashAtStart, Scene.GivenUp, Scene.FolderGone, Scene.Last] {
+        if scene is .FolderGone { std.sys.Fs.remove_tree("$root/b") ?? () }
+        let failed = in_window(root, scene)
+        if failed != "" { return failed }
+    }
+    ""
+}
+
+fn first_time(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    open_all(mut s, root, ["a", "b", "c", "d"])?
+    s.go(1)
+    s.move_tab(3, 2)
+    s.keep_tabs()
+    crash(mut s)
+}
+
+fn after_crash(mut s: Screens) needs { AppServices } fails { Unexpected } {
+    // The one in front is there at once, the others follow.
+    must_show(s, "a? (b) d? c?")?
+    open_rest(mut s)
+    must_show(s, "a (b) d c")?
+    // Kept again only once they have been open for a while.
+    s.close_tab(0)
+    crash(mut s)
+}
+
+fn crash_at_start(mut s: Screens) needs { AppServices } fails { Unexpected } {
+    open_rest(mut s)
+    must_show(s, "a (b) d c")?
+    crash(mut s)
+}
+
+fn given_up(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    must(s.showing == .Home && s.tab_count() == 0, "no tabs after two starts that ended early")?
+    open_all(mut s, root, ["a", "b", "c"])?
+    s.go(1)
+}
+
+/// The folder of `b` is gone: left out without a word.
+fn folder_gone(mut s: Screens, root: str) needs { WindowServices } fails { Unexpected } {
+    open_rest(mut s)
+    must_show(s, "(a) c")?
+    must(s.tabs[0].view[0].toast.is_none() && !is_dir("$root/b"), "not a word, and no folder")?
+    // Now they have been open for a while.
+    s.settles_at = .Some(1)
+    s.do_chores(mac.now_ns())
+    let other = in_window(root, .Beside)
+    must(other == "", other)?
+    s.close_tab(1)
+    crash(mut s)
+}
+
+/// A window beside one that has the list begins with all boards and leaves the list alone.
+fn beside(mut s: Screens, root: str) needs { AppServices } fails { Unexpected } {
+    must(s.showing == .Home && s.kept.is_none(), "a window without the tabs")?
+    open_all(mut s, root, ["d"])?
+}
