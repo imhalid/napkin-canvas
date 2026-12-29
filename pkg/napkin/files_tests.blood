@@ -18,6 +18,21 @@ test "pdf pages expand folders in natural order" {
     }
 }
 
+test "inspect filters by the source span even when labels repeat" {
+    provide { sk.Lib, std.sys.Host } {
+        let engine = doc.Engine.new()
+        let html = "<div><span>A</span></div><div><span>B</span></div><div><span>A</span></div>"
+        let d = doc.ArtboardDoc.from_html(mut engine, html, .None, [800, 600], 1.0)?
+        let all = inspect_matching(d, .Some("span"))
+        assert all.len() == 3
+        let last = inspect_matching(d, .Some("div:last-child > span"))
+        assert last.len() == 1 && last[0] == all[2]
+        assert only_matching(d, [all[0].clone()], .Some("div:last-child > span")).is_empty()
+        d.free()
+        engine.free()
+    }
+}
+
 const DIAGNOSED: str = """
     <!doctype html>
     <html>

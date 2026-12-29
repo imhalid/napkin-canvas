@@ -161,6 +161,16 @@ priv fn find_element_node_id(d: ArtboardDoc, selector: str) -> Option<u32> {
     if found.len() == 0 { .None } else { .Some(found[0]) }
 }
 
+/// Every layout box mapped to one source element, in document order.
+pub fn inspect_source(d: ArtboardDoc, index: u64) -> Vec<model.ElementHit> {
+    let hits: Vec<model.ElementHit> = []
+    let .Some(target) = d.source_map.get(index) else { return hits }
+    for b in collect_boxes(d) {
+        if matches_source(d, b, target) { hits.push(build_hit(d, b)) }
+    }
+    hits
+}
+
 /// Finds an element by selector: through the source map, so the result has the byte spans of that
 /// very element, then by CSS over the document.
 pub fn find_element_by_selector(d: ArtboardDoc, selector: str) -> Option<model.ElementHit> {
