@@ -1,9 +1,9 @@
-/// Starting, serving and stopping a canvas server.
+/// Starting, serving and stopping a canvas server with one board: `napkin serve`.
 ///
-/// [[server.CanvasServer.new]] opens the boards, mirrors the workspace and takes the port;
+/// [[server.CanvasServer.new]] opens the board, mirrors the workspace and takes the port;
 /// [[server.CanvasServer.serve]] runs everything until [[server.Stopper.stop]]. The task that
 /// calls `serve` renders the pages; the watcher, the connections and the sweeper are forked.
-/// To open another board: stop, close, and start a new server on the same port.
+/// The app, whose boards come and go, uses [[server.Boards]] itself.
 namespace server
 
 /// How often expired claims and idle agents are swept.
@@ -13,6 +13,7 @@ priv const CLIENT_TASKS: u64 = 3
 
 /// What a server needs while it serves.
 pub bundle ServeServices = {
+    mac.ImageIo,
     sk.Lib,
     std.os.Libc,
     std.sys.Clock,
@@ -28,11 +29,9 @@ pub bundle ServeServices = {
 
 /// A server holding its port. Ends in [[server.CanvasServer.close]].
 pub struct CanvasServer {
+    /// Its board.
     pub state: AppState
-    priv http: web.Server
-    priv asked: std.sync.Channel<ClientJob>
-    /// Never sent to: it keeps the queue open while there is no client.
-    priv open: std.sync.Sink<ClientJob>
+    pub boards: Boards
 }
 
 /// Opens the store and (with a workspace) the watcher, mirrors the workspace's artboards onto the
@@ -44,52 +43,40 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fa
 
 /// `mirrored` gets the number of artboards in the workspace, if there is one, before the port is
 /// taken.
-fn CanvasServer.open(config: ServerConfig, mirrored: |u64| -> ()) -> CanvasServer
+fn CanvasServer.open(given: ServerConfig, mirrored: |u64| -> ()) -> CanvasServer
 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { ServerError } {
-    let state = AppState.open(config)?
-    let ready: Result<(), ServerError> = try {
-        if state.workspace.is_some() {
-            let found = state.discovered_artboards()
-            provide { model.StoreListener = StoreEvents(state.collab) } {
-                let synced: Result<Vec<model.Card>, model.ModelError> = try sync_workspace(state.store, state.config.default_project, found)
-                let _ = from_board(move synced)?
-            }
-            mirrored(found.len())
-        }
-    }
-    if ready is .Err(why) {
-        state.release()
-        fail why
-    }
-    match move (try web.Server.bind(state.config.web())) {
-        .Ok(http) => {
-            // One flag stops the connections, the waits, the rendering and the background work.
-            std.mem.replace(mut state.stop, http.stop_handle()).release()
-            state.worker.halt_with(http.stop_handle())
-            let asked = std.sync.Channel.unbounded<ClientJob>()
-            let open = asked.sink()
-            CanvasServer { state: move state, http: move http, asked: move asked, open: move open }
+    let config = given.settled()?
+    let stop = web.Stop.new()
+    let worker = DocWorkers.stopped_by(MAX_DOC_WORKERS, stop.share())
+    defer worker.release()
+    defer stop.release()
+    let state = open_mirrored(config, worker, stop, mirrored)?
+    match move (try Boards.bind_with(config, worker, stop)) {
+        .Ok(boards) => {
+            let _ = boards.admit(state)
+            boards.show(state.id)
+            CanvasServer { state: move state, boards: move boards }
         }
         .Err(why) => {
             state.release()
-            fail ServerError.internal("$why")
+            fail why
         }
     }
 }
 
 /// The port actually bound.
-pub fn CanvasServer.port(s: CanvasServer) -> u16 { s.http.port() }
+pub fn CanvasServer.port(s: CanvasServer) -> u16 { s.boards.port() }
 
 /// `http://host:port`.
-pub fn CanvasServer.url(s: CanvasServer) -> str { s.http.url() }
+pub fn CanvasServer.url(s: CanvasServer) -> str { s.boards.url() }
 
 /// Stops a server from any task. Ends in [[server.Stopper.release]].
 pub struct Stopper { priv stop: web.Stop }
 
-pub fn CanvasServer.stopper(s: CanvasServer) -> Stopper { Stopper { stop: s.http.stop_handle() } }
+pub fn CanvasServer.stopper(s: CanvasServer) -> Stopper { s.boards.stopper() }
 
 /// Ends event streams and waits, gives requests in flight five seconds, then ends
-/// [[server.CanvasServer.serve]].
+/// [[server.Boards.serve]].
 pub fn Stopper.stop(s: Stopper) { s.stop.stop() }
 
 pub fn Stopper.is_stopped(s: Stopper) -> bool { s.stop.is_stopped() }
@@ -101,69 +88,15 @@ pub fn Stopper.release(move s: Stopper) {
 
 /// Releases a server, served or not.
 pub fn CanvasServer.close(move s: CanvasServer) needs { std.sys.Net } {
-    let CanvasServer { state, http, asked, open } = move s
-    std.sync.Sink.release(move open)
-    std.sync.Channel.close_drain(move asked) { move job => drop_client_job(move job) }
-    http.close()
+    let CanvasServer { state, boards } = move s
     state.release()
+    boards.free()
 }
 
 /// Serves until stopped, on the calling task and a few forked ones. A server serves once.
 pub fn CanvasServer.serve(s: CanvasServer) needs { ServeServices } {
-    scope {
-        let front = fork { s.serve_requests() }
-        s.state.worker.run(doc_worker_count(), s.state.guard)
-        std.tasks.Task.join_ok(move front)
-    }
-}
-
-/// Everything but the rendering, until stopped.
-priv fn CanvasServer.serve_requests(s: CanvasServer)
-needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, watcher.FsEvents } {
-    let watched = s.state.watching.len_linear() > 0
-    // Listening before the watcher runs, so its first change is not missed.
-    let changes: std.sync.Channel<watcher.WatchEvent> = if watched { s.state.watching[0].subscribe() } else { std.sync.Channel.new(1) }
-    defer std.sync.Channel.release(move changes)
-    provide { model.StoreListener = StoreEvents(s.state.collab) } {
-        provide { web.Handler = Routes(s.state) } {
-            scope {
-                let background = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                if watched { background.push_linear(fork { watch(s.state) }) }
-                if watched { background.push_linear(fork { bridge(s.state, changes) }) }
-                background.push_linear(fork { maintenance(s.state) })
-                for _ in 0..CLIENT_TASKS { background.push_linear(fork { answer_clients(s.state, s.asked) }) }
-                warm_up(s.state)
-                s.http.serve()
-                for i in 0..s.state.watching.len_linear() { s.state.watching[i].stop() }
-                s.asked.close()
-                s.state.worker.shutdown()
-                Vec.drain_with(move background, { move t => std.tasks.Task.join_ok(move t) })
-            }
-        }
-    }
-}
-
-priv fn watch(state: AppState) needs { std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, watcher.FsEvents } {
-    let _ = watcher.watch_until_stopped(state.watching[0])
-}
-
-/// Lets the artboards on disk be loaded before anyone asks for them.
-priv fn warm_up(state: AppState) needs { std.sys.Fs } {
-    let pages: Vec<Page> = []
-    for artboard in state.discovered_artboards() { pages.push(Page { path: artboard.path.clone(), viewport: artboard.viewport }) }
-    state.worker.warm(pages)
-}
-
-/// Turns what the watcher sees into board changes and events, until it stops.
-priv fn bridge(state: AppState, changes: std.sync.Channel<watcher.WatchEvent>)
-needs { std.sys.Fs, std.sys.Clock, std.sys.Random, model.StoreListener } {
-    while (try changes.recv()).ok() is .Some(event) { if !state.is_shutting_down() { state.handle_watch_event(event) } }
-}
-
-/// Sweeps expired claims and idle agents, and tells whoever waits when the server stops.
-priv fn maintenance(state: AppState) needs { std.sys.Clock } {
-    while !state.stop.wait(MAINTENANCE_NS) { state.collab.maintain(IDLE_AGENT_MS) }
-    state.collab.ring_all()
+    s.state.warm_up()
+    s.boards.serve()
 }
 
 /// How long a wait for Ctrl+C is when it wakes up by itself, and when it does not.

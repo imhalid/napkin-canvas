@@ -1,10 +1,10 @@
-/// `napkin`: the native app, the headless server, the MCP bridge, the list of boards and the file
-/// commands (`shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) in one program.
+/// `napkin`: the native app, the headless server, the MCP bridge, the list of boards, updates and the
+/// file commands (`shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) in one program.
 ///
 /// Logs go to stderr; stdout carries only results.
 namespace napkin
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.6.1"
 
 /// Default canvas server address (`napkin serve`, `napkin open`).
 const DEFAULT_URL: str = "http://127.0.0.1:4318"
@@ -12,11 +12,7 @@ const DEFAULT_URL: str = "http://127.0.0.1:4318"
 const DEFAULT_PORT: u16 = 4318
 
 /// Whether `exe` is the program inside a macOS app (`Name.app/Contents/MacOS/napkin`).
-fn in_app_bundle(exe: str) -> bool {
-    let parts = exe.split("/")
-    let n = parts.len()
-    n >= 4 && parts[n - 2] == "MacOS" && parts[n - 3] == "Contents" && parts[n - 4].ends_with(".app") && parts[n - 4].len() > 4
-}
+fn in_app_bundle(exe: str) -> bool { app.bundle_of(exe).is_some() }
 
 /// The command line. Finder and the Dock start the app without arguments, and that means the home
 /// screen; typed in a terminal, a bare `napkin` prints the help.
@@ -42,6 +38,7 @@ fn run(wanted: Request) needs { app.AppHost, std.sys.Dns, std.sys.FsSys, std.sys
         .Patch(args) => run_patch(args)?
         .Api(args) => run_api(args)?
         .Bench(args) => run_bench(args)?
+        .Update(args) => run_update(args)?
     }
 }
 
@@ -61,7 +58,7 @@ fn succeeds(wanted: Request) -> bool needs { app.AppHost, std.sys.Dns, std.sys.F
 pub fn main() -> u8 {
     // `Env.Snapshot`: the server's threads read the environment, and only the snapshot may be read there.
     provide {
-        Sys, mac.Sys, mac.Waker, gpu.Metal, app.LiveResize, sk.Lib, std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+        Sys, mac.Sys, mac.Waker, mac.ImageIo, gpu.Metal, app.LiveResize, sk.Lib, std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
         std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot,
         std.sys.FsSys, std.sys.Signals.Live, std.tasks.PoolTasks, watcher.FsEvents,
     } {

@@ -1,0 +1,71 @@
+namespace app
+
+test "an installed app looks for updates by itself, unless it is told not to" {
+    let installed: Option<str> = .Some("/Applications/Napkin Canvas.app")
+    let cases: [([(str, str)], Option<str>, bool, bool)] = [
+        ([], installed.clone(), true, true),
+        ([], .None, true, false),
+        ([], installed.clone(), false, false),
+        ([("NAPKIN_NO_UPDATE_CHECK", "1")], installed.clone(), true, false),
+        ([("NAPKIN_NO_UPDATE_CHECK", "0")], installed.clone(), true, true),
+        ([("NAPKIN_NO_UPDATE_CHECK", "1"), ("NAPKIN_DOWNLOAD", "/r")], installed.clone(), true, false),
+        ([("NAPKIN_DOWNLOAD", "/r")], .None, true, true),
+        ([("NAPKIN_DOWNLOAD", "/r")], .None, false, false),
+        ([("NAPKIN_QA_QUIET", "1"), ("NAPKIN_QA_SOCK", "/tmp/qa")], installed.clone(), true, false),
+        ([("NAPKIN_QA_QUIET", "1"), ("NAPKIN_QA_SOCK", "/tmp/qa"), ("NAPKIN_DOWNLOAD", "/r")], .None, true, true),
+    ]
+    for case in cases {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(case.0)?) } { assert checks_at_start(case.1, case.2) == case.3 }
+    }
+}
+
+priv fn news_in_words(news: UpdateNews) -> str {
+    match news {
+        .Checking => "checking"
+        .UpToDate => "newest"
+        .Available { version, asked } => "$version${if asked { " asked" } else { "" }}"
+        .Downloading(version) => "downloading $version"
+        .ReadyToRestart { version, .. } => "ready $version"
+        .Failed(why) => why.clone()
+    }
+}
+
+/// What the window hears of one look for a newer version.
+priv fn looked(asked: bool) -> str needs { std.sys.Env, std.sys.Process } {
+    let u = Updater.new(.None)
+    u.look(asked, || ())
+    let heard: Vec<str> = []
+    while u.try_recv() is .Some(news) { heard.push(news_in_words(news)) }
+    u.release()
+    std.text.join(heard, ", ")
+}
+
+test "a look nobody asked for speaks of a newer version alone" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = "${canonical(temp.path())}/a release"
+        std.sys.Fs.make_dir_all(dir)?
+        for (version, silent, told) in [("99.0.0", "99.0.0", "checking, 99.0.0 asked"), (server.VERSION, "", "checking, newest"), ("0.0.1", "", "checking, newest"), ("none", "", "checking, Update check failed: SHA256SUMS names no app")] {
+            std.sys.write_text("$dir/$SUMS", "$HASH  Napkin-Canvas-$version-macos-arm64.zip\n")?
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("NAPKIN_DOWNLOAD", dir.clone())])?) } {
+                assert looked(false) == silent && looked(true) == told
+            }
+        }
+        std.sys.Fs.remove("$dir/$SUMS")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("NAPKIN_DOWNLOAD", dir.clone())])?) } {
+            assert looked(false) == "" && looked(true).starts_with("checking, Update check failed: could not download SHA256SUMS: ")
+        }
+    }
+}
+
+test "a closed updater does nothing more" {
+    provide { std.sys.Host } {
+        let u = Updater.new(.None)
+        u.install_now()
+        u.close()
+        u.run(|| ())
+        assert u.try_recv().is_none()
+        u.release()
+    }
+}

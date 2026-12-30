@@ -6,7 +6,8 @@ priv fn display(mut d: Db) -> V fails { Bad } {
     let a = take_kw(mut d)
     if done(d) {
         return match a {
-            .Block | .Inline | .InlineBlock | .Flow | .FlowRoot | .Flex | .InlineFlex | .Grid | .InlineGrid | .Table | .InlineTable | .Contents | .None | .ListItem
+            .Flow => .Kw(.Block)
+            .Block | .Inline | .InlineBlock | .FlowRoot | .Flex | .InlineFlex | .Grid | .InlineGrid | .Table | .InlineTable | .Contents | .None | .ListItem
             | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell | .TableColumn | .TableColumnGroup | .TableCaption | .WebkitBox | .WebkitInlineBox | .Ruby | .RubyText => .Kw(a)
             .WebkitFlex => .Kw(.Flex)
             .WebkitInlineFlex => .Kw(.InlineFlex)

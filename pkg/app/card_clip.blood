@@ -1,0 +1,364 @@
+/// Copying, cutting, pasting and duplicating cards, on one board and from one board to another.
+///
+/// What is copied is JSON: the cards and the arrows between them. Files are left alone until the
+/// paste, which gives every copied artboard a page of its own.
+namespace app
+
+/// The most cards that are copied at once.
+pub const MAX_CLIPBOARD_CARDS: u64 = 200
+/// The most their JSON may take.
+pub const MAX_CLIPBOARD_BYTES: u64 = 10 * 1024 * 1024
+/// Space between cards and their duplicates.
+pub const DUPLICATE_GAP: f64 = 32.0
+/// Duplicates of wider cards go over them: beside them they would be out of sight.
+priv const WIDEST_BESIDE: f64 = 960.0
+/// The most a page that is copied may take.
+priv const MOST_PAGE: u64 = 10 * 1024 * 1024
+/// No card is as far out or as large as this.
+priv const MOST_COORDINATE: f64 = 1000000000.0
+
+/// Cards on the clipboard.
+@derive(Eq, std.Json)
+pub struct ClipboardCards {
+    pub version: u32 = 1
+    /// The folder of the board they are from. Relative paths of theirs are in it.
+    pub source_folder: str = ""
+    /// In the order they are drawn.
+    pub cards: Vec<model.Card> = []
+    pub edges: Vec<model.Edge> = []
+}
+
+/// Where pasted cards go, as a group.
+@derive(Copy, Eq)
+pub enum PasteAt {
+    /// Around this point.
+    Center(model.Point)
+    /// This far from where they were copied.
+    Offset(f64, f64)
+    /// The same, on top of other cards too.
+    ExactDelta(f64, f64)
+}
+
+pub struct PasteOutcome {
+    /// The new cards, in the order they are drawn.
+    pub new_ids: Vec<str> = []
+    /// Whole paths of the files written.
+    pub created_files: Vec<str> = []
+    /// What was left out or will not look the same, for the person.
+    pub warnings: Vec<str> = []
+}
+
+/// Why one card was left out.
+priv struct NotPasted { why: str }
+
+/// The folders of a paste, with their links resolved.
+priv struct ClipFolders {
+    source: str
+    target: str
+    home: str
+    /// Whether both are one board's.
+    same: bool
+}
+
+/// The cards with these ids as JSON, with the arrows that have both ends among them, and as text for
+/// other apps. None when there are none, or more than a paste would take.
+pub fn encode_clipboard_cards(board: model.Board, selected_ids: [str], source_folder: str) -> Option<(str, str)> {
+    let copied = copied_cards(board, selected_ids, source_folder)?
+    let json = std.json.encode(copied)
+    if json.len() > MAX_CLIPBOARD_BYTES { return .None }
+    let text = clip_text(copied.cards)
+    .Some((json, text))
+}
+
+/// The cards in `raw`; None when it is anything but what `encode_clipboard_cards` writes.
+pub fn decode_clipboard_cards(raw: str) -> Option<ClipboardCards> {
+    if raw.is_empty() || raw.len() > MAX_CLIPBOARD_BYTES { return .None }
+    let copied = std.json.decode<ClipboardCards>(raw) catch { _ => return .None }
+    if copied.version != 1 || copied.cards.is_empty() || copied.cards.len() > MAX_CLIPBOARD_CARDS { return .None }
+    for card in copied.cards { if !clip_is_sound(card) { return .None } }
+    .Some(copied)
+}
+
+/// `encode_clipboard_cards`, and takes the cards off the board with every arrow to them. Where that
+/// gives None the board stays as it is.
+pub fn cut_cards(mut board: model.Board, selected_ids: [str], source_folder: str) -> Option<(str, str)> {
+    let copied = encode_clipboard_cards(board, selected_ids, source_folder)?
+    // `delete_cards` also takes codes and file names, which were not copied.
+    let ids: Vec<str> = []
+    for id in selected_ids { if board.card_index(id).is_some() { ids.push(id.clone()) } }
+    let _ = board.delete_cards(ids, .None)
+    .Some(copied)
+}
+
+/// Copies cards to a place beside them, or a little down and to the right where that is taken.
+pub fn duplicate_cards(mut board: model.Board, folder: str, home: str, selected_ids: [str]) -> Result<PasteOutcome, str>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let .Some(copied) = copied_cards(board, selected_ids, folder) else {
+        if selected_ids.len() > MAX_CLIPBOARD_CARDS { return .Err("more than $MAX_CLIPBOARD_CARDS cards at once") }
+        return .Err("no card is selected")
+    }
+    let place = duplicate_place(board, copied.cards)
+    paste_clipboard_cards(mut board, folder, home, copied, place)
+}
+
+/// Puts copies of the cards on `board`, whose folder is `target_folder`, with new ids and codes and the
+/// arrows between them. A card whose file cannot be copied is left out, with a warning; when that is
+/// all of them it is an error and the board stays as it is.
+///
+/// An artboard gets a copy of its page. A picture is shared on the same board, and copied into `images`
+/// for another one.
+pub fn paste_clipboard_cards(mut board: model.Board, target_folder: str, home: str, payload: ClipboardCards, place: PasteAt) -> Result<PasteOutcome, str>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let (dx, dy) = clip_shift(board, payload.cards, place)
+    let (source, target) = (canonical(payload.source_folder), canonical(target_folder))
+    let same = source == target
+    let folders = ClipFolders { source, target, home: home.clone(), same }
+    let sheet = model.next_sheet_number(board)
+    let coded: u64 = 0
+    let outcome = PasteOutcome {}
+    let ids: Map<str, str> = Map.new()
+    let groups: Map<str, str> = Map.new()
+    for card in payload.cards {
+        let input = clip_input(card, dx, dy)
+        let took: Result<(), NotPasted> = try copy_media(card, folders, mut input, mut outcome)
+        if took is .Err(lost) {
+            outcome.warnings.push(lost.why.clone())
+            continue
+        }
+        if card.kind is .Artboard | .Image {
+            input.code = .Some(model.sheet_code(sheet, coded))
+            coded += 1
+        }
+        let made = board.add_card(input, .None) catch {
+            why => {
+                outcome.warnings.push("$why")
+                continue
+            }
+        }
+        let at = board.cards.len() - 1
+        // An agent that did what a note asks for is not to do it again for the copy.
+        if !card.answered.is_empty() {
+            board.cards[at].answered = card.answered.clone()
+            board.cards[at].picked = card.picked.clone()
+        }
+        // The copies are a sheet of their own.
+        if card.group is .Some(group) {
+            if !groups.contains(group) { groups.insert(group.clone(), made.id.clone()) }
+            board.cards[at].group = groups.lookup(group)
+        }
+        ids.insert(card.id.clone(), made.id.clone())
+        outcome.new_ids.push(made.id.clone())
+    }
+    if outcome.new_ids.is_empty() {
+        return .Err(if outcome.warnings.is_empty() { "there are no cards" } else { outcome.warnings[0].clone() })
+    }
+    // Once every card is there: a note can be drawn before the artboard it is pinned to.
+    for card in payload.cards {
+        let .Some(pin) = card.pin else { continue }
+        if ids.lookup(card.id) is .Some(note) && ids.lookup(pin.artboard_id) is .Some(host) { move_pin(mut board, note, pin, host) }
+    }
+    for edge in payload.edges {
+        if ids.lookup(edge.from) is .Some(from) && ids.lookup(edge.to) is .Some(to) { let _ = try board.connect(from, to) }
+    }
+    .Ok(outcome)
+}
+
+priv fn copied_cards(board: model.Board, selected_ids: [str], source_folder: str) -> Option<ClipboardCards> {
+    let wanted: Set<str> = Set.new()
+    for id in selected_ids { let _ = wanted.insert(id.clone()) }
+    let copied = ClipboardCards { source_folder: source_folder.clone() }
+    for card in board.cards { if wanted.contains(card.id) { copied.cards.push(card.clone()) } }
+    if copied.cards.is_empty() || copied.cards.len() > MAX_CLIPBOARD_CARDS { return .None }
+    for edge in board.edges {
+        if wanted.contains(edge.from) && wanted.contains(edge.to) { copied.edges.push(edge.clone()) }
+    }
+    .Some(copied)
+}
+
+/// Whether a card's place and size are numbers a board can be saved and drawn with.
+priv fn clip_is_sound(card: model.Card) -> bool {
+    for n in [card.x, card.y, card.w, card.h] { if !(std.f64.abs(n) < MOST_COORDINATE) { return false } }
+    card.w >= 0.0 && card.h >= 0.0
+}
+
+/// What pasting the cards as text gives: all that a single card says, or a line for each of several.
+priv fn clip_text(cards: [model.Card]) -> str {
+    let lines: Vec<str> = []
+    for card in cards {
+        let line = if cards.len() == 1 { first_said(card.text, card.title) } else { first_said(card.title, card.text) }
+        if line.is_empty() { line = first_said(card.html_path, card.image) }
+        if !line.is_empty() { lines.push(line) }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn first_said(first: Option<str>, second: Option<str>) -> str {
+    if first is .Some(said) && !said.trim().is_empty() { return said.clone() }
+    second.clone() ?? ""
+}
+
+// ---- places
+
+/// The box around all of the cards.
+priv fn clip_bounds(cards: [model.Card]) -> model.Rect {
+    let boxes: Vec<model.Rect> = []
+    for card in cards { boxes.push(card.rect()) }
+    model.bounds(boxes) ?? model.Rect.default()
+}
+
+priv fn duplicate_place(board: model.Board, cards: [model.Card]) -> PasteAt {
+    let around = clip_bounds(cards)
+    let beside = model.Rect.new(around.x + around.w + DUPLICATE_GAP, around.y, around.w, around.h)
+    // What is duplicated in an area belongs there too.
+    let taken = board.cards.any({ c => !(c.kind is .Area) && model.intersects(c.rect(), beside) })
+    if around.w <= WIDEST_BESIDE && !taken { return .Offset(around.w + DUPLICATE_GAP, 0.0) }
+    .Offset(DUPLICATE_GAP, DUPLICATE_GAP)
+}
+
+/// How far the cards move from where they were copied.
+priv fn clip_shift(board: model.Board, cards: [model.Card], place: PasteAt) -> (f64, f64) {
+    let around = clip_bounds(cards)
+    let (dx, dy) = match place {
+        .Center(at) => (std.f64.round(at.x - around.w / 2.0) - around.x, std.f64.round(at.y - around.h / 2.0) - around.y)
+        .Offset(right, down) => (right, down)
+        .ExactDelta(right, down) => return (right, down)
+    }
+    for _ in 0..=board.cards.len() {
+        if !hides_a_card(board, cards, dx, dy) { break }
+        dx += PASTED_STEP
+        dy += PASTED_STEP
+    }
+    (dx, dy)
+}
+
+/// Whether one of the cards, moved this far, lies exactly where a card of the board does.
+priv fn hides_a_card(board: model.Board, cards: [model.Card], dx: f64, dy: f64) -> bool {
+    for card in cards {
+        let (x, y) = (card.x + dx, card.y + dy)
+        if board.cards.any({ c => c.x == x && c.y == y }) { return true }
+    }
+    false
+}
+
+// ---- cards
+
+/// The copy of a card as it is before its file is copied. Its pin is set once all cards are there. The
+/// points of a drawing are relative to its card, so they stay as they are.
+priv fn clip_input(card: model.Card, dx: f64, dy: f64) -> model.CardAddInput {
+    model.CardAddInput {
+        kind: card.kind, x: .Some(card.x + dx), y: .Some(card.y + dy), w: .Some(card.w), h: .Some(card.h), exact: true,
+        title: card.title.clone(), text: card.text.clone(), viewport: card.viewport,
+        points: card.points.clone(), ink: card.ink, color: card.color, figure: card.figure, fill: card.fill,
+    }
+}
+
+/// Pins the copy `note` to the copy `host`, where `pin` is the pin of the card it was copied from.
+priv fn move_pin(mut board: model.Board, note: str, pin: model.ElementPin, host: str) {
+    let .Some(at) = board.card_index(note) else { return }
+    let .Some(page) = board.card_index(host) else { return }
+    let moved = pin.clone()
+    moved.artboard_id = host.clone()
+    moved.file = board.cards[page].html_path.clone() ?? ""
+    board.cards[at].pin = .Some(moved)
+}
+
+// ---- files
+
+priv fn copy_media(card: model.Card, folders: ClipFolders, mut input: model.CardAddInput, mut outcome: PasteOutcome)
+    needs { std.sys.Fs } fails { NotPasted }
+{
+    match card.kind {
+        .Artboard => copy_page(card.html_path ?? "", folders, mut input, mut outcome)?
+        .Image => if card.image is .Some(raw) { input.image = .Some(copy_picture(raw, folders, mut outcome)?) }
+        _ => {}
+    }
+}
+
+/// On the same board the copy goes beside the page, where its links lead to the same files.
+priv fn copy_page(raw: str, folders: ClipFolders, mut input: model.CardAddInput, mut outcome: PasteOutcome)
+    needs { std.sys.Fs } fails { NotPasted }
+{
+    let .Some(source) = resolve_source_path(raw, folders.source, folders.home) else { fail NotPasted { why: "an artboard has no file" } }
+    let name = file_name(source) ?? source.clone()
+    let ending = name_parts(name).1
+    if ending != "html" && ending != "htm" { fail NotPasted { why: "$name is not an HTML file" } }
+    let html = read_shown(source, name, MOST_PAGE)?
+    let dir = folders.target.clone()
+    if folders.same && source.starts_with("${folders.target}/") { dir = std.path.parent(source) ?? dir.clone() }
+    let path = std.path.join(dir, free_page_name(dir, name))
+    std.sys.Fs.write_durable(path, html, .Stable) catch { _ => fail NotPasted { why: "$name cannot be saved in $dir" } }
+    outcome.created_files.push(path.clone())
+    input.html_path = .Some(path.clone())
+    input.revision = .Some(watcher.sha256_hex(html))
+    if folders.same { return }
+    if left_behind(path, name, html) is .Some(why) { outcome.warnings.push(why.clone()) }
+}
+
+/// What to say of a page that was copied to `path` from another folder and needs a file that did not come along.
+priv fn left_behind(path: str, name: str, html: [u8]) -> Option<str> needs { std.sys.Fs } {
+    for file in watcher.extract_linked_assets(path, std.text.from_utf8_lossy(html)) {
+        if !is_file(canonical(file)) { return .Some("$name needs ${file_name(file) ?? file.clone()}, which is not in this board's folder") }
+    }
+    .None
+}
+
+/// What the copy of an image card shows.
+priv fn copy_picture(raw: str, folders: ClipFolders, mut outcome: PasteOutcome) -> str needs { std.sys.Fs } fails { NotPasted } {
+    if folders.same { return raw.clone() }
+    // One on the web, or written into the card itself.
+    let .Some(source) = resolve_source_path(raw, folders.source, folders.home) else { return raw.clone() }
+    if source.starts_with("${folders.target}/") { return source.clone() }
+    let name = file_name(source) ?? source.clone()
+    let ending = name_parts(name).1
+    // AVIF counts where it cannot be drawn too: boards go from one machine to another.
+    if ending != "avif" && !mac.is_supported_extension(ending) { fail NotPasted { why: "$name is not a picture" } }
+    let bytes = read_shown(source, name, MOST_PICTURE)?
+    let images = std.path.join(folders.target, "images")
+    std.sys.Fs.make_dir_all(images) catch { _ => fail NotPasted { why: "the folder $images cannot be made" } }
+    let path = std.path.join(canonical(images), free_name(images, name))
+    std.sys.Fs.write_durable(path, bytes, .Stable) catch { _ => fail NotPasted { why: "$name cannot be saved in $images" } }
+    outcome.created_files.push(path.clone())
+    path
+}
+
+/// The file at `path`, whose links are resolved. Any app can put cards on the clipboard, so a path in them
+/// may lead anywhere.
+priv fn read_shown(path: str, name: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { NotPasted } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail NotPasted { why: "$name is not there any more" } }
+    if !(info.kind is .File) { fail NotPasted { why: "$name is not a file" } }
+    if info.len > most {
+        let megabytes = most / (1024 * 1024)
+        fail NotPasted { why: "$name is larger than $megabytes MB" }
+    }
+    std.sys.Fs.read_regular_bounded(path, most) catch { _ => fail NotPasted { why: "$name cannot be read" } }
+}
+
+/// `page.html`, or the first of `page-copy.html`, `page-copy-2.html` and so on that `dir` does not have.
+priv fn free_page_name(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let whole = name_parts(name).0
+    let stem = without_copy(whole)
+    let free = name.clone()
+    let n: u64 = 1
+    while (try std.sys.Fs.stat(std.path.join(dir, free))).is_ok() {
+        free = if n == 1 { "$stem-copy${name[whole.len()..]}" } else { "$stem-copy-$n${name[whole.len()..]}" }
+        n += 1
+    }
+    free
+}
+
+/// `page` for `page-copy` and `page-copy-2`: the copy of a copy counts on.
+priv fn without_copy(stem: str) -> str {
+    let end = stem.len()
+    while end > 0 && std.text.is_ascii_digit(stem.byte(end - 1)) { end -= 1 }
+    let head: str = stem[..end].clone()
+    let cut: u64 = 0
+    if end < stem.len() && head.ends_with("-copy-") {
+        cut = end - 6
+    } else if stem.ends_with("-copy") {
+        cut = stem.len() - 5
+    }
+    if cut == 0 { return stem.clone() }
+    stem[..cut].clone()
+}

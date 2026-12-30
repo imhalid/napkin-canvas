@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Napkin Canvas
+Comment=A board for the designs your coding agent makes
+Exec=@NAPKIN@ open
+Icon=napkin-canvas
+Terminal=false
+Categories=Graphics;
+Keywords=artboard;slides;html;design;agent;
+StartupWMClass=napkin-canvas

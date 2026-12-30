@@ -1,0 +1,243 @@
+namespace app
+
+test "Cmd+D puts a copy of a slide, with a page of its own, on the board as one step" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let running = server_in(dir, "twice", true)?
+        defer running.close()
+        let deck = deck_board(dir)
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("twice", deck)? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        let start = v.board.clone()
+        let copy = "$dir/01-cover-copy.html"
+
+        // Nothing is selected.
+        v.on_shortcut(mut ui, "d", true, false, false)
+        assert v.board == start && v.toast.is_none() && v.sync.saves == 0
+
+        v.it.selected_cards = ["slide-1"]
+        v.on_shortcut(mut ui, "d", true, false, false)
+        assert v.board.cards.len() == 5 && v.it.selected_cards == [v.board.cards[4].id.clone()]
+        assert v.board.cards[4].html_path == .Some(copy.clone()) && text_of(copy)? == text_of("$dir/01-cover.html")?
+        // The watcher leaves it alone, or there would be a second card for it.
+        assert v.manager.guard.is_self_write(copy, watcher.sha256_hex(std.sys.Fs.read(copy)?))
+        assert v.sync.saves == 1 && v.toast.is_none()
+
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards == start.cards && is_file(copy)
+        v.on_shortcut(mut ui, "z", true, true, false)
+        assert v.board.cards.len() == 5
+
+        // Held down it is one copy.
+        v.modifiers = mac.ModifiersState { shift: false, control: false, alt: false, meta: true }
+        v.on_key(mut ui, mac.KeyEvent { state: .Pressed, physical_key: .Code(.KeyD), logical_key: .Character("d"), text: .None, repeat: true })
+        assert v.board.cards.len() == 5
+    }
+}
+
+test "Option+drag leaves the cards where they are and moves copies, which Esc takes away again" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let running = server_in(dir, "off", true)?
+        defer running.close()
+        let deck = deck_board(dir)
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("off", deck)? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        let start = v.board.clone()
+        let copy = "$dir/01-cover-copy.html"
+        v.it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+        v.set_modifiers(mac.ModifiersState { shift: false, control: false, alt: true, meta: false })
+
+        // A click makes no copy.
+        v.on_pointer_pressed(mut ui, pt(100.0, 100.0))
+        v.on_pointer_released(mut ui, pt(100.0, 100.0))
+        assert v.board == start && v.it.selected_cards == ["slide-1"]
+
+        v.on_pointer_pressed(mut ui, pt(200.0, 200.0))
+        v.on_pointer_moved(mut ui, pt(230.0, 900.0))
+        assert v.board.cards.len() == 5 && v.board.cards[0] == start.cards[0] && v.board.cards[4].y == 700.0
+        assert v.it.is_dragging_copies() && is_file(copy) && v.sync.saves == 0
+        v.on_shortcut(mut ui, "Delete", false, false, false)
+        assert v.board.cards.len() == 5
+        v.on_shortcut(mut ui, "Escape", false, false, true)
+        assert v.board == start && v.it.selected_cards == ["slide-1"] && !is_file(copy)
+        v.on_pointer_released(mut ui, pt(230.0, 900.0))
+        assert v.board == start && v.sync.saves == 0
+
+        v.on_pointer_pressed(mut ui, pt(300.0, 100.0))
+        v.on_pointer_moved(mut ui, pt(320.0, 500.0))
+        v.on_pointer_moved(mut ui, pt(330.0, 800.0))
+        v.on_pointer_released(mut ui, pt(330.0, 800.0))
+        assert v.board.cards.len() == 5 && v.board.cards[0] == start.cards[0] && is_file(copy)
+        assert v.board.cards[4].x == 30.0 && v.board.cards[4].y == 700.0 && v.it.selected_cards == [v.board.cards[4].id.clone()]
+        assert v.sync.saves == 1 && v.copy_files.is_empty()
+        // Made and moved is one step.
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards == start.cards
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards == start.cards && v.sync.saves == 2
+    }
+}
+
+test "copied cards are pasted at the pointer, cut ones go, and whatever is copied next takes their place" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let running = server_in(dir, "clip", true)?
+        defer running.close()
+        let deck = noted(deck_board(dir), "first")?
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("clip", deck)? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        let start = v.board.clone()
+        let note = start.cards[4].id.clone()
+        v.it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+        v.it.selected_cards = ["slide-1", note.clone()]
+        if std.os.target() is .MacOs {
+            mac.use_pasteboard("napkin.app.tests.cards")
+            v.on_shortcut(mut ui, "c", true, false, false)
+            assert v.board == start && v.toast.take() is .Some(t) && t.text == "Copied 2 cards"
+
+            v.cursor = pt(3000.0, 2000.0)
+            v.cursor_shown = .Some(.Default)
+            v.on_shortcut(mut ui, "v", true, false, false)
+            assert v.board.cards.len() == 7 && v.it.selected_cards.len() == 2 && v.toast.is_none() && v.sync.saves == 1
+            let around = model.bounds([v.board.cards[5].rect(), v.board.cards[6].rect()]) ?? model.Rect.default()
+            assert dist(middle(around), pt(3000.0, 2000.0)) <= 1.0
+            v.on_shortcut(mut ui, "z", true, false, false)
+            assert v.board.cards == start.cards
+
+            v.it.selected_cards = [note.clone()]
+            v.on_shortcut(mut ui, "x", true, false, false)
+            assert v.board.cards.len() == 4 && v.it.selected_cards.is_empty() && v.toast.take() is .Some(t) && t.text == "Cut note"
+            v.on_shortcut(mut ui, "v", true, false, false)
+            assert v.board.cards.len() == 5 && v.board.cards[4].text == .Some("first") && v.board.cards[4].id != note
+
+            // A picture is the last thing copied now.
+            assert mac.set_clipboard_png(plain_png(40, 20))
+            v.on_shortcut(mut ui, "v", true, false, false)
+            assert v.board.cards.len() == 6 && v.board.cards[5].kind == .Image
+            v.on_shortcut(mut ui, "c", true, true, false)
+            assert v.toast.take() is .Some(t) && t.text == "Copied image as PNG"
+            // Of two cards there is no picture.
+            v.it.selected_cards = ["slide-1", "slide-2"]
+            v.on_shortcut(mut ui, "c", true, true, false)
+            assert v.toast.is_none()
+        } else {
+            // Without a clipboard nothing is lost.
+            v.on_shortcut(mut ui, "x", true, false, false)
+            assert v.board == start && v.it.selected_cards.len() == 2 && v.sync.saves == 0
+            assert v.toast.take() is .Some(t) && t.text == "Cut failed: the clipboard is unavailable"
+        }
+    }
+}
+
+priv fn made_png(made: Result<Vec<u8>, str>) -> Vec<u8> {
+    match made {
+        .Ok(png) => png.clone()
+        .Err(_) => []
+    }
+}
+
+priv fn not_made(made: Result<Vec<u8>, str>) -> str {
+    match made {
+        .Ok(_) => ""
+        .Err(why) => why.clone()
+    }
+}
+
+/// Two pixels in a BMP file.
+priv fn two_pixels() -> Vec<u8> {
+    [
+        66, 77, 62, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+        40, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 255, 0, 255, 0, 0, 0,
+    ]
+}
+
+test "a slide is copied as a picture of twice its size, and an image as the PNG it is or would be" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.write_text("$dir/small.html", "<body style='background:#123456'></body>")?
+        let shot = plain_png(12, 8)
+        std.sys.Fs.write("$dir/shot.png", shot)?
+        std.sys.Fs.write("$dir/two.bmp", two_pixels())?
+        let running = server_in(dir, "picture", true)?
+        defer running.close()
+        let slide = artboard_card("small", "$dir/small.html", 0.0, 0.0, .None)
+        slide.viewport = .Some([200, 100])
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("picture", model.Board { cards: [slide] })? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+
+        assert v.card_for_png().is_none()
+        v.it.selected_cards = ["small"]
+        assert v.card_for_png() == .Some("small")
+        let big = made_png(v.slide_png("small", [200, 100]))
+        assert server.picture_size(big) == .Some([400, 200])
+        assert not_made(v.slide_png("nobody", [200, 100])) == "the file of this slide cannot be read"
+
+        assert made_png(v.image_png("shot.png")) == shot
+        let two = made_png(v.image_png("$dir/two.bmp"))
+        assert pix.is_png(two) && server.picture_size(two) == .Some([2, 1])
+        assert not_made(v.image_png("gone.png")) == "gone.png cannot be read"
+        assert not_made(v.image_png("small.html")) == "small.html is damaged or too large"
+        assert not_made(v.image_png("https://example.com/a.png")) == "this image is not in a file"
+    }
+}
+
+test "arrow keys move the selected cards and the bracket keys order them, and undo takes each back" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let running = server_in(canonical(temp.path()), "keys", false)?
+        defer running.close()
+        let notes = with_cards([
+            card("a", .Note, 0.0, 0.0, 200.0, 100.0), card("b", .Note, 100.0, 50.0, 200.0, 100.0), card("c", .Note, 900.0, 0.0, 200.0, 100.0),
+        ])
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("keys", notes)? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+
+        v.it.selected_cards = ["a", "c"]
+        v.on_shortcut(mut ui, "ArrowRight", false, false, false)
+        v.on_shortcut(mut ui, "ArrowDown", false, true, false)
+        assert pos(v.board, "a") == (1.0, 10.0) && pos(v.board, "b") == (100.0, 50.0) && pos(v.board, "c") == (901.0, 10.0)
+        v.it.selected_cards = ["a"]
+        v.on_shortcut(mut ui, "]", false, false, false)
+        assert ids(v.board) == ["b", "c", "a"] && v.sync.saves == 3
+        // It is in front already.
+        v.on_shortcut(mut ui, "]", false, false, false)
+        assert v.sync.saves == 3
+        v.on_shortcut(mut ui, "[", false, false, false)
+        assert ids(v.board) == ["a", "b", "c"]
+
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert ids(v.board) == ["b", "c", "a"]
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert ids(v.board) == ["a", "b", "c"] && pos(v.board, "a") == (1.0, 10.0)
+        // Both nudges are one step.
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert pos(v.board, "a") == (0.0, 0.0) && pos(v.board, "c") == (900.0, 0.0)
+        v.on_shortcut(mut ui, "z", true, true, false)
+        v.on_shortcut(mut ui, "z", true, true, false)
+        assert pos(v.board, "a") == (1.0, 10.0) && ids(v.board) == ["b", "c", "a"]
+    }
+}

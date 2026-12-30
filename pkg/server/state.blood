@@ -4,7 +4,7 @@ namespace server
 /// Port the canvas listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 4318
 
-/// Where and how the server runs.
+/// Where and how the server runs, and the board it opens.
 @derive(Eq)
 pub struct ServerConfig {
     pub host: str = "127.0.0.1"
@@ -45,13 +45,15 @@ fn ServerConfig.web(c: ServerConfig) -> web.Config {
     out
 }
 
-/// Everything the operations share. It belongs to a [[server.CanvasServer]]; the app reads and
-/// writes boards through it directly.
+/// An open board, and everything the operations on it share. The app reads and writes the board
+/// through it directly. A handle: every one ends in [[server.AppState.release]].
 pub struct AppState {
+    /// What names this board to agents. The same each time the board is opened, so an agent finds its
+    /// board again after a restart.
+    pub id: str
     pub config: ServerConfig
     pub store: model.Store
     pub collab: CollabState
-    logins: LoginState
     pub worker: DocWorkers
     /// Marks the server's own file writes, so the watcher does not echo them.
     pub guard: watcher.SelfWriteGuard
@@ -60,17 +62,34 @@ pub struct AppState {
     /// What `~/` stands for.
     priv home: str
     priv watching: Vec<watcher.WorkspaceWatcher>
+    /// Raised when the whole server stops.
     priv stop: web.Stop
+    /// Raised when this board is closed.
+    priv closed: web.Stop
     pub started_at_ms: u64
 }
 
-fn AppState.open(given: ServerConfig) -> AppState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+/// `given` with its texts cleaned, unless it would let anyone in.
+fn ServerConfig.settled(given: ServerConfig) -> ServerConfig fails { ServerError } {
     let config = given.clone()
     config.token = filled(config.token)
     config.public_url = without_trailing_slashes(config.public_url)
     if !web.is_loopback_host(config.host) && config.token.is_none() && !config.allow_insecure_no_auth {
         fail ServerError.bad_request("${web.BindError.Insecure { host: config.host.clone() }}")
     }
+    config
+}
+
+/// The id of the board that `folder` is, with its data in `data_dir`, whether or not it is open.
+pub fn board_id(folder: str, data_dir: str, project: str) -> str needs { std.sys.Fs } {
+    let place = resolved_or_same(folder)
+    // The usual one is only made when the board is first opened.
+    let data = if data_dir == join_path(folder, model.DATA_DIR_NAME) { join_path(place, model.DATA_DIR_NAME) } else { resolved_or_same(data_dir) }
+    watcher.sha256_hex(std.bytes.of_str("$place\n$data\n$project"))[..12].clone()
+}
+
+/// Opens a board on `worker`, ending with `stop`. `config` is a settled one.
+fn AppState.open(config: ServerConfig, worker: DocWorkers, stop: web.Stop) -> AppState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     if (try model.safe_name(config.default_project)) is .Err(why) { fail ServerError.from_model(why) }
     std.sys.Fs.make_dir_all(config.data_dir) catch { e => fail ServerError.internal("Cannot create the data folder ${config.data_dir}: ${io_text(e)}") }
     let watching = Vec.new_linear<watcher.WorkspaceWatcher>()
@@ -92,18 +111,39 @@ fn AppState.open(given: ServerConfig) -> AppState needs { std.sys.Env, std.sys.F
         }
     }
     AppState {
+        id: board_id(workspace ?? config.data_dir, config.data_dir, config.default_project),
         store: model.Store.new(config.data_dir),
-        config,
+        config: config.clone(),
         collab: CollabState.new(),
-        logins: LoginState.new(),
-        worker: DocWorkers.new(MAX_DOC_WORKERS),
+        worker: worker.share(),
         guard: move guard,
         workspace,
         home: std.sys.Env.var("HOME") ?? "",
         watching: move watching,
-        stop: web.Stop.new(),
+        stop: stop.share(),
+        closed: web.Stop.new(),
         started_at_ms: model.now_ms(),
     }
+}
+
+/// Another handle on the same board.
+pub fn AppState.share(s: AppState) -> AppState {
+    let watching = Vec.new_linear<watcher.WorkspaceWatcher>()
+    for i in 0..s.watching.len_linear() { watching.push_linear(s.watching[i].share()) }
+    AppState {
+        id: s.id.clone(), config: s.config.clone(), store: s.store.clone(), collab: s.collab.share(), worker: s.worker.share(), guard: s.guard.share(),
+        workspace: s.workspace.clone(), home: s.home.clone(), watching: move watching, stop: s.stop.share(), closed: s.closed.share(),
+        started_at_ms: s.started_at_ms,
+    }
+}
+
+/// What people call the board: its folder's name, and the project when it is not the usual one.
+pub fn AppState.name(s: AppState) -> str { board_name(s.workspace ?? s.config.data_dir, s.config.default_project) }
+
+/// What people call the board in `folder`.
+pub fn board_name(folder: str, project: str) -> str {
+    let record = model.BoardRecord { folder: folder.clone(), data_dir: folder.clone(), project: project.clone(), opened_ms: 0 }
+    if project == "default" { record.name() } else { "${record.name()} · $project" }
 }
 
 priv fn without_trailing_slashes(url: Option<str>) -> Option<str> {
@@ -112,15 +152,25 @@ priv fn without_trailing_slashes(url: Option<str>) -> Option<str> {
     if text.is_empty() { .None } else { .Some(text) }
 }
 
-fn AppState.release(move s: AppState) {
-    let AppState { collab, logins, worker, guard, watching, stop, .. } = move s
+pub fn AppState.release(move s: AppState) {
+    let AppState { collab, worker, guard, watching, stop, closed, .. } = move s
     Vec.drain_with(move watching, { move w => watcher.WorkspaceWatcher.close(move w) })
     guard.release()
     worker.release()
     collab.release()
-    logins.release()
     stop.release()
+    closed.release()
 }
+
+/// Ends the board's watcher, and whatever waits for something to happen on it.
+fn AppState.end(s: AppState) {
+    s.closed.stop()
+    for i in 0..s.watching.len_linear() { s.watching[i].stop() }
+    s.collab.wake_all()
+}
+
+/// Whether the board is behind another one.
+fn AppState.rest(s: AppState, resting: bool) { for i in 0..s.watching.len_linear() { s.watching[i].rest(resting) } }
 
 /// Live events of `project` (board saves, presence, selection, reloads, broadcasts).
 pub fn AppState.subscribe(s: AppState, project: str) -> Subscription { s.collab.subscribe(project) }
@@ -166,7 +216,11 @@ pub fn AppState.board(s: AppState, project: str) -> model.Board needs { std.sys.
     }
 }
 
-pub fn AppState.is_shutting_down(s: AppState) -> bool { s.stop.is_stopped() }
+/// Whether what waits on the board should give up.
+pub fn AppState.is_shutting_down(s: AppState) -> bool { s.stop.is_stopped() || s.closed.is_stopped() }
+
+/// Whether the board was closed while the server goes on with others.
+fn AppState.is_closed(s: AppState) -> bool { s.closed.is_stopped() && !s.stop.is_stopped() }
 
 /// Projects with a board on disk or a live hub, and the default one.
 pub fn AppState.known_projects(s: AppState) -> Vec<str> needs { std.sys.Fs } {

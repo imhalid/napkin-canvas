@@ -5,8 +5,8 @@
 namespace server
 
 /// Every `POST /api/{op}` operation.
-pub const OPERATIONS: [str; 39] = [
-    "board.get", "card.add", "card.update", "card.delete", "connect", "disconnect", "board.restore", "show", "draw",
+pub const OPERATIONS: [str; 41] = [
+    "boards.list", "board.use", "board.get", "card.add", "card.update", "card.delete", "connect", "disconnect", "board.restore", "show", "draw",
     "artboard.list", "artboard.open", "artboard.create", "artboard.duplicate", "artboard.inspect", "artboard.tree",
     "artboard.patch", "artboard.shot", "export.pdf", "fonts.list", "font.install", "selection.get", "selection.set",
     "agents.list", "agent.join", "agent.cursor", "agent.claim", "agent.release", "agent.broadcast", "mentions",
@@ -14,9 +14,10 @@ pub const OPERATIONS: [str; 39] = [
     "file.write", "projects.delete", "projects.restore",
 ]
 
-/// What running an operation needs. `std.sys.Host`, `std.tasks.PoolTasks` and
+/// What running an operation needs. `std.sys.Host`, `std.tasks.PoolTasks`, `mac.ImageIo` and
 /// [[server.StoreEvents]] provide it.
 pub bundle OpServices = {
+    mac.ImageIo,
     model.StoreListener,
     std.sys.Clock,
     std.sys.Fs,
@@ -37,6 +38,8 @@ priv struct Ctx {
 pub struct Caller {
     pub project: Option<str> = .None
     pub agent: Option<str> = .None
+    /// The board, by id, name or folder; the one in front without it.
+    pub board: Option<str> = .None
     /// An agent was named in a way that cannot be read.
     unreadable_agent: bool = false
 }
@@ -215,22 +218,21 @@ priv fn html_file(ctx: Ctx, raw: str) -> str needs { std.sys.Fs } fails { Server
 priv fn image_ref(ctx: Ctx, raw: str) -> str needs { std.sys.Fs } fails { ServerError } {
     if is_url(raw) { return raw.trim().clone() }
     let file = resolve_file(ctx, raw)?
-    if !is_image(file) { fail ServerError.bad_request("$file is not an image (png, jpg, gif, webp, avif or svg)") }
+    if !is_image(file) { fail ServerError.bad_request("$file is not an image (png, jpg, gif, webp, avif, bmp or svg)") }
     file
 }
 
 priv fn probe(ctx: Ctx, file: str) -> Probe needs { std.sys.Fs } fails { ServerError } {
     let html = page_text(file)?
-    let title = html_title(html)
-    let viewport = meta_viewport(html)
+    let revision = doc.content_revision(html)
     for artboard in ctx.state.discovered_artboards() {
         if artboard.path == file {
-            title = .Some(artboard.title.clone())
-            viewport = .Some(artboard.viewport)
-            break
+            return Probe { revision, title: .Some(artboard.title.clone()), viewport: .Some(artboard.viewport) }
         }
     }
-    Probe { revision: doc.content_revision(html), title, viewport }
+    let viewport = watcher.viewport_from_html(file, html)
+    if (try check_viewport(viewport)) is .Err(_) { viewport = .None }
+    Probe { revision, title: html_title(html), viewport }
 }
 
 priv fn page_text(file: str) -> str needs { std.sys.Fs } fails { ServerError } {

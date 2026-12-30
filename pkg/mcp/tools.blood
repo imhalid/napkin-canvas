@@ -4,7 +4,9 @@
 namespace mcp
 
 /// Every MCP tool name and the `POST /api/<op>` operation it calls, in catalogue order.
-pub const TOOL_OPS: [(str, str); 36] = [
+pub const TOOL_OPS: [(str, str); 38] = [
+    ("boards_list", "boards.list"),
+    ("board_use", "board.use"),
     ("board_get", "board.get"),
     ("card_add", "card.add"),
     ("card_update", "card.update"),
@@ -68,9 +70,12 @@ pub fn tool_definitions() -> Vec<std.json.Value> {
 /// [[tool_definitions]] for a client whose session remembers nothing.
 priv fn remote_tool_definitions() -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
-    for pair in TOOL_OPS { out.push(definition_for(pair.0, true)) }
+    for pair in TOOL_OPS { if !is_tab_tool(pair.0) { out.push(definition_for(pair.0, true)) } }
     out
 }
+
+/// About which board a session is on. Where nothing is remembered, the address says it.
+priv fn is_tab_tool(name: str) -> bool { name == "boards_list" || name == "board_use" }
 
 /// The `inputSchema` of one tool.
 pub fn input_schema(tool_name: str) -> Option<std.json.Value> {
@@ -379,6 +384,7 @@ priv fn definition(name: str) -> std.json.Value { definition_for(name, false) }
 
 priv fn definition_for(name: str, remote: bool) -> std.json.Value {
     let found = describe(name)
+    if remote { found.description = found.description.replace(" For the other boards open in the window call boards_list.", "") }
     let fallback = if remote { "the board this address was opened with" } else { "the project you last passed in this session, else NAPKIN_PROJECT, else default" }
     let kept = if remote { "nothing is remembered between calls" } else { "it is remembered for this session once given" }
     let props: Vec<(str, std.json.Value)> = []
@@ -660,6 +666,20 @@ priv fn check_number(schema: std.json.Value, n: f64, path: str) -> Option<str> {
 
 fn describe(name: str) -> Spec {
     match name {
+        "boards_list" => spec(
+            "List the open boards",
+            "List the boards open in the window, each a tab: id, name, folder, project, the agents on it, inFront (the person looks at it) and yours (your calls go to it). You stay on your board whatever is in front. Works also when your own board was closed.",
+            [],
+            [],
+        )
+        .read_only()
+        "board_use" => spec(
+            "Go to another open board",
+            "Work on another open board from now on: every later call of this session goes there. Call it when the person asks you to work on another board, or when yours was closed. Card codes, claims and events belong to a board: you leave the old one and give up what you claimed there. Returns the board.",
+            [("board", id("The board's id from boards_list, its name or folder, or the address copied from its tab."))],
+            ["board"],
+        )
+        .idempotent()
         "board_get" => spec(
             "Read the board",
             "Read the board: every card (id, code such as 1A, kind, title, x/y/w/h, and htmlPath, viewport and order for artboards), edges (arrows, each with its own edge id), areas (spaces the person marked out and named, each with its box and the ids of the cards in it) and your open mentions. The person names cards by the code on their face (\"make 1B darker\") and areas by name (\"in Intro\"): find them here.",
@@ -681,7 +701,7 @@ fn describe(name: str) -> Spec {
                 ("htmlPath", id("artboard: .html file, absolute or relative to the project folder.")),
                 ("viewport", viewport(VIEWPORT)),
                 ("order", integer(1, 10_000, "artboard: 1-based position in the deck (PDF and presentation order).")),
-                ("image", id("image: file path (absolute or project-relative). An http(s) URL shows in the Web UI only, not in the Mac app: save the image first.")),
+                ("image", id("image: file path (absolute or project-relative). An http(s) URL shows in the Web UI only, not in the app: save the image first.")),
                 ("points", list(j(r#"{"type":"number"}"#), 2, 40_000, "ink: [x0,y0,x1,y1,...] relative to x/y. shape line/arrow: box corners [0|1,0|1,0|1,0|1].")),
                 ("ink", one_of(["pen", "marker"], "ink: stroke style.")),
                 ("color", one_of(COLORS, "ink/shape color.")),
@@ -706,7 +726,7 @@ fn describe(name: str) -> Spec {
                 ("htmlPath", id("artboard: .html file, absolute or relative to the project folder.")),
                 ("viewport", viewport(VIEWPORT)),
                 ("order", integer(1, 10_000, "artboard: 1-based position in the deck.")),
-                ("image", id("image: file path. An http(s) URL shows in the Web UI only, not in the Mac app.")),
+                ("image", id("image: file path. An http(s) URL shows in the Web UI only, not in the app.")),
                 ("color", one_of(COLORS, "ink/shape color.")),
                 ("fill", boolean("shape: tinted fill.")),
                 ("points", list(j(r#"{"type":"number"}"#), 2, 40_000, "ink/shape points, as in card_add.")),
@@ -764,7 +784,7 @@ fn describe(name: str) -> Spec {
             [
                 ("items", list(object([
                     ("path", id("File path, absolute or relative to the project folder.")),
-                    ("url", id("http(s) URL of an image. It shows in the Web UI only, not in the Mac app: prefer path.")),
+                    ("url", id("http(s) URL of an image. It shows in the Web UI only, not in the app: prefer path.")),
                     ("data", id("Base64 file content; needs filename.")),
                     ("filename", id("File name for data, e.g. hero.svg.")),
                     ("label", string("Caption under the card.")),
@@ -959,14 +979,14 @@ fn describe(name: str) -> Spec {
         .idempotent()
         "projects_list" => spec(
             "List projects",
-            "List all projects (boards) available on the canvas server along with each board's card and artboard counts. Switch between boards by passing project on subsequent calls, or create a new board with project_create.",
+            "List the projects kept with your board, each with its card and artboard counts. Work on another by passing project on later calls, or make one with project_create. For the other boards open in the window call boards_list.",
             [],
             [],
         )
         .read_only()
         "project_create" => spec(
             "Create a project",
-            "Create a new empty project (board) on the canvas server. Use 1-64 ASCII letters, digits, _ or - for name, then pass that name as project on subsequent calls to work on it.",
+            "Create a new empty project, kept with your board. Use 1-64 ASCII letters, digits, _ or - for name, then pass that name as project on subsequent calls to work on it.",
             [(
                 "name",
                 j(r#"{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Project name: 1-64 ASCII letters, digits, _ or -."}"#),

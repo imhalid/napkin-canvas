@@ -64,10 +64,42 @@ test "broken files draw what they can" {
     }
 }
 
+test "a copy from a file with more in it than the one it is in" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let url = "file:///d/far.svg"
+        let .Some(far) = open("<svg xmlns='http://www.w3.org/2000/svg'><g/><g/><g/><g/><g/><g/><g/><g><rect id='a' width='200' height='200' fill='#f00'/></g></svg>", url) else { assert false; return }
+        let .Some(d) = open("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><use href='far.svg#a'/></svg>", "file:///d/near.svg") else { assert false; return }
+        let files = Assets {}
+        files.add(Asset { url, image: gfx.NO_IMAGE, svg: .Some(far), w: 200.0, h: 200.0, ratio: 1.0 })
+        let fonts = own_fonts()
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 200.0, 200.0))
+        draw_doc(mut c, d, 0.0, 0.0, 200.0, 200.0, mut fonts, files, Target {})
+        let px = shot.pixels_of_picture(c.finish(), sk.Handles.new(), 200, 200)
+        assert px[0] == 255 && px[1] == 0 && px[3] == 255
+    }
+}
+
+test "entities made of entities do not grow without a limit" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        for one in ["<rect width='9' height='9'/>", "haha "] {
+            let names = "<!ENTITY e0 \"$one\">"
+            for i in 1..12 {
+                let ten = ""
+                for _ in 0..10 { ten = "$ten&e${i - 1};" }
+                names = "$names<!ENTITY e$i \"$ten\">"
+            }
+            let .Some(d) = open("<!DOCTYPE svg [$names]><svg xmlns='http://www.w3.org/2000/svg'><text>&e11;</text>&e11;</svg>", "") else { continue }
+            let size: u64 = 0
+            for n in d.tree.nodes { size += 1 + n.text.len() }
+            assert size < 3_000_000
+        }
+    }
+}
+
 test "a file cut anywhere does not matter" {
     provide { std.sys.Host, sk.Lib } {
         let dir = fixture_dir()?
-        for name in ["struct-use", "path-compact", "marker-basic", "pattern-box", "text-lists", "xml-entities", "filter-transfer", "stroke-dash"] {
+        for name in ["struct-use", "path-compact", "marker-basic", "pattern-box", "text-lists", "xml-entities", "xml-entity-elements", "smil-frames-once", "filter-transfer", "stroke-dash"] {
             let bytes = std.sys.Fs.read("$dir/$name.svg")?
             let at: u64 = 1
             while at < bytes.len() {

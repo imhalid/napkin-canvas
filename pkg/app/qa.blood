@@ -1,6 +1,8 @@
 /// A local socket for testing the window without a mouse, opened only when `NAPKIN_QA_SOCK` names
-/// where. Each connection takes one JSON command and answers with the state of the screen in front
-/// (`"screen"` is `"board"` or `"home"`) after the frame that shows it.
+/// where. Each connection takes one JSON command and answers with the state of the window after the
+/// frame that shows it; `"screen"` is `"board"`, `"picker"` or `"home"`.
+///
+/// Positions count from the top left of what is under the row of tabs, so the row is above 0.
 namespace app
 
 /// One command. Which fields count depends on `op`.
@@ -20,12 +22,18 @@ pub struct QaCommand {
     primary: bool = false
     shift: bool = false
     alt: bool = false
+    control: bool = false
+    /// Click with the right button, on the row of tabs.
+    right: bool = false
     id: str = ""
     key: str = ""
     text: str = ""
     path: str = ""
     card_id: str = ""
     selector: str = ""
+    /// The key's code, for `real_key`.
+    code: u64 = 0
+    clicks: i64 = 1
 }
 
 fn QaCommand.at(q: QaCommand) -> model.Point { model.Point.new(q.x ?? 0.0, q.y ?? 0.0) }
@@ -167,9 +175,116 @@ priv fn qa_key(name: str) -> (mac.Key, mac.PhysicalKey, Option<str>) {
         "ArrowRight" => (.Named(.ArrowRight), .Code(.ArrowRight), .None)
         "ArrowUp" => (.Named(.ArrowUp), .Code(.ArrowUp), .None)
         "ArrowDown" => (.Named(.ArrowDown), .Code(.ArrowDown), .None)
+        "Tab" => (.Named(.Tab), .Code(.Tab), .None)
         "KeyA" => (.Character("a"), .Code(.KeyA), .None)
         "KeyZ" => (.Character("z"), .Code(.KeyZ), .None)
         _ => (.Character(name.clone()), .Code(.KeyA), .Some(name.clone()))
+    }
+}
+
+// ---- the window's side
+
+@derive(std.Json)
+priv struct QaTab { id: str, name: str, folder: str, open: bool, live: bool }
+
+/// The row of tabs, and what it says about the boards.
+@derive(std.Json)
+pub struct QaWindow {
+    tabs: Vec<QaTab>
+    /// Which one is in front; none over all boards.
+    front: Option<u64>
+    height: f64
+    scroll: f64
+    menu: Option<u64>
+    controls: Vec<QaBox>
+}
+
+/// Carries out a command the way the mouse and keys would, and answers with the state after it.
+fn Screens.on_qa(mut s: Screens, q: QaCommand) -> str needs { AppServices } {
+    let top = strip_height()
+    let done = true
+    if q.op == "click_hud" {
+        // Controls are where the last frame put them.
+        s.redraw()
+        if q.id.starts_with("tab") {
+            match control_at(s.strip.targets, q.id) {
+                .Ok(at) => s.qa_click(at, q.right)
+                .Err(refused) => return refused
+            }
+        } else { done = false }
+    } else if q.op == "click" && (q.at().y < 0.0 || s.strip.menu.is_some()) {
+        s.qa_click(model.Point.new(q.at().x, q.at().y + top), q.right)
+    } else if q.op == "move" && q.at().y < 0.0 {
+        s.on_pointer_moved(model.Point.new(q.at().x, q.at().y + top))
+    } else if q.op == "wheel" && (q.y ?? 0.0) < 0.0 {
+        s.strip.on_wheel(q.dx, q.dy)
+    } else if q.op == "drag" && q.y1 < 0.0 {
+        s.redraw()
+        let steps = std.num.max(q.steps, 1)
+        s.on_pointer_button(true, .Left, model.Point.new(q.x1, q.y1 + top))
+        s.follow_up()
+        for i in 1..steps + 1 {
+            let t = i.to_f64() / steps.to_f64()
+            s.on_pointer_moved(model.Point.new(q.x1 + (q.x2 - q.x1) * t, q.y1 + top + (q.y2 - q.y1) * t))
+            s.follow_up()
+            // A test can look at a tab that is held.
+            s.redraw()
+        }
+        if q.text != "hold" { s.on_pointer_button(false, .Left, model.Point.new(q.x2, q.y2 + top)) }
+    } else if q.op == "shortcut" || q.op == "editor_key" {
+        let (key, physical, _) = qa_key(q.key)
+        let name = if q.op == "shortcut" && q.key.len() == 1 { std.text.lower(q.key) } else { shortcut_key(key, physical) }
+        done = s.on_shortcut(if q.key.starts_with("Digit") { q.key.clone() } else { name }, mac.ModifiersState { shift: q.shift, control: q.control, alt: q.alt, meta: q.primary }, false)
+    } else if q.op == "real_key" || q.op == "real_mouse" {
+        // Through AppKit: what comes of it shows in the next answer.
+        q.post(top)
+    } else if q.op != "state" && q.op != "redraw" {
+        done = false
+    }
+    if !done {
+        if q.op == "move" && s.on_strip { s.on_pointer_moved(model.Point.new(q.at().x, q.at().y + top)) }
+        let answer = if s.showing == .Board { s.tabs[s.front].view[0].on_qa(mut s.ui, q) } else { s.home.on_qa(mut s.ui, q) }
+        if answer is .Some(text) { return text }
+    } else if s.showing == .Board && q.op == "redraw" {
+        let _ = s.tabs[s.front].view[0].on_qa(mut s.ui, q)
+    }
+    s.follow_up()
+    s.redraw()
+    let window = s.qa_window()
+    if s.showing == .Board { std.json.encode(s.tabs[s.front].view[0].qa_state(window)) } else { std.json.encode(s.home.qa_state(window)) }
+}
+
+/// Presses or lets go (`key` is `up`) of the key `code`, which types `text`; or does with the mouse
+/// what `key` says.
+fn QaCommand.post(q: QaCommand, top: f64) needs { mac.Sys } {
+    if q.op == "real_key" {
+        return mac.post_key(q.code.to_u32(), mac.ModifiersState { shift: q.shift, control: q.control, alt: q.alt, meta: q.primary }, q.key != "up", q.text, q.text)
+    }
+    let what: mac.PostedMouse = match q.key {
+        "down" => .Down
+        "up" => .Up
+        "dragged" => .Dragged
+        _ => .Moved
+    }
+    mac.post_mouse(what, q.right, q.at().x, q.at().y + top, q.clicks)
+}
+
+fn Screens.qa_click(mut s: Screens, at: model.Point, right: bool) needs { AppServices } {
+    s.on_pointer_moved(at)
+    s.on_pointer_button(true, if right { .Right } else { .Left }, at)
+    s.follow_up()
+    s.on_pointer_button(false, if right { .Right } else { .Left }, at)
+}
+
+fn Screens.qa_window(s: Screens) -> QaWindow needs { mac.Sys } {
+    let tabs: Vec<QaTab> = []
+    for i in 0..s.tab_count() {
+        tabs.push(QaTab {
+            id: s.tabs[i].id.clone(), name: s.shown_name(i), folder: s.tabs[i].record.folder.clone(), open: s.tabs[i].is_open(), live: s.tabs[i].live_until.is_some(),
+        })
+    }
+    QaWindow {
+        tabs, front: s.strip.front, height: strip_height(), scroll: s.strip.scroll, menu: s.strip.menu, controls: boxes(s.strip.targets),
     }
 }
 
@@ -184,7 +299,8 @@ priv struct QaDialog { name: str, place: str, problem: Option<str> }
 @derive(std.Json)
 priv struct QaHome {
     ok: bool = true
-    screen: str = "home"
+    screen: str
+    window: QaWindow
     window_id: u64
     viewport: Vec<f64>
     scale_factor: f64
@@ -196,27 +312,23 @@ priv struct QaHome {
     scroll: f64
     menu: Option<u64>
     dialog: Option<QaDialog>
-    behind: Option<str>
+    open: Vec<str>
     connect: Vec<str>
     picking: bool
     toast: Option<str>
     hud_targets: Vec<QaBox>
 }
 
-/// Carries out a command the way the mouse and keys would, and answers with the state after it.
-pub fn Home.on_qa(mut h: Home, mut frames: Frames, mut ui: render.Ui, q: QaCommand) -> str needs { AppServices } {
+/// Carries out a command. Returns the answer, or `None` for the state after the next frame.
+pub fn Home.on_qa(mut h: Home, mut ui: render.Ui, q: QaCommand) -> Option<str> needs { AppServices } {
     h.on_wake()
     match q.op {
-        "state" | "redraw" => {}
         "move" => h.on_pointer_moved(q.at())
         "click" => h.qa_click(mut ui, q.at())
         "wheel" => h.on_wheel(q.dy)
-        "click_hud" => {
-            h.redraw(mut frames, mut ui)
-            match control_at(h.targets, q.id) {
-                .Ok(at) => h.qa_click(mut ui, at)
-                .Err(refused) => return refused
-            }
+        "click_hud" => match control_at(h.targets, q.id) {
+            .Ok(at) => h.qa_click(mut ui, at)
+            .Err(refused) => return .Some(refused)
         }
         "shortcut" | "editor_key" => {
             let (key, _, text) = qa_key(q.key)
@@ -224,10 +336,9 @@ pub fn Home.on_qa(mut h: Home, mut frames: Frames, mut ui: render.Ui, q: QaComma
         }
         "ime_commit" => h.edit(mut ui, { mut e => e.insert_text(q.text) })
         "open_folder" => h.open_folder(q.path)
-        _ => return refusal("unknown op on the home screen: ${q.op}")
+        _ => return .Some(refusal("unknown op on the home screen: ${q.op}"))
     }
-    h.redraw(mut frames, mut ui)
-    std.json.encode(h.qa_state())
+    .None
 }
 
 fn Home.qa_click(mut h: Home, mut ui: render.Ui, at: model.Point) needs { AppServices } {
@@ -235,7 +346,7 @@ fn Home.qa_click(mut h: Home, mut ui: render.Ui, at: model.Point) needs { AppSer
     h.on_pointer_released(mut ui, at)
 }
 
-fn Home.qa_state(h: Home) -> QaHome needs { mac.Sys, std.sys.Clock } {
+fn Home.qa_state(h: Home, window: QaWindow) -> QaHome needs { mac.Sys, std.sys.Clock } {
     let boards: Vec<QaBoard> = []
     for i in h.shelf.visible() {
         let e = h.shelf.entries[i]
@@ -250,10 +361,9 @@ fn Home.qa_state(h: Home) -> QaHome needs { mac.Sys, std.sys.Clock } {
     for c in h.connect { connect.push(c.command.clone()) }
     let (w, height) = viewport()
     QaHome {
-        window_id: mac.window_id(), viewport: [w, height], scale_factor: mac.scale_factor(), theme: if h.theme.is_dark() { "dark" } else { "light" },
+        screen: if h.picker { "picker" } else { "home" }, window: window.clone(), window_id: mac.window_id(), viewport: [w, height], scale_factor: mac.scale_factor(), theme: if h.theme.is_dark() { "dark" } else { "light" },
         boards, total: h.shelf.entries.len(), filter: h.filter.display_text(), selected: h.shelf.selected_index(), scroll: h.scroll, menu: h.menu,
         dialog: if h.dialog is .Some(d) { .Some(QaDialog { name: d.name.display_text(), place: d.place.clone(), problem: d.problem.clone() }) } else { .None },
-        behind: if h.behind is .Some(b) { .Some(b.folder.clone()) } else { .None },
-        connect, picking: h.picking.is_some(), toast: if h.toast is .Some(t) { .Some(t.text.clone()) } else { .None }, hud_targets: boxes(h.targets),
+        open: h.open.clone(), connect, picking: h.picking.is_some(), toast: if h.toast is .Some(t) { .Some(t.text.clone()) } else { .None }, hud_targets: boxes(h.targets),
     }
 }

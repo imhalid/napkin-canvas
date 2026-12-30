@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<path d="M25 0v200M65 0v200M105 0v200M145 0v200M0 100h200" stroke="#ccc"/>
+<g font-family="Times" font-size="20">
+<text x="25" y="10" writing-mode="tb">Down it goes</text>
+<text x="65" y="100" text-anchor="middle" style="writing-mode: vertical-rl">Mid<tspan fill="red" dx="6" dy="4">dle</tspan></text>
+<text x="105" y="190" style="writing-mode: sideways-lr">Up it goes</text>
+<text x="145" y="10" writing-mode="vertical-lr" textLength="80">Far</text>
+<text x="145" y="110" writing-mode="tb" dominant-baseline="hanging">Hang</text>
+<text x="180" y="110" writing-mode="tb" dominant-baseline="text-before-edge">Edge</text>
+</g>
+</svg>

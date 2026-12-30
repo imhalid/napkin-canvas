@@ -97,7 +97,8 @@ priv fn longhand_value(mut d: Db, p: u16) -> V fails { Bad } {
         }
         P_TEXT_SHADOW => shadows(mut d, false)?
         P_BOX_SHADOW => shadows(mut d, true)?
-        P_WEBKIT_TEXT_STROKE_WIDTH | P_BORDER_TOP_WIDTH | P_BORDER_RIGHT_WIDTH | P_BORDER_BOTTOM_WIDTH | P_BORDER_LEFT_WIDTH | P_BORDER_INLINE_START_WIDTH | P_BORDER_INLINE_END_WIDTH | P_OUTLINE_WIDTH => line_width(mut d)?
+        P_WEBKIT_TEXT_STROKE_WIDTH => stroke_width(mut d)?
+        P_BORDER_TOP_WIDTH | P_BORDER_RIGHT_WIDTH | P_BORDER_BOTTOM_WIDTH | P_BORDER_LEFT_WIDTH | P_BORDER_INLINE_START_WIDTH | P_BORDER_INLINE_END_WIDTH | P_OUTLINE_WIDTH => line_width(mut d)?
         P_BORDER_TOP_STYLE | P_BORDER_RIGHT_STYLE | P_BORDER_BOTTOM_STYLE | P_BORDER_LEFT_STYLE | P_BORDER_INLINE_START_STYLE | P_BORDER_INLINE_END_STYLE => line_style(mut d, false)?
         P_OUTLINE_STYLE => line_style(mut d, true)?
         P_VISIBILITY => one_of(mut d, [.Visible, .Hidden, .Collapse])?
@@ -283,7 +284,8 @@ priv fn longhand_value(mut d: Db, p: u16) -> V fails { Bad } {
         }
         P_MARKER_START | P_MARKER_MID | P_MARKER_END => url_or_none(mut d)?
         P_COLOR_INTERPOLATION_FILTERS => one_of(mut d, [.Auto, .Srgb, .Linearrgb])?
-        P_DOMINANT_BASELINE => one_of(mut d, [.Auto, .Alphabetic, .Ideographic, .Middle, .Central, .Mathematical, .Hanging, .TextTop, .TextBottom, .TextAfterEdge, .TextBeforeEdge, .UseScript, .NoChange, .ResetSize])?
+        P_DOMINANT_BASELINE => one_of(mut d, [.Auto, .Alphabetic, .Ideographic, .Middle, .Central, .Mathematical, .Hanging, .TextAfterEdge, .TextBeforeEdge, .UseScript, .NoChange, .ResetSize])?
+        P_ALIGNMENT_BASELINE => one_of(mut d, [.Auto, .Baseline, .Alphabetic, .Ideographic, .Middle, .Central, .Mathematical, .Hanging, .TextAfterEdge, .TextBeforeEdge, .AfterEdge, .BeforeEdge])?
         P_BASELINE_SHIFT => if one_of_or(mut d, [.Baseline, .Sub, .Super]) is .Some(v) { v } else { svg_length(mut d, true)? }
         P_VECTOR_EFFECT => one_of(mut d, [.None, .NonScalingStroke])?
         P_COLOR_INTERPOLATION => one_of(mut d, [.Auto, .Srgb, .Linearrgb])?
@@ -482,7 +484,7 @@ priv fn shorthand(mut d: Db, p: u16, mut out: Vec<(u16, V)>) fails { Bad } {
             let tint: V = .Nil
             while !done(d) {
                 let from = d.at
-                match (try line_width(mut d)) {
+                match (try stroke_width(mut d)) {
                     .Ok(v) => { width = v }
                     .Err(_) => {
                         d.at = from

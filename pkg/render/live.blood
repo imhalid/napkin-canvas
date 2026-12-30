@@ -20,6 +20,7 @@ priv struct LivePage {
 /// Forgets the images of the frame before and what it did not show.
 fn Ui.begin_frame(mut ui: Ui) needs { sk.Lib } {
     ui.images = sk.Handles.new()
+    ui.replays = 0
     for i in ui.old_masks { i.free() }
     ui.old_masks.clear()
     let i: u64 = 0

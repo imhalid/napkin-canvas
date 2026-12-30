@@ -68,7 +68,6 @@ test "every part of the home screen can be clicked where it is drawn" {
             let sizes: Vec<(f32, f32)> = [(1440.0, 900.0), (900.0, 600.0)]
             for viewport in sizes {
                 let home = some_home(theme, viewport, cards, connect)
-                home.back = .Some("deck")
                 home.scroll = 40.0
                 let targets = paint_home(home, mut ui)
                 for t in targets {
@@ -88,6 +87,35 @@ test "every part of the home screen can be clicked where it is drawn" {
                 }
             }
         }
+        ui.free()
+    }
+}
+
+test "the pill of an update is in the header, with and without boards" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let connect = some_connect()
+        let boards: Vec<HomeCard> = [some_card("deck")]
+        let none: Vec<HomeCard> = []
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            for viewport in [(1440.0f32, 900.0f32), (900.0f32, 600.0f32)] {
+                for empty in [true, false] {
+                    let home = some_home(theme, viewport, if empty { none } else { boards }, connect)
+                    assert !has_target(paint_home(home, mut ui), HOME_UPDATE)
+                    home.update = .Some("Update 0.5.0")
+                    let targets = paint_home(home, mut ui)
+                    let pill = find_target(targets, HOME_UPDATE)
+                    assert hit_id(targets, pill.center()) == HOME_UPDATE && pill.bottom() <= HEADER_H.to_f64()
+                    for t in targets { if t.id != HOME_UPDATE { assert !overlaps(t.rect, pill) } }
+                    assert has_target(targets, HOME_FILTER) != empty
+                }
+            }
+        }
+        // Where there is no room it is left out, and nothing else moves.
+        let narrow = some_home(Theme.DARK, (340.0, 640.0), boards, connect)
+        let before = paint_home(narrow, mut ui)
+        narrow.update = .Some("Update 0.5.0")
+        assert paint_home(narrow, mut ui) == before
         ui.free()
     }
 }
@@ -145,4 +173,49 @@ test "the dialog covers the screen behind it" {
         }
         ui.free()
     }
+}
+
+test "the picker shows a list over the board and closes beside it" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let cards: Vec<HomeCard> = []
+        let names: Vec<str> = []
+        for i in 0..20u64 { names.push("Доска $i") }
+        for i in 0..names.len() { cards.push(some_card(names[i])) }
+        let none: Vec<HomeCard> = []
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            for viewport in [(1440.0f32, 860.0f32), (700.0f32, 420.0f32), (320.0f32, 240.0f32)] {
+                for empty in [true, false] {
+                    let home = some_home(theme, viewport, if empty { none } else { cards }, [])
+                    home.selected = .Some(0)
+                    let c = frame_canvas(viewport, 1.0)
+                    let targets = draw_picker(mut c, home, mut ui)
+                    let _ = shot.pixels_of_picture(c.finish(), ui.images, viewport.0.to_i32(), viewport.1.to_i32())
+                    let panel = find_target(targets, PICKER)
+                    assert panel.x >= 0.0 && panel.right() <= viewport.0.to_f64()
+                    for id in [HOME_FILTER, HOME_NEW, HOME_OPEN_FOLDER, PICKER_ALL] {
+                        let r = find_target(targets, id)
+                        assert is_inside(r, panel) && hit_id(targets, r.center()) == id
+                    }
+                    assert hit_id(targets, model.Point.new(panel.x - 4.0, panel.center().y)) == HOME_SCRIM
+                    if viewport.1 > 400.0 { assert has_target(targets, "home:card:0") != empty }
+                }
+            }
+        }
+        ui.free()
+    }
+}
+
+test "every line of the picker can be scrolled to" {
+    let layout = HomeLayout.picker((1440.0, 860.0), 20)
+    assert layout.columns == 1 && HomeLayout.picker((1440.0, 860.0), 3).max_scroll == 0.0
+    let scroll: f64 = 0.0
+    for index in 0..20u64 {
+        scroll = layout.scroll_to_show(index, scroll)
+        let r = layout.card_rect(index, scroll)
+        assert r.y >= layout.area.y && r.bottom() <= layout.area.bottom() + 0.01
+        let near = layout.cards_near(scroll, 20)
+        assert index >= near.0 && index < near.1
+    }
+    assert scroll <= layout.max_scroll
 }

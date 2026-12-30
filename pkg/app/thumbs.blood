@@ -1,0 +1,242 @@
+/// Small pictures of a board's cards, kept in `<data dir>/thumbs`, so that a board of a thousand
+/// photos is on screen before one of them is unpacked.
+///
+/// One file each, `<hash>.nkth`: 24 bytes that say what it is, the picture as a JPEG when nothing of
+/// it is clear and as a PNG otherwise, and a CRC-32 of all that. Numbers are little-endian:
+///
+///     "NKTH"  version u8  codec u8  flags u8  0 u8  orig_w u32  orig_h u32  thumb_w u32  thumb_h u32
+///
+/// The CRC is there because `pix` mends damaged pictures: without it half a file would come back as
+/// a photo that turns gray. It also stands in for waiting until the disk has the file.
+///
+/// Beside the thumbnail of an artboard, `<hash>.page` says as JSON what it was made from.
+///
+/// Losing any of it costs only time. Nothing here fails: what cannot be read is not there.
+namespace app
+
+/// Raise it when thumbnails are made differently, to have old ones made again.
+priv const THUMB_VERSION: u8 = 1
+priv const THUMB_JPEG: u8 = 1
+priv const THUMB_PNG: u8 = 2
+priv const THUMB_OPAQUE: u8 = 1
+priv const THUMB_HEAD: u64 = 24
+priv const THUMB_QUALITY: u32 = 85
+/// Of a thumbnail, and of the picture it was made from.
+priv const THUMB_MOST_SIDE: u32 = 2048
+priv const THUMB_MOST_ORIG: u32 = 1 << 20
+priv const THUMB_MOST_BYTES: u64 = 2 * 1024 * 1024
+priv const PAGE_MOST_BYTES: u64 = 256 * 1024
+/// A file still being written after this long has lost its writer.
+priv const THUMB_TEMP_NS: i64 = 600_000_000_000
+/// How long a deleted card's thumbnail waits for an undo: a week.
+priv const THUMB_UNUSED_NS: i64 = 604_800_000_000_000
+
+/// What a board's thumbnails may take on disk: some ten thousand photos.
+pub const DEFAULT_THUMB_DISK_BYTES: u64 = 128 * 1024 * 1024
+
+/// Which thumbnail: another state of the file, or another size, is another one.
+@derive(Eq)
+pub struct ThumbKey {
+    /// 32 hex digits, the name of its file.
+    pub hash: str
+}
+
+/// Of a picture file, as `stat` tells its size and time of change.
+pub fn ThumbKey.for_image(canonical_path: str, file_len: u64, modified_ns: i64, max_edge: u32) -> ThumbKey {
+    ThumbKey.of("image\n$file_len\n$modified_ns\n$max_edge\n$canonical_path")
+}
+
+/// Of an artboard laid out at `viewport`. `revision` has to stand for all that is in the picture: the
+/// one on a card is of the HTML alone and stays the same when a stylesheet or an image changes.
+pub fn ThumbKey.for_artboard(canonical_path: str, revision: str, viewport: [u32; 2], max_edge: u32) -> ThumbKey {
+    ThumbKey.of("artboard\n${viewport[0]}x${viewport[1]}\n$max_edge\n${revision.len()}\n$revision\n$canonical_path")
+}
+
+/// Of what is kept about an artboard, whatever state its files are in.
+pub fn ThumbKey.for_page(canonical_path: str, viewport: [u32; 2]) -> ThumbKey { ThumbKey.of("page\n${viewport[0]}x${viewport[1]}\n$canonical_path") }
+
+priv fn ThumbKey.of(what: str) -> ThumbKey { ThumbKey { hash: watcher.sha256_hex(std.bytes.of_str(what))[..32].clone() } }
+
+pub struct CachedThumb {
+    /// Size of what it was made from.
+    pub orig_w: u32
+    pub orig_h: u32
+    pub w: u32
+    pub h: u32
+    pub opaque: bool
+    /// Not premultiplied, in sRGB.
+    pub rgba: Vec<u8>
+}
+
+/// Blue, green, red, alpha, premultiplied, as graphics cards take them.
+pub fn CachedThumb.into_bgra(move t: CachedThumb) -> Vec<u8> { pix.Pixels { w: t.w, h: t.h, rgba: move t.rgba, opaque: t.opaque }.into_bgra() }
+
+/// The folder of thumbnails. Any number of threads and windows may use one at a time.
+pub struct ThumbDiskCache {
+    dir: str
+}
+
+pub fn ThumbDiskCache.new(data_dir: str) -> ThumbDiskCache { ThumbDiskCache { dir: "$data_dir/thumbs" } }
+
+fn ThumbDiskCache.file(c: ThumbDiskCache, key: ThumbKey) -> str { "${c.dir}/${key.hash}.nkth" }
+
+/// The thumbnail kept under `key`. A file that is not a whole one of ours is deleted.
+pub fn ThumbDiskCache.get(c: ThumbDiskCache, key: ThumbKey) -> Option<CachedThumb> needs { std.sys.Fs } {
+    let path = c.file(key)
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, THUMB_MOST_BYTES) catch {
+        e => {
+            // Too large, or not a file. Anything else may be better next time.
+            if e.kind is .Invalid { std.sys.Fs.remove(path) ?? () }
+            return .None
+        }
+    }
+    let thumb = read_thumb(file)
+    if thumb.is_none() { std.sys.Fs.remove(path) ?? () }
+    thumb
+}
+
+/// Keeps a thumbnail, four bytes a pixel, not premultiplied; with `opaque` the alphas are ignored.
+/// False when it is not kept, because the disk is full or read-only or the sizes do not fit.
+pub fn ThumbDiskCache.put(c: ThumbDiskCache, key: ThumbKey, orig_w: u32, orig_h: u32, w: u32, h: u32, opaque: bool, rgba: [u8]) -> bool
+    needs { std.sys.Fs }
+{
+    let .Some(file) = thumb_file(orig_w, orig_h, w, h, opaque, rgba) else { return false }
+    let kept: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(c.dir)?
+        std.sys.Fs.write_atomic(c.file(key), file)?
+    }
+    kept.is_ok()
+}
+
+priv fn ThumbDiskCache.page_file(c: ThumbDiskCache, name: ThumbKey) -> str { "${c.dir}/${name.hash}.page" }
+
+fn ThumbDiskCache.get_page(c: ThumbDiskCache, name: ThumbKey) -> Option<PageRecord> needs { std.sys.Fs } {
+    try { .Some(std.json.decode_bytes<PageRecord>(std.sys.Fs.read_regular_bounded_nofollow(c.page_file(name), PAGE_MOST_BYTES)?)?) } catch { _ => .None }
+}
+
+fn ThumbDiskCache.put_page(c: ThumbDiskCache, name: ThumbKey, record: PageRecord) -> bool needs { std.sys.Fs } {
+    let text = std.json.encode(record)
+    if text.len() > PAGE_MOST_BYTES { return false }
+    let kept: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(c.dir)?
+        std.sys.Fs.write_atomic(c.page_file(name), std.bytes.of_str(text))?
+    }
+    kept.is_ok()
+}
+
+/// Deletes the oldest thumbnails until the rest take no more than `max_bytes`, and what writers that
+/// were cut off left behind. Returns how many bytes that freed.
+pub fn ThumbDiskCache.prune(c: ThumbDiskCache, max_bytes: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } { c.drop_some(.None, max_bytes) }
+
+/// [[ThumbDiskCache.prune]] for a caller that knows the `hash` of every thumbnail its board shows. The
+/// others go first, and after a week without one of them being written they go in any case.
+pub fn ThumbDiskCache.prune_except(c: ThumbDiskCache, live_hashes: Set<str>, max_bytes: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    c.drop_some(.Some(live_hashes.clone()), max_bytes)
+}
+
+priv fn ThumbDiskCache.drop_some(c: ThumbDiskCache, live: Option<Set<str>>, max_bytes: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    let entries = std.sys.Fs.list(c.dir) catch { _ => return 0 }
+    let files: Vec<ThumbFile> = []
+    for entry in entries {
+        let temp = is_thumb_temp(entry.name)
+        if entry.kind is .Dir || !temp && !is_thumb_name(entry.name) { continue }
+        let info = std.sys.Fs.lstat("${c.dir}/${entry.name}") catch { _ => continue }
+        files.push(ThumbFile { name: entry.name.clone(), temp, len: info.len, changed_ns: info.modified.ns })
+    }
+    let freed: u64 = 0
+    for i in thumbs_to_drop(files, live, std.sys.Clock.wall().ns, max_bytes) {
+        let gone: Result<(), std.sys.IoError> = try { std.sys.Fs.remove("${c.dir}/${files[i].name}")? }
+        // One that says it is larger than any of ours may say anything.
+        if gone.is_ok() { freed += std.num.min(files[i].len, THUMB_MOST_BYTES) }
+    }
+    freed
+}
+
+priv struct ThumbFile {
+    name: str
+    temp: bool
+    len: u64
+    changed_ns: i64
+}
+
+priv fn is_thumb_name(name: str) -> bool {
+    if name.len() != 37 || !name.ends_with(".nkth") && !name.ends_with(".page") { return false }
+    for b in std.bytes.of_str(name)[..32] { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// As `write_atomic` names a file it has not finished.
+priv fn is_thumb_temp(name: str) -> bool { name.starts_with(".") && (name.contains(".nkth.blood-tmp-") || name.contains(".page.blood-tmp-")) }
+
+/// Indices of the files to delete.
+priv fn thumbs_to_drop(files: [ThumbFile], live: Option<Set<str>>, now_ns: i64, max_bytes: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Whether it is shown, its time and its index, to be sorted by.
+    let rest: Vec<(bool, i64, u64)> = []
+    let total: u64 = 0
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.temp {
+            if f.changed_ns < now_ns - THUMB_TEMP_NS { out.push(i) }
+            continue
+        }
+        let shown = if live is .Some(l) { l.contains(f.name[..32].clone()) } else { true }
+        if f.len > THUMB_MOST_BYTES || !shown && f.changed_ns < now_ns - THUMB_UNUSED_NS {
+            out.push(i)
+            continue
+        }
+        total += f.len
+        rest.push((shown, f.changed_ns, i))
+    }
+    rest.sort_by({ a, b => if a.0 != b.0 { std.Ord.cmp(a.0, b.0) } else if a.1 != b.1 { std.Ord.cmp(a.1, b.1) } else { std.Ord.cmp(a.2, b.2) } })
+    for (_, _, i) in rest {
+        if total <= max_bytes { break }
+        total -= files[i].len
+        out.push(i)
+    }
+    out
+}
+
+priv fn thumb_fits(orig_w: u32, orig_h: u32, w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w <= THUMB_MOST_SIDE && h <= THUMB_MOST_SIDE && orig_w > 0 && orig_h > 0 && orig_w <= THUMB_MOST_ORIG && orig_h <= THUMB_MOST_ORIG
+}
+
+/// The bytes of a thumbnail's file. None when `read_thumb` would not take them.
+priv fn thumb_file(orig_w: u32, orig_h: u32, w: u32, h: u32, opaque: bool, rgba: [u8]) -> Option<Vec<u8>> {
+    if !thumb_fits(orig_w, orig_h, w, h) || rgba.len() != w.to_u64() * h.to_u64() * 4 { return .None }
+    let picture = if opaque { pix.jpeg_of_rgba(w, h, rgba, THUMB_QUALITY, .Quarter) ?? [] } else { render.encode_png_pixels(rgba, w, h, 4) }
+    if picture.is_empty() || THUMB_HEAD + picture.len() + 4 > THUMB_MOST_BYTES { return .None }
+    let file = Vec.with_capacity_u8(THUMB_HEAD + picture.len() + 4)
+    file.push_bytes(b"NKTH")
+    file.push_bytes([THUMB_VERSION, if opaque { THUMB_JPEG } else { THUMB_PNG }, if opaque { THUMB_OPAQUE } else { 0 }, 0])
+    for n in [orig_w, orig_h, w, h] { file.push_u32_le(n) }
+    file.push_bytes(picture)
+    let crc = std.hash.crc32(file)
+    file.push_u32_le(crc)
+    .Some(file)
+}
+
+/// Boards come from strangers, their thumbnails too: every number is checked before it is used.
+priv fn read_thumb(file: [u8]) -> Option<CachedThumb> {
+    if file.len() <= THUMB_HEAD + 4 || file.len() > THUMB_MOST_BYTES || !file[0..4].eq(b"NKTH") { return .None }
+    let opaque = file[5] == THUMB_JPEG
+    if file[4] != THUMB_VERSION || !opaque && file[5] != THUMB_PNG || file[6] != (if opaque { THUMB_OPAQUE } else { 0 }) || file[7] != 0 { return .None }
+    let (orig_w, orig_h) = (std.bytes.load_u32_le(file, 8), std.bytes.load_u32_le(file, 12))
+    let (w, h) = (std.bytes.load_u32_le(file, 16), std.bytes.load_u32_le(file, 20))
+    let end = file.len() - 4
+    if !thumb_fits(orig_w, orig_h, w, h) || std.bytes.load_u32_le(file, end) != std.hash.crc32(file[0..end]) { return .None }
+    let picture = file[THUMB_HEAD..end]
+    // What the picture says of its size counts before room is made for it.
+    let .Some(head) = pix.head_of(picture) else { return .None }
+    if head.w != w || head.h != h || pix.is_jpeg(picture) != opaque || opaque && !has_one_scan(picture) { return .None }
+    let .Some(p) = pix.decode(picture, pix.How { upright: false, colors: false }) else { return .None }
+    if p.w != w || p.h != h || p.rgba.len() != w.to_u64() * h.to_u64() * 4 { return .None }
+    .Some(CachedThumb { orig_w, orig_h, w, h, opaque, rgba: p.rgba })
+}
+
+/// Ours have one. Two megabytes have room for a hundred thousand, each of which goes over all pixels.
+priv fn has_one_scan(jpeg: [u8]) -> bool {
+    let scans: u64 = 0
+    for i in 1..jpeg.len() { if jpeg[i] == 0xda && jpeg[i - 1] == 0xff { scans += 1 } }
+    scans == 1
+}

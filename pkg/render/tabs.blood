@@ -1,0 +1,287 @@
+/// The row of tabs at the top of the window, one per open board, and the menu of a tab.
+///
+/// `TabRow` says where the tabs are, so that the app can drag, scroll and hit-test them without
+/// drawing; `draw_tab_strip` paints them over the top of the window and returns the hit targets.
+namespace render
+
+/// Prefix of a tab, by its place in the row (`tab:2`).
+pub const TAB_PREFIX: str = "tab:"
+/// Prefix of the button that closes a tab (`tab-close:2`).
+pub const TAB_CLOSE_PREFIX: str = "tab-close:"
+pub const TAB_NEW: str = "tab-new"
+/// The menu of one tab (its background swallows clicks that miss the rows).
+pub const TAB_MENU: str = "tab-menu"
+pub const TAB_MENU_REVEAL: str = "tab-menu:reveal"
+pub const TAB_MENU_COPY_PATH: str = "tab-menu:copy-path"
+pub const TAB_MENU_COPY_ADDRESS: str = "tab-menu:copy-address"
+pub const TAB_MENU_WINDOW: str = "tab-menu:new-window"
+pub const TAB_MENU_CLOSE: str = "tab-menu:close"
+
+priv const TAB_H: f32 = 28.0
+priv const TAB_GAP: f32 = 2.0
+priv const TAB_MIN_W: f32 = 84.0
+/// No tab gives way to others below this: less of a name tells nobody which board it is.
+priv const TAB_TIGHT_W: f32 = 132.0
+priv const TAB_MAX_W: f32 = 220.0
+/// On both sides of the name while there is room, with the live dot on the left and the close button on
+/// the right.
+priv const TAB_PAD: f32 = 26.0
+/// On both sides of a name that needs more, and on its left beside the dot.
+priv const TAB_TIGHT_PAD: f32 = 12.0
+priv const TAB_DOT_PAD: f32 = 24.0
+priv const PLUS_W: f32 = 28.0
+/// What always stays free at the right end, to move the window by.
+priv const STRIP_FREE: f32 = 64.0
+/// The fade where tabs are scrolled out of view, and that of a name under the close button.
+priv const FADE_W: f32 = 18.0
+priv const NAME_FADE_W: f32 = 14.0
+
+pub struct TabLabel {
+    pub name: str
+    /// An agent is working on the board.
+    pub live: bool = false
+}
+
+/// Where the tabs are in a strip of this size. Points from the top left of the window.
+@derive(Eq)
+pub struct TabRow {
+    /// The tabs, not scrolled.
+    pub tabs: Vec<model.Rect> = []
+    /// The part of the strip they show in.
+    pub area: model.Rect = model.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub plus: model.Rect = model.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub max_scroll: f64 = 0.0
+}
+
+priv fn tab_font(ui: Ui) -> sk.Font needs { sk.Lib } { ui_font(ui, 12.5, .Medium) }
+
+/// `left` is where the window buttons end. Tabs are as wide as their names while there is room; then
+/// the widest give way first, down to `TAB_TIGHT_W`, and past that the row scrolls.
+pub fn TabRow.new(mut ui: Ui, size: (f32, f32), left: f32, labels: [TabLabel]) -> TabRow needs { sk.Lib } {
+    let (width, height) = size
+    let top: f32 = ((height - TAB_H) / 2.0).round()
+    let font: sk.Font = tab_font(ui)
+    let room: f32 = std.f32.max(width - left - PLUS_W - TAB_GAP * 2.0 - STRIP_FREE, TAB_TIGHT_W)
+    let natural: Vec<f32> = []
+    for label in labels { natural.push(std.f32.clamp(text_width(mut ui, font, label.name) + TAB_PAD * 2.0, TAB_MIN_W, TAB_MAX_W).ceil()) }
+    let cap: f32 = widest_that_fits(natural, room - TAB_GAP * std.f32.max(labels.len().to_f32() - 1.0, 0.0))
+    let out: TabRow = TabRow {}
+    let x: f32 = left
+    for w in natural {
+        let r: SkRect = SkRect.xywh(x, top, std.f32.min(w, cap), TAB_H)
+        out.tabs.push(r.model())
+        x = r.r + TAB_GAP
+    }
+    let end: f32 = if labels.len() == 0 { left } else { x - TAB_GAP }
+    let shown: f32 = std.f32.min(end - left, room)
+    out.area = SkRect.xywh(left, 0.0, shown, height).model()
+    out.max_scroll = std.f32.max(end - left - room, 0.0).to_f64()
+    out.plus = SkRect.xywh(left + shown + if labels.len() == 0 { 0.0 } else { TAB_GAP * 2.0 }, top, PLUS_W, TAB_H).model()
+    out
+}
+
+/// The width that nothing in `widths`, all of them whole points, may exceed for them to fit into `room`.
+priv fn widest_that_fits(widths: Vec<f32>, room: f32) -> f32 {
+    let sorted: Vec<f32> = widths.clone()
+    sorted.sort_by({ a, b => std.Ord.cmp(a.to_i64(), b.to_i64()) })
+    let left: f32 = room
+    for i in 0..sorted.len() {
+        let share: f32 = left / (sorted.len() - i).to_f32()
+        if sorted[i] > share { return std.f32.max(share.floor(), TAB_TIGHT_W) }
+        left -= sorted[i]
+    }
+    TAB_MAX_W
+}
+
+/// The scroll closest to `scroll` that shows the whole of tab `index`.
+pub fn TabRow.scroll_to_show(r: TabRow, index: u64, scroll: f64) -> f64 {
+    if index >= r.tabs.len() { return std.f64.clamp(scroll, 0.0, r.max_scroll) }
+    // A little of the next tab shows, so that one sees that there is more.
+    let more: f64 = FADE_W.to_f64()
+    let lowest: f64 = r.tabs[index].right() + more - r.area.right()
+    let highest: f64 = r.tabs[index].x - more - r.area.x
+    std.f64.clamp(std.f64.min(std.f64.max(scroll, lowest), highest), 0.0, r.max_scroll)
+}
+
+/// The place of tab `index` in the row when it is held with its left edge at `left`, a point of the
+/// row not scrolled: past another one once it covers half of that.
+pub fn TabRow.place_of(r: TabRow, index: u64, left: f64) -> u64 {
+    let right: f64 = left + r.tabs[index].w
+    let at: u64 = index
+    while at + 1 < r.tabs.len() && right > r.tabs[at + 1].center().x { at += 1 }
+    while at > 0 && left < r.tabs[at - 1].center().x { at -= 1 }
+    at
+}
+
+/// Everything one frame of the strip needs.
+pub struct TabStrip {
+    pub viewport: (f32, f32)
+    pub height: f32
+    pub theme: Theme
+    pub row: view TabRow
+    pub labels: [TabLabel]
+    /// The tab in front; none while the home screen shows.
+    pub front: Option<u64> = .None
+    /// Id of the target under the pointer.
+    pub hovered: Option<view str> = .None
+    pub scroll: f32 = 0.0
+    /// The tab being dragged, and its left edge.
+    pub carried: Option<(u64, f32)> = .None
+    /// The tab whose menu is open.
+    pub menu: Option<u64> = .None
+}
+
+/// Paints the strip over the top of the window and returns this frame's hit targets, topmost last.
+pub fn draw_tab_strip(mut c: gfx.Canvas, s: TabStrip, mut ui: Ui) -> Vec<HudHitTarget> needs { sk.Lib } {
+    let theme: Theme = s.theme
+    let out: Vec<HudHitTarget> = []
+    let band: SkRect = SkRect.xywh(0.0, 0.0, s.viewport.0, s.height)
+    // Without boards there is no row, and the home screen reaches to the top.
+    let bg: gfx.Color = if s.labels.len() == 0 { theme.canvas_bg } else { theme.strip_bg }
+    put_rect(mut c, band, gfx.Paint.fill(bg))
+    if s.labels.len() == 0 { return out }
+
+    let area: SkRect = SkRect.of(s.row.area)
+    c.save()
+    // The shadow of the front tab may reach over the ends of the area.
+    clip_to(mut c, area.outset(if s.row.max_scroll > 0.0 { 0.0 } else { 3.0 }, 0.0))
+    let carried: Option<u64> = if s.carried is .Some(held) { .Some(held.0) } else { .None }
+    for i in 0..s.labels.len() { if carried != .Some(i) { draw_tab(s, mut c, mut ui, i, tab_rect(s, i), area, mut out) } }
+    if carried is .Some(i) { draw_tab(s, mut c, mut ui, i, tab_rect(s, i), area, mut out) }
+    if s.row.max_scroll > 0.0 {
+        if s.scroll > 0.5 { draw_fade(mut c, area, bg, true) }
+        if s.scroll.to_f64() < s.row.max_scroll - 0.5 { draw_fade(mut c, area, bg, false) }
+    }
+    c.restore()
+
+    // The home screen is where boards are opened already.
+    if s.front.is_some() {
+        let plus: SkRect = SkRect.of(s.row.plus)
+        let hot: bool = is_at(s.hovered, TAB_NEW)
+        if hot { put_rrect(mut c, plus, 7.0, gfx.Paint.fill(theme.text.fade(0.08))) }
+        let line: gfx.Paint = round_stroke(if hot { theme.text } else { theme.text_muted }, 1.5)
+        c.draw_line(plus.cx() - 5.0, plus.cy(), plus.cx() + 5.0, plus.cy(), line)
+        c.draw_line(plus.cx(), plus.cy() - 5.0, plus.cx(), plus.cy() + 5.0, line)
+        out.push(hit(TAB_NEW, plus))
+    }
+    if s.menu is .Some(index) && index < s.labels.len() { draw_tab_menu(s, mut c, mut ui, tab_rect(s, index), mut out) }
+    out
+}
+
+priv fn tab_rect(s: TabStrip, index: u64) -> SkRect {
+    let r: SkRect = SkRect.of(s.row.tabs[index])
+    if s.carried is .Some(held) && held.0 == index { return SkRect.xywh(held.1, r.t, r.width(), r.height()) }
+    SkRect.xywh(r.l - s.scroll, r.t, r.width(), r.height())
+}
+
+priv fn draw_tab(s: TabStrip, mut c: gfx.Canvas, mut ui: Ui, index: u64, r: SkRect, area: SkRect, mut out: Vec<HudHitTarget>) needs { sk.Lib } {
+    if r.r < area.l || r.l > area.r { return }
+    let theme: Theme = s.theme
+    let id: str = "$TAB_PREFIX$index"
+    let close_id: str = "$TAB_CLOSE_PREFIX$index"
+    let front: bool = s.front == .Some(index)
+    let on_close: bool = is_at(s.hovered, close_id)
+    let hot: bool = is_at(s.hovered, id) || on_close
+    let fill: gfx.Color = if front { theme.strip_tab } else { over(theme.strip_bg, theme.text.fade(0.06)) }
+    if front {
+        put_rrect(mut c, r.down(1.0), 7.0, gfx.Paint { blur: 2.0, ..gfx.Paint.fill(black(if theme.is_dark() { 0.30 } else { 0.12 })) })
+    }
+    if front || hot || s.menu == .Some(index) { put_rrect(mut c, r, 7.0, gfx.Paint.fill(fill)) }
+    if s.labels[index].live { c.draw_circle(r.l + 14.0, r.cy(), 3.0, gfx.Paint.fill(LIVE_GREEN)) }
+    let font: sk.Font = tab_font(ui)
+    let from: f32 = r.l + if s.labels[index].live { TAB_DOT_PAD } else { TAB_TIGHT_PAD }
+    let to: f32 = r.r - TAB_TIGHT_PAD
+    let name: str = ellipsize(mut ui, font, s.labels[index].name, to - from)
+    let name_w: f32 = text_width(mut ui, font, name)
+    // In the middle of the tab, or as near to it as the dot lets it.
+    let x: f32 = std.f32.max(std.f32.min(r.cx() - name_w / 2.0, to - name_w), from)
+    put_text(mut c, mut ui, font, name, x, r.cy(), if front { theme.text } else { theme.text_muted })
+    push_inside(id, r, area, mut out)
+    if !hot || s.carried.is_some() { return }
+    let close: SkRect = SkRect.xywh(r.r - 6.0 - 18.0, r.cy() - 9.0, 18.0, 18.0)
+    if x + name_w > close.l - 1.0 {
+        // The button lies over the end of the name.
+        let edge: f32 = close.l - 2.0
+        for i in 0..NAME_FADE_W.to_u64() {
+            put_rect(mut c, SkRect.xywh(edge - NAME_FADE_W + i.to_f32(), close.t, 1.0, close.height()), gfx.Paint.fill(fill.fade((i + 1).to_f32() / (NAME_FADE_W + 1.0))))
+        }
+        put_rect(mut c, SkRect.xywh(edge, close.t, close.r - edge, close.height()), gfx.Paint.fill(fill))
+    }
+    if on_close { put_rrect(mut c, close, 5.0, gfx.Paint.fill(theme.text.fade(0.12))) }
+    let cross: gfx.Paint = round_stroke(if on_close { theme.text } else { theme.text_muted }, 1.4)
+    c.draw_line(close.cx() - 3.5, close.cy() - 3.5, close.cx() + 3.5, close.cy() + 3.5, cross)
+    c.draw_line(close.cx() - 3.5, close.cy() + 3.5, close.cx() + 3.5, close.cy() - 3.5, cross)
+    push_inside(close_id, close, area, mut out)
+}
+
+/// `c` laid over the opaque `bg`.
+priv fn over(bg: gfx.Color, c: gfx.Color) -> gfx.Color {
+    gfx.Color { r: bg.r + (c.r - bg.r) * c.a, g: bg.g + (c.g - bg.g) * c.a, b: bg.b + (c.b - bg.b) * c.a, a: bg.a }
+}
+
+/// Tabs run out into the strip at an end where there are more of them.
+priv fn draw_fade(mut c: gfx.Canvas, area: SkRect, bg: gfx.Color, at_left: bool) needs { sk.Lib } {
+    let step: f32 = 1.0
+    let n: u64 = FADE_W.to_u64()
+    for i in 0..n {
+        let x: f32 = if at_left { area.l + i.to_f32() * step } else { area.r - (i + 1).to_f32() * step }
+        put_rect(mut c, SkRect.xywh(x, area.t, step, area.height()), gfx.Paint.fill(bg.fade(1.0 - i.to_f32() / n.to_f32())))
+    }
+}
+
+/// One line of a menu.
+@derive(Copy)
+priv struct MenuRow {
+    id: view str
+    label: view str
+    /// Its shortcut.
+    key: view str
+}
+
+priv const MENU_ROW_H: f32 = 30.0
+priv const MENU_PAD: f32 = 6.0
+
+/// The lines of an open menu from `y` on; returns the y after the last.
+priv fn draw_menu_rows(theme: Theme, mut c: gfx.Canvas, mut ui: Ui, rows: [MenuRow], x: f32, y: f32, w: f32, hovered: Option<view str>, mut out: Vec<HudHitTarget>) -> f32 needs { sk.Lib } {
+    let font: sk.Font = ui_font(ui, 12.5, .Regular)
+    let at: f32 = y
+    for row in rows {
+        let r: SkRect = SkRect.xywh(x + MENU_PAD, at, w - MENU_PAD * 2.0, MENU_ROW_H)
+        if is_at(hovered, row.id) { put_rrect(mut c, r, 6.0, gfx.Paint.fill(theme.text.fade(0.08))) }
+        put_text(mut c, mut ui, font, row.label, r.l + 10.0, r.cy(), theme.text)
+        if !row.key.is_empty() {
+            let key_w: f32 = text_width(mut ui, font, row.key)
+            put_text(mut c, mut ui, font, row.key, r.r - 10.0 - key_w, r.cy(), theme.text_muted)
+        }
+        out.push(HudHitTarget { id: row.id.to_owned(), rect: r.model() })
+        at += MENU_ROW_H
+    }
+    at
+}
+
+/// A panel nothing shows through.
+priv fn draw_solid_panel(mut c: gfx.Canvas, theme: Theme, r: SkRect, radius: f32) needs { sk.Lib } {
+    draw_panel(mut c, theme, r, radius)
+    put_box(mut c, r, radius, theme.surface, theme.hud_border)
+}
+
+priv fn draw_tab_menu(s: TabStrip, mut c: gfx.Canvas, mut ui: Ui, tab: SkRect, mut out: Vec<HudHitTarget>) needs { sk.Lib } {
+    let reveal: str = if std.os.target() is .MacOs { "Show in Finder" } else { "Show folder" }
+    let key: str = command_key(ui, "W")
+    let w: f32 = 224.0
+    let split: f32 = 8.0
+    let height: f32 = MENU_PAD * 2.0 + MENU_ROW_H * 5.0 + split
+    let x: f32 = std.f32.max(std.f32.min(tab.l, s.viewport.0 - w - 8.0), 8.0)
+    let panel: SkRect = SkRect.xywh(x, s.height, w, height)
+    draw_solid_panel(mut c, s.theme, panel, 10.0)
+    out.push(hit(TAB_MENU, panel))
+    let rows: [MenuRow; 4] = [
+        MenuRow { id: TAB_MENU_REVEAL, label: reveal, key: "" },
+        MenuRow { id: TAB_MENU_COPY_PATH, label: "Copy path", key: "" },
+        MenuRow { id: TAB_MENU_COPY_ADDRESS, label: "Copy address for agents", key: "" },
+        MenuRow { id: TAB_MENU_WINDOW, label: "Open in a new window", key: "" },
+    ]
+    let y: f32 = draw_menu_rows(s.theme, mut c, mut ui, rows, x, panel.t + MENU_PAD, w, s.hovered, mut out)
+    let last: [MenuRow; 1] = [MenuRow { id: TAB_MENU_CLOSE, label: "Close tab", key }]
+    let _ = draw_menu_rows(s.theme, mut c, mut ui, last, x, y + split, w, s.hovered, mut out)
+}

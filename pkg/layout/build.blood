@@ -476,7 +476,7 @@ priv fn add_box(mut e: Eng, s: css.Styles, src: Src, disp: Disp, level: Level, p
     // Chrome sizes a group of scroll markers without them only in flow.
     let around_marks = src.pseudo == .ScrollGroup && level == .Abs
     if around_marks { contain = contain & ~css.CONTAIN_SIZE }
-    let effects = !s.all[i].filters.is_empty() || !s.all[i].backdrop.is_empty() || (!s.all[i].transforms.is_empty() || s.all[i].perspective.is_some() || s.all[i].preserve_3d || s.all[i].holds_all) && disp != .Inline || contain & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0
+    let effects = !s.all[i].filters.is_empty() || !s.all[i].backdrop.is_empty() || (!s.all[i].transforms.is_empty() || s.all[i].perspective.is_some() || s.all[i].preserve_3d || s.all[i].holds_all) && disp != .Inline || s.all[i].holds_spans || contain & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0
     e.nd.push(Nd {
         disp,
         level,
@@ -486,7 +486,7 @@ priv fn add_box(mut e: Eng, s: css.Styles, src: Src, disp: Disp, level: Level, p
         origin: parent,
         span: std.mem.replace(mut e.inside, NONE),
         root: level is .Float | .Abs | .Atom || scrolls(st.over_x) || scrolls(st.over_y) || s.all[i].inside is .FlowRoot || s.all[i].container != .None || contain & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0 || disp is .Cell | .Flex | .Grid | .Table | .Math || disp is .Block && s.all[i].column_span || disp is .Block && !(st.align_content is .Normal),
-        holds_abs: positioned || effects,
+        holds_abs: positioned || effects || s.all[i].holds_abs,
         holds_fixed: effects,
         shut: contain & css.CONTAIN_LAYOUT != 0,
         pct_h: is_sized(st.height) || is_sized(st.min_h) || is_sized(st.max_h) || is_pct(st.height) || is_pct(st.min_h) || is_pct(st.max_h),
@@ -1157,7 +1157,7 @@ priv fn flow_text(mut e: Eng, s: css.Styles, mut f: Flow, it: Src, text: str) {
     }
     start_run(mut e, s, mut f)
     for o in f.open {
-        if s.all[o.src.style.to_u64()].position is .Relative {
+        if s.all[o.src.style.to_u64()].position is .Relative | .Sticky {
             let m = Moved { lines: f.lines, piece: if it.text == NONE { it.node } else { it.text }, style: it.style, span: o.id }
             // Generated content can have several texts.
             if e.moved.is_empty() || e.moved[e.moved.len() - 1] != m { e.moved.push(m) }

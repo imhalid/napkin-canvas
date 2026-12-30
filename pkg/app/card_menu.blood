@@ -1,0 +1,101 @@
+/// The menu of the selected cards, which a right click or Ctrl with a click opens.
+namespace app
+
+/// Two fingers on a trackpad make a right click, and seldom without scrolling a little: so far, in screen points, the
+/// board may move under the menu.
+priv const MENU_SLACK: f64 = 4.0
+
+/// What the open menu is about, as it was when it opened.
+priv struct CardMenuState {
+    at: model.Point
+    /// The card that was clicked: one of the selected ones.
+    card_id: str
+    camera: model.Camera
+    can_copy_png: bool
+    /// The file of that card, if it shows one that is there.
+    file: Option<str>
+    /// The row under the pointer.
+    hovered: Option<str> = .None
+}
+
+/// Opens the menu of the card at `at`. When that is one of several selected cards the menu is that of all of them,
+/// and otherwise the card is selected alone.
+fn BoardView.open_card_menu(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    v.cursor = at
+    let on_control = render.hud_hit_test(v.targets, at).is_some()
+    let _ = v.close_menus()
+    if on_control || v.it.drag.is_some() { return }
+    let world = v.it.screen_to_world(at)
+    let .Some(found) = pick_card(v.it, v.board, world) else { return }
+    let id = v.board.cards[found].id.clone()
+    // The artboard that is open has elements of its own to click.
+    if v.it.active_artboard_id == .Some(id.clone()) { return }
+    let before = v.before()
+    let cmds = v.it.exit_artboard_edit()
+    v.follow(mut ui, cmds, before)
+    v.commit_text(mut ui)
+    // Text that was left empty is gone now.
+    let .Some(i) = v.board.card_index(id) else { return }
+    if !v.it.selected_cards.contains(id) {
+        v.it.selected_cards = [id.clone()]
+        v.publish_selection()
+    }
+    v.it.velocity = model.Point.default()
+    let raw = v.board.cards[i].html_path.clone() ?? v.board.cards[i].image.clone() ?? ""
+    let file = resolve_source_path(raw, v.folder, v.home)
+    let is_there = if file is .Some(path) { is_file(path) } else { false }
+    let can_copy_png = v.card_for_png().is_some()
+    v.card_menu = .Some(CardMenuState { at, card_id: id, camera: v.it.camera, can_copy_png, file: if is_there { file } else { .None } })
+    mac.request_redraw()
+}
+
+/// Whether the pointer is on the open menu, where it reaches nothing of the board. Lights the row under it.
+fn BoardView.is_on_card_menu(mut v: BoardView, at: model.Point) -> bool needs { mac.Sys } {
+    if v.card_menu.is_none() { return false }
+    let row: Option<str> = .None
+    if render.hud_hit_test(v.targets, at) is .Some(target) && target.id.starts_with(render.CARD_MENU) { row = .Some(target.id.clone()) }
+    let inside = row.is_some()
+    if v.card_menu.take() is .Some(menu) {
+        if menu.hovered != row { mac.request_redraw() }
+        menu.hovered = row
+        v.card_menu = .Some(menu)
+    }
+    inside
+}
+
+/// Closes the menu once the board has gone from under it.
+fn BoardView.leave_card_menu(mut v: BoardView) {
+    let now = v.it.camera
+    let gone = if v.card_menu is .Some(menu) {
+        now.z != menu.camera.z || std.f64.hypot(now.x - menu.camera.x, now.y - menu.camera.y) > MENU_SLACK
+    } else {
+        false
+    }
+    if gone { v.card_menu = .None }
+}
+
+/// A row of the menu was clicked, or something between its rows.
+fn BoardView.on_card_menu(mut v: BoardView, mut ui: render.Ui, id: str) needs { AppServices } {
+    if id == render.CARD_MENU { return }
+    let .Some(menu) = v.card_menu.take() else { return }
+    if id == render.CARD_MENU_DUPLICATE { return v.duplicate_selection() }
+    if id == render.CARD_MENU_COPY { return v.copy_selection() }
+    if id == render.CARD_MENU_COPY_PNG { return v.copy_as_png() }
+    if id == render.CARD_MENU_FRONT { return v.on_shortcut(mut ui, "]", false, false, false) }
+    if id == render.CARD_MENU_BACK { return v.on_shortcut(mut ui, "[", false, false, false) }
+    if id == render.CARD_MENU_TIDY { return v.align_selection(.TidyGrid) }
+    if id == render.CARD_MENU_ALIGN_LEFT { return v.align_selection(.Left) }
+    if id == render.CARD_MENU_ALIGN_TOP { return v.align_selection(.Top) }
+    if id == render.CARD_MENU_DELETE { return v.on_shortcut(mut ui, "Delete", false, false, false) }
+    let path = menu.file.clone() ?? ""
+    if path.is_empty() { return }
+    if id == render.CARD_MENU_COPY_PATH { return v.put_on_clipboard(path, "Copied ${v.short_path(path)}") }
+    if id == render.CARD_MENU_REVEAL {
+        try { launch(reveal_command(path, false))? } catch { why => v.show_toast("Could not show ${v.short_path(path)}: ${io_text(why)}") }
+    }
+}
+
+fn BoardView.align_selection(mut v: BoardView, kind: AlignKind) needs { AppServices } {
+    let before = v.board.clone()
+    if align_cards(mut v.board, v.it.selected_cards, kind) { v.keep_change(before) }
+}

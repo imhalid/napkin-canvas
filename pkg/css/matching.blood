@@ -20,6 +20,8 @@ priv struct Elem {
     last_typed: u32 = 0
     /// Names of its ancestors.
     above: u64 = 0
+    /// The top of what a `<use>` copies, where selectors see nothing above or beside it.
+    cut: bool = false
 }
 
 priv struct Doc {
@@ -244,36 +246,42 @@ priv fn next_element(t: dom.Tree, e: u32) -> u32 {
     p
 }
 
+/// The element above as selectors see it.
+priv fn up_from(doc: Doc, e: u32) -> u32 { if doc.elems[e.to_u64()].cut { NONE } else { doc.elems[e.to_u64()].parent } }
+priv fn beside(t: dom.Tree, doc: Doc, e: u32, after: bool) -> u32 {
+    if doc.elems[e.to_u64()].cut { NONE } else if after { next_element(t, e) } else { prev_element(t, e) }
+}
+
 /// Its depth is bounded by the combinators of the selector.
 priv fn follow(d: Db, t: dom.Tree, doc: Doc, c: Comb, i: u64, end: u64, e: u32, scope: u32) -> Hit {
     match c {
         .Child => {
-            let p = doc.elems[e.to_u64()].parent
+            let p = up_from(doc, e)
             if p == NONE { .Never } else { run(d, t, doc, i, end, p, scope) }
         }
         .Descendant => {
-            let p = doc.elems[e.to_u64()].parent
+            let p = up_from(doc, e)
             while p != NONE {
                 let h = run(d, t, doc, i, end, p, scope)
                 if h != .No {
                     return h
                 }
-                p = doc.elems[p.to_u64()].parent
+                p = up_from(doc, p)
             }
             .Never
         }
         .Next => {
-            let p = prev_element(t, e)
+            let p = beside(t, doc, e, false)
             if p == NONE { .No } else { run(d, t, doc, i, end, p, scope) }
         }
         .Later => {
-            let p = prev_element(t, e)
+            let p = beside(t, doc, e, false)
             while p != NONE {
                 let h = run(d, t, doc, i, end, p, scope)
                 if h != .No {
                     return h
                 }
-                p = prev_element(t, p)
+                p = beside(t, doc, p, false)
             }
             .No
         }
@@ -344,12 +352,12 @@ priv fn place_of(d: Db, t: dom.Tree, doc: Doc, e: u32, of: u32, last: bool, type
         return 0
     }
     let n: i32 = 1
-    let at = if last { next_element(t, e) } else { prev_element(t, e) }
+    let at = beside(t, doc, e, last)
     while at != NONE {
         if any_of(d, t, doc, of, at, NONE) {
             n += 1
         }
-        at = if last { next_element(t, at) } else { prev_element(t, at) }
+        at = beside(t, doc, at, last)
     }
     n
 }
@@ -524,7 +532,7 @@ priv fn state(t: dom.Tree, doc: Doc, w: W, e: u32) -> bool {
             }
             true
         }
-        .Link | .AnyLink => (tag == "a" || tag == "area") && (has_attr(t, e, "href") || (!html && has_attr(t, e, "xlink:href")))
+        .Link | .AnyLink | .WebkitAnyLink => (tag == "a" || tag == "area") && (has_attr(t, e, "href") || (!html && has_attr(t, e, "xlink:href")))
         .Visited => is_visited(t, e)
         .Checked => html && ((tag == "input" && has_attr(t, e, "checked") && is_checkable(t, e)) || (tag == "option" && is_chosen(t, e)))
         .Disabled => html && is_control(tag) && is_unusable(t, e, tag)

@@ -53,9 +53,16 @@ priv fn LayoutBox.contains(b: LayoutBox, x: f64, y: f64) -> bool {
 
 /// Every element of the page in document order, with its box, computed style summary and source.
 pub fn inspect_elements(d: ArtboardDoc) -> Vec<model.ElementHit> {
+    let (hits, _) = inspect_prefix(d, std.u64.MAX)
+    hits
+}
+
+/// Count all boxes, but look up source spans and computed styles only for the requested prefix.
+pub fn inspect_prefix(d: ArtboardDoc, limit: u64) -> (Vec<model.ElementHit>, u64) {
+    let boxes = collect_boxes(d)
     let out: Vec<model.ElementHit> = []
-    for b in collect_boxes(d) { out.push(build_hit(d, b)) }
-    out
+    for i in 0..std.num.min(limit, boxes.len()) { out.push(build_hit(d, boxes[i])) }
+    (move out, boxes.len())
 }
 
 /// Every visible `<a href>` that leads outside (`http`, `https`, `mailto`, `tel`), as its clipped
@@ -147,11 +154,21 @@ priv fn find_element_node_id(d: ArtboardDoc, selector: str) -> Option<u32> {
     if s == "" { return .None }
     if !d.source_map_dirty && d.source_map.find_by_selector(s) is .Some(target) {
         for b in collect_boxes(d) {
-            if match_source(d, b) is .Some(el) { if same_source(el, target) { return .Some(b.node_id) } }
+            if matches_source(d, b, target) { return .Some(b.node_id) }
         }
     }
     let .Some(found) = css.query(d.tree, s) else { return .None }
     if found.len() == 0 { .None } else { .Some(found[0]) }
+}
+
+/// Every layout box mapped to one source element, in document order.
+pub fn inspect_source(d: ArtboardDoc, index: u64) -> Vec<model.ElementHit> {
+    let hits: Vec<model.ElementHit> = []
+    let .Some(target) = d.source_map.get(index) else { return hits }
+    for b in collect_boxes(d) {
+        if matches_source(d, b, target) { hits.push(build_hit(d, b)) }
+    }
+    hits
 }
 
 /// Finds an element by selector: through the source map, so the result has the byte spans of that
@@ -162,7 +179,7 @@ pub fn find_element_by_selector(d: ArtboardDoc, selector: str) -> Option<model.E
     let boxes = collect_boxes(d)
     if d.source_map.find_by_selector(s) is .Some(target) {
         for b in boxes {
-            if match_source(d, b) is .Some(el) { if same_source(el, target) { return .Some(build_hit(d, b)) } }
+            if matches_source(d, b, target) { return .Some(build_hit(d, b)) }
         }
     }
     let .Some(found) = css.query(d.tree, s) else { return .None }
@@ -434,7 +451,13 @@ priv fn sorted_set(xs: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn same_source(a: src.SourceElement, b: src.SourceElement) -> bool { a.index == b.index && a.byte_span == b.byte_span }
+/// Reject boxes that could not pass match_source's final check before scoring the entire source map.
+priv fn matches_source(d: ArtboardDoc, b: LayoutBox, target: src.SourceElement) -> bool {
+    if !target.tag.eq_ignore_ascii_case(b.tag) { return false }
+    if !plausible_match(target, b.tag, d.id_attr(b.node_id), d.classes(b.node_id), d.direct_text(b.node_id)) { return false }
+    let .Some(el) = match_source(d, b) else { return false }
+    el.index == target.index && el.byte_span == target.byte_span
+}
 
 fn ArtboardDoc.id_attr(d: ArtboardDoc, node: u32) -> Option<str> {
     let id = (d.attr(node, "id") ?? "").trim()

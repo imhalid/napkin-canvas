@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<defs><path id="a" d="M10 60c30-60 60-60 90 0s60 60 90 0"/><rect id="b" x="10" y="100" width="150" height="50"/></defs>
+<g fill="none" stroke="#ccc"><use href="#a"/><use href="#a" y="70"/></g>
+<g font-family="Times" font-size="20">
+<text><textPath href="#a">along the path</textPath></text>
+<text transform="translate(0 70)"><textPath href="#a" side="right" fill="teal">on the other side</textPath></text>
+<text rotate="30" fill="crimson"><textPath path="M10 180h180">turned</textPath></text>
+<text fill="red"><textPath href="#b">not on a rect</textPath></text>
+<text fill="navy"><textPath path="M100 180h90">once<textPath href="#a">twice</textPath></textPath></text>
+</g>
+</svg>

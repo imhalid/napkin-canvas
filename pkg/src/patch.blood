@@ -1068,7 +1068,12 @@ pub fn delete_element(html: str, elem: SourceElement) -> PatchResult fails { Pat
     } else if line_end < html.len() {
         model.ByteSpan.new(line_start, line_end + 1)
     } else if line_start > 0 {
-        model.ByteSpan.new(line_start - 1, line_end)
+        // The line break before this last line. A CRLF file has both bytes; taking only the `\n` leaves a `\r`.
+        let from: u64 = line_start - 1
+        if line_start >= 2 && html.byte(line_start - 2) == '\r' && html.byte(line_start - 1) == '\n' {
+            from = line_start - 2
+        }
+        model.ByteSpan.new(from, line_end)
     } else {
         model.ByteSpan.new(line_start, line_end)
     }

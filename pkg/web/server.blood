@@ -15,7 +15,7 @@ priv const TOO_LARGE: str = "Failed to buffer the request body: length limit exc
 
 /// A bound server, not yet serving.
 pub struct Server {
-    /// Holds the listening socket until [[web.Server.serve]] takes it.
+    /// Holds the listening sockets until [[web.Server.serve]] takes them. `localhost` may be two.
     priv listener: std.sync.Channel<std.os.Fd>,
     priv config: Config,
     /// The IP address bound.
@@ -24,42 +24,138 @@ pub struct Server {
     priv stop: Stop,
 }
 
-/// The addresses `host` stands for, the preferred one first. `localhost` is two, in the order
-/// macOS resolves it.
-priv fn socket_addresses(host: str, port: u16) -> Vec<(str, std.sys.SocketAddr)> {
-    if lower(host) == "localhost" {
-        return [("::1", std.sys.SocketAddr.localhost_v6(port)), ("127.0.0.1", std.sys.SocketAddr.localhost(port))]
-    }
+/// The address `host` is written as; `localhost` is not one address but two, see [[web.open_localhost]].
+priv fn socket_address(host: str, port: u16) -> Option<(str, std.sys.SocketAddr)> {
     let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) { return [("$ip", std.sys.SocketAddr.v4(ip, port))] }
-    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) { return [("$ip", std.sys.SocketAddr.v6(ip, port))] }
-    []
+    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) { return .Some(("$ip", std.sys.SocketAddr.v4(ip, port))) }
+    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) { return .Some(("$ip", std.sys.SocketAddr.v6(ip, port))) }
+    .None
 }
 
 /// Binds `config.host:config.port`. Refuses a non-loopback host without a token unless
 /// `allow_insecure_no_auth` is set.
-pub fn Server.bind(config: Config) -> Server needs { std.sys.Net } fails { BindError } {
+pub fn Server.bind(config: Config) -> Server needs { std.sys.Net } fails { BindError } { Server.bind_stopped_by(config, Stop.new())? }
+
+/// [[web.Server.bind]] for a server that ends with whatever else `stop` ends.
+pub fn Server.bind_stopped_by(config: Config, move stop: Stop) -> Server needs { std.sys.Net } fails { BindError } {
     let settled: Config = config.normalized()
     if !is_loopback_host(settled.host) && settled.token.is_none() && !settled.allow_insecure_no_auth {
+        stop.release()
         fail BindError.Insecure { host: settled.host.clone() }
     }
-    let slot: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+    if lower(settled.host) != "localhost" { return bind_one(move settled, move stop)? }
+    // `localhost` is both stacks, on one port. A missing family may leave the other. A port another
+    // process holds must not: the socket already bound is closed and the bind fails.
+    if settled.port != 0 {
+        match open_localhost(settled, false) {
+            .Ready { listener, ip, port } => return Server { listener, config: settled, ip, port, stop: move stop },
+            .Clash { why } => { stop.release(); fail why },
+            .Stop { why } => { stop.release(); fail why },
+        }
+    }
     let why: BindError = BindError.BadHost { host: settled.host.clone() }
-    for (ip, address) in socket_addresses(settled.host, settled.port) {
+    for _ in 0..LOCALHOST_TRIES {
+        match open_localhost(settled, true) {
+            .Ready { listener, ip, port } => return Server { listener, config: settled, ip, port, stop: move stop },
+            // The port the first family drew is taken on the other. Drop it and draw again.
+            .Clash { why: next } => { why = next },
+            .Stop { why } => { stop.release(); fail why },
+        }
+    }
+    stop.release()
+    fail why
+}
+
+/// How many times an ephemeral `localhost` may draw a port that the other family already holds.
+priv const LOCALHOST_TRIES: u64 = 8
+
+/// One family of `localhost` could not be bound, and what the caller should do.
+priv enum LocalBind {
+    Ready { listener: std.sync.Channel<std.os.Fd>, ip: str, port: u16 },
+    /// `EADDRINUSE`: every socket this attempt opened is already closed.
+    Clash { why: BindError },
+    /// A missing family on both sides, or an error that is not "in use". Sockets are closed.
+    Stop { why: BindError },
+}
+
+/// The port is taken (`EADDRINUSE`). `IoKind` keeps that number on `.Other`.
+priv fn port_taken(kind: std.sys.IoKind) -> bool {
+    match os_code(kind) {
+        .Some(code) => code == std.os.EADDRINUSE,
+        .None => false,
+    }
+}
+
+/// This address family is not there. The other family of `localhost` may still serve.
+priv fn family_missing(kind: std.sys.IoKind) -> bool {
+    match os_code(kind) {
+        .Some(code) => code == std.os.EAFNOSUPPORT || code == std.os.EADDRNOTAVAIL || code == std.os.EPROTONOSUPPORT || code == std.os.ENOTSUP,
+        .None => false,
+    }
+}
+
+priv fn close_listeners(move slot: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move slot) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Binds `settled.host`, which names one address.
+priv fn bind_one(move settled: Config, move stop: Stop) -> Server needs { std.sys.Net } fails { BindError } {
+    let .Some((ip, address)) = socket_address(settled.host, settled.port) else {
+        stop.release()
+        fail BindError.BadHost { host: settled.host.clone() }
+    }
+    match move (try std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })) {
+        .Ok(listener) => {
+            let port: u16 = std.sys.Net.local_port(listener) ?? settled.port
+            let slot: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+            match move slot.try_send(move listener) {
+                .Ok(_) => {},
+                .Err(unsent) => close_unsent(move unsent),
+            }
+            Server { listener: slot, config: settled, ip, port, stop: move stop }
+        },
+        .Err(e) => {
+            stop.release()
+            fail BindError.Listen { host: settled.host.clone(), port: settled.port, source: e }
+        },
+    }
+}
+
+/// Binds `::1` and then `127.0.0.1`, the order in which macOS resolves the name. `ephemeral` uses the port the first
+/// family was given for the second.
+priv fn open_localhost(settled: Config, ephemeral: bool) -> LocalBind needs { std.sys.Net } {
+    let slot: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(2)
+    let why: BindError = BindError.BadHost { host: settled.host.clone() }
+    let shown_ip: str = ""
+    let port: u16 = settled.port
+    for ip in ["::1", "127.0.0.1"] {
+        let address: std.sys.SocketAddr = if ip == "::1" { std.sys.SocketAddr.localhost_v6(port) } else { std.sys.SocketAddr.localhost(port) }
         match move (try std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })) {
             .Ok(listener) => {
-                let port: u16 = std.sys.Net.local_port(listener) ?? settled.port
+                if shown_ip.is_empty() {
+                    shown_ip = ip.clone()
+                    port = std.sys.Net.local_port(listener) ?? port
+                }
                 match move slot.try_send(move listener) {
                     .Ok(_) => {},
                     .Err(unsent) => close_unsent(move unsent),
                 }
-                return Server { listener: slot, config: settled, ip: ip.clone(), port, stop: Stop.new() }
             },
-            .Err(e) => why = BindError.Listen { host: settled.host.clone(), port: settled.port, source: e },
+            .Err(e) => {
+                let (missing, taken) = (family_missing(e.kind), port_taken(e.kind))
+                why = BindError.Listen { host: settled.host.clone(), port: settled.port, source: e }
+                if missing { continue }
+                close_listeners(move slot)
+                if ephemeral && taken { return .Clash { why } }
+                return .Stop { why }
+            },
         }
     }
-    std.sync.Channel.close_drain(move slot) { move fd => std.sys.Net.close_quiet(move fd) }
-    fail why
+    if shown_ip.is_empty() {
+        close_listeners(move slot)
+        return .Stop { why }
+    }
+    .Ready { listener: slot, ip: shown_ip, port }
 }
 
 /// The port actually bound.
@@ -87,12 +183,22 @@ pub fn Server.close(move s: Server) needs { std.sys.Net } {
 /// once all have ended. When every place is taken, a new connection gets the place of the one that
 /// has gone longest without sending a whole request; those being answered are left alone, and
 /// if there are no others the answer is 503. To serve in the background, `fork { server.serve() }` (it borrows the
-/// server) and raise [[web.Server.stop_handle]] when done. A server serves once.
+/// server) and raise [[web.Server.stop_handle]] when done. A server that cannot listen on every address it bound raises
+/// it itself and returns. A server serves once.
 pub fn Server.serve(s: Server)
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler } {
-    let .Ok(listener) = s.listener.try_recv() else { return }
-    let .Some(doorway) = Conn.open(move listener, .None) else { return }
-    doorway.attend(s.stop)
+    let ears = Vec.new_linear<std.os.Fd>()
+    while move s.listener.try_recv() is .Ok(fd) { ears.push_linear(move fd) }
+    let .Ok(poller) = move (try watch(ears)) else {
+        close_ears(move ears)
+        s.stop.stop()
+        return
+    }
+    let bell: u64 = 0
+    if move (try poller.waker(std.sys.Token { raw: 2 })) is .Ok(w) {
+        bell = s.stop.hang(move w)
+    }
+    let slice: u64 = if bell == 0 { SLICE_MS } else { ACCEPT_WAIT_MS }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
     let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let refused: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
@@ -104,10 +210,14 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
         let crowd = Crowd.new()
         let busy_since: u64 = 0
         let doorman = fork { turn_away(refused) }
+        // A connection may have to wait for a place, so each listener has one accepted at a time and they take turns at
+        // going first: a crowd on `127.0.0.1` does not hold up `::1`. The next wait reports those still in a queue.
+        let turn: u64 = 0
         while !s.stop.is_stopped() && !std.tasks.scope_cancelled() {
-            let _ = doorway.wait(false, doorway.slice(ACCEPT_WAIT_MS))
-            loop {
-                match move (try doorway.accept()) {
+            let events: Vec<std.sys.PollEvent> = []
+            let trouble: bool = (try std.sys.Poll.wait(mut poller, mut events, .Some(slice * 1000000))) is .Err(_)
+            for n in 0..ears.len_linear() {
+                match move (try std.sys.Net.accept_nonblocking(ears[(turn + n) % ears.len_linear()])) {
                     .Ok(fd) => {
                         if !s.has_room(open, seats, crowd, mut busy_since) {
                             // Past the doorman's queue, the connection is just dropped.
@@ -130,19 +240,19 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
                             .Err(unsent) => close_unsent(move unsent),
                         }
                     },
-                    .Err(e) => {
-                        if !(e.kind is .WouldBlock) {
-                            // Out of descriptors, usually: give the open ones time to end.
-                            std.tasks.sleep(std.time.millis(50)) ?? ()
-                        }
-                        break
-                    },
+                    .Err(e) => { if !(e.kind is .WouldBlock) { trouble = true } },
                 }
+            }
+            turn += 1
+            if trouble {
+                // Out of descriptors, usually: give the open ones time to end.
+                std.tasks.sleep(std.time.millis(50)) ?? ()
             }
         }
         s.stop.stop()
-        doorway.unattend(s.stop)
-        doorway.close()
+        if bell != 0 { s.stop.unhang(bell) }
+        std.sys.Poll.close(mut poller) ?? ()
+        close_ears(move ears)
         std.sync.Channel.close(waiting)
         std.sync.Channel.close(refused)
         std.tasks.Task.cancel(move doorman)
@@ -165,6 +275,25 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
 
 /// How long the acceptor waits at a time; a connection and the stop end it.
 priv const ACCEPT_WAIT_MS: u64 = 60000
+
+/// Waits for the connections of all `ears` at once. Fails when one of them cannot be watched: it would take connections
+/// that nobody answers.
+priv fn watch(ears: Vec<std.os.Fd>) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let ready: Result<(), std.sys.IoError> = try {
+        for i in 0..ears.len_linear() {
+            std.sys.Net.set_nonblocking(ears[i], true)?
+            std.sys.Poll.register_fd(mut poller, ears[i].borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        }
+    }
+    if ready is .Err(e) {
+        std.sys.Poll.close(mut poller) ?? ()
+        fail e
+    }
+    poller
+}
+
+priv fn close_ears(move ears: Vec<std.os.Fd>) needs { std.sys.Net } { Vec.drain_with(move ears, { move fd => std.sys.Net.close_quiet(move fd) }) }
 
 /// How long a new connection waits for one of the others to count as slow.
 priv const ROOM_WAIT_MS: u64 = 1500

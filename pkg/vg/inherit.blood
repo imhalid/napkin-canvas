@@ -5,7 +5,7 @@ namespace vg
 /// Style of `id` in a copy whose surroundings have the style `up`; updates the inherited half of `e`.
 priv fn inherit(x: Cx, id: u32, up: css.SvgStyle, mut e: Env) -> css.SvgStyle {
     let out: css.SvgStyle = svg_style_of(x, id).to_owned()
-    let own = x.s.entries[id.to_u64()]
+    let own = entry_of(x, id)
     let text = style_of(x, id)
     if own.sets(css.OWN_COLOR) { e.color = text.text.color }
     if own.sets(css.OWN_VISIBILITY) { e.hidden = text.text.visibility != .Visible }

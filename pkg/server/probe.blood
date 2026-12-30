@@ -24,31 +24,6 @@ priv fn words(s: str) -> Vec<str> {
     out
 }
 
-/// `<meta name="canvas-viewport" content="1920x1080">`.
-priv fn meta_viewport(html: str) -> Option<[u32; 2]> {
-    let at = find_ascii_ci(html, 0, "canvas-viewport")?
-    let end = find_byte(html, '>', at)?
-    let tag: str = html[at..end].clone()
-    let from = find_ascii_ci(tag, 0, "content=")? + 8
-    while from < tag.len() && (tag.byte(from) == '"' || tag.byte(from) == '\'') { from += 1 }
-    let to = from
-    while to < tag.len() && tag.byte(to) != '"' && tag.byte(to) != '\'' { to += 1 }
-    let value: str = tag[from..to].clone()
-    let cut: Option<(u64, u64)> = .None
-    for mark in ["x", "X", "×"] {
-        if index_of(value, mark) is .Some(i) { if cut.is_none() || i < (cut ?? (0, 0)).0 { cut = .Some((i, mark.len())) } }
-    }
-    let (gap, width) = cut?
-    let w = side(value[..gap])?
-    let h = side(value[gap + width..])?
-    .Some([w, h])
-}
-
-priv fn side(text: str) -> Option<u32> {
-    let n = parse_whole(text.trim())?
-    if n >= 1 && n <= 16_384 { .Some(n.to_u32()) } else { .None }
-}
-
 priv fn be(bytes: [u8], at: u64, len: u64) -> Option<u32> {
     if at + len > bytes.len() { return .None }
     let out: u32 = 0
@@ -63,10 +38,11 @@ priv fn le(bytes: [u8], at: u64, len: u64) -> Option<u32> {
     .Some(out)
 }
 
-/// Pixel size of a PNG, GIF, JPEG, WebP or SVG image.
+/// Pixel size of a PNG, GIF, JPEG, WebP, BMP, ICO or SVG image, the way up it is shown.
 priv fn image_size(bytes: [u8]) -> Option<[u32; 2]> {
     let size = raw_image_size(bytes)?
-    if size[0] > 0 && size[1] > 0 { .Some(size) } else { .None }
+    if size[0] == 0 || size[1] == 0 { return .None }
+    .Some(if pix.orientation_of(bytes) > 4 { [size[1], size[0]] } else { size })
 }
 
 priv fn raw_image_size(bytes: [u8]) -> Option<[u32; 2]> {
@@ -84,10 +60,34 @@ priv fn raw_image_size(bytes: [u8]) -> Option<[u32; 2]> {
             _ => .None
         }
     }
-    let head = std.bytes.Bytes.new()
-    head.push_bytes(bytes[..std.num.min(bytes.len(), 4096)])
-    let text: Option<str> = try head.to_str()
-    svg_size(text?)
+    if starts_with_bytes(bytes, "BM") {
+        // Rows from the top down are said by a height below zero.
+        let h = le(bytes, 22, 4)?
+        return .Some([le(bytes, 18, 4)?, if h > 0x7fff_ffff { (0xffff_ffff - h) + 1 } else { h }])
+    }
+    if be(bytes, 0, 4) == .Some(0x0000_0100) { return icon_size(bytes) }
+    svg_size(first_text(bytes))
+}
+
+/// The largest picture in an icon. A side of 256 is written as 0.
+priv fn icon_size(bytes: [u8]) -> Option<[u32; 2]> {
+    let best: Option<[u32; 2]> = .None
+    for i in 0..le(bytes, 4, 2)?.to_u64() {
+        let (w, h) = (le(bytes, 6 + 16 * i, 1)?, le(bytes, 7 + 16 * i, 1)?)
+        let size: [u32; 2] = [if w == 0 { 256 } else { w }, if h == 0 { 256 } else { h }]
+        if best is .Some(b) && b[0] * b[1] >= size[0] * size[1] { continue }
+        best = .Some(size)
+    }
+    best
+}
+
+/// Whether a file begins as an SVG does, with a size or without.
+priv fn is_svg_text(bytes: [u8]) -> bool { find_ascii_ci(first_text(bytes), 0, "<svg").is_some() }
+
+/// What a file begins with, as far as it is text. The cut may go through a letter.
+priv fn first_text(bytes: [u8]) -> str {
+    for b in bytes[..std.num.min(bytes.len(), 64)] { if b == 0 { return "" } }
+    std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 4096)])
 }
 
 /// The size in the first start-of-frame segment.
@@ -133,12 +133,10 @@ priv fn rounded(x: f64) -> u32 {
     if whole >= 4_294_967_295.0 { std.u32.MAX } else { whole.to_u32() }
 }
 
-test "titles and meta viewports" {
+test "titles" {
     let html = "<html><HEAD><Title>  Hello &amp;\n world </title><meta name=\"canvas-viewport\" content=\"390x844\"></head></html>"
     assert html_title(html) == .Some("Hello & world")
-    assert meta_viewport(html) == .Some([390, 844])
     assert html_title("<p>no title</p>").is_none()
-    assert meta_viewport("<meta name=viewport content=width=device-width>").is_none()
 }
 
 test "image sizes" {
@@ -148,7 +146,18 @@ test "image sizes" {
     assert image_size(gif) == .Some([10, 5])
     let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 0x11, 8, 0, 9, 0, 7, 3]
     assert image_size(jpeg) == .Some([7, 9])
+    // As a phone held upright takes it: EXIF turns it by a quarter.
+    let turned: Vec<u8> = [
+        0xff, 0xd8, 0xff, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0,
+        0, 0, 0, 0, 0xff, 0xc0, 0, 0x11, 8, 0, 9, 0, 7, 3,
+    ]
+    assert image_size(turned) == .Some([9, 7])
+    let bmp: Vec<u8> = [0x42, 0x4d, 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 7, 0, 0, 0, 0xfb, 0xff, 0xff, 0xff]
+    assert image_size(bmp) == .Some([7, 5])
     assert image_size(std.bytes.of_str("<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 480\"></svg>")) == .Some([640, 480])
     assert image_size(std.bytes.of_str("<svg width=\"120px\" height=\"30\" xmlns=\"http://www.w3.org/2000/svg\"/>")) == .Some([120, 30])
     assert image_size(std.bytes.of_str("nope")).is_none()
+    let icon: Vec<u8> = [0, 0, 1, 0, 2, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 38, 0, 0, 0, 0, 128, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 60, 0, 0, 0]
+    assert image_size(icon) == .Some([256, 128])
+    assert is_svg_text(std.bytes.of_str("<!-- é --><svg xmlns=\"http://www.w3.org/2000/svg\"/>")) && !is_svg_text(png)
 }

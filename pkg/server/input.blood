@@ -43,6 +43,7 @@ priv fn record_fields(name: str) -> Option<str> {
         "ReleaseInput" => .Some("targetId ?str")
         "BroadcastInput" => .Some("text str, cardId ?str")
         "MentionsInput" => .Some("all =bool")
+        "BoardUseInput" => .Some("board str")
         "ReplyInput" => .Some("cardId str, text str")
         "DoneInput" => .Some("cardId str")
         "WaitInput" => .Some("seconds ?u64")

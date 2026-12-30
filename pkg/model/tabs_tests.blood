@@ -1,0 +1,64 @@
+namespace model
+
+priv fn tab(folder: str) -> BoardRecord { BoardRecord { folder: folder.clone(), data_dir: "$folder/.canvas-data", project: "default", opened_ms: 5 } }
+
+test "tabs come back in their order, with the one in front" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let list = TabList.beside(BoardList.at("${temp.path()}/home"))
+        assert list.begin() == OpenTabs {}
+        let tabs = OpenTabs { boards: [tab("/work/שלום"), tab("/work/deck"), tab("/work/品牌")], front: 2 }
+        list.save(tabs)?
+        assert list.begin() == tabs
+    }
+}
+
+test "tabs that end the app every time are given up" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let list = TabList.beside(BoardList.at(temp.path()))
+        let tabs = OpenTabs { boards: [tab("/work/deck")], front: 0 }
+        list.save(tabs)?
+        // Neither start gets to keep them.
+        assert list.begin() == tabs
+        assert list.begin() == tabs
+        assert list.begin() == OpenTabs {}
+        // Saved again, they are as good as new.
+        list.save(tabs)?
+        assert list.begin() == tabs
+    }
+}
+
+test "a damaged file has no tabs" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let list = TabList.beside(BoardList.at(temp.path()))
+        for text in ["", "{", "[1, 2]", "{\"boards\": 7}", "{\"boards\": [{\"folder\": \"/work\""] {
+            std.sys.write_text("${temp.path()}/tabs.json", text)?
+            assert list.begin() == OpenTabs {}
+        }
+        // One that names a tab that is not there is still read.
+        std.sys.write_text("${temp.path()}/tabs.json", "{\"boards\": [{\"folder\": \"/work\", \"dataDir\": \"/work/d\", \"project\": \"default\", \"openedMs\": 1}], \"front\": 9}")?
+        assert list.begin().front == 9
+    }
+}
+
+test "one window at a time holds the list" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        // The first start of all, before there is a folder for it.
+        let list = TabList.beside(BoardList.at("${temp.path()}/home"))
+        let first = move list.hold() ?? return assert false
+        if move list.hold() is .Some(second) {
+            std.sys.Fs.close_quiet(move second)
+            assert false
+        }
+        std.sys.Fs.close_quiet(move first)
+        let next = move list.hold() ?? return assert false
+        std.sys.Fs.close_quiet(move next)
+    }
+}

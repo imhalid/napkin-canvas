@@ -1,0 +1,253 @@
+/// Many boards behind one port, and agents that stay on theirs.
+namespace server
+
+test "each agent stays on the board where it began, whichever is in front" {
+    provide { sk.Lib, Machine } { assert with_deck(.TwoBoards) == "" }
+}
+
+test "a closed board says so, also to an agent that waits on it" {
+    provide { sk.Lib, Machine } { assert with_deck(.ClosedBoard) == "" }
+}
+
+test "a board behind another goes on watching, saving and waking" {
+    provide { sk.Lib, Machine } { assert with_deck(.BackBoard) == "" }
+}
+
+/// Opens `<root>/other`, a board of one page, behind the deck.
+priv fn open_other(h: Harness, s: CanvasServer) -> AppState needs { PlayServices } fails { Trouble } {
+    write_file("${h.root}/other/01-only.html", page_html("Only", "Only page", "Of the other board"))?
+    s.boards.open(ServerConfig.for_workspace("${h.root}/other")) catch { why => fail Trouble { what: "$why" } }
+}
+
+fn play_two_boards(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let other = open_other(h, s)?
+    let done: Result<(), Trouble> = try two_boards(h, s, other.id)
+    other.release()
+    if done is .Err(why) { fail why }
+}
+
+priv fn two_boards(h: Harness, s: CanvasServer, other: str) needs { PlayServices } fails { Trouble } {
+    let deck = s.state.id.clone()
+    // The first answer says where the agent is; without a board it is the one in front.
+    let first = h.on("", "agent.join", "Ada", "{}")?
+    must(first.field(BOARD_HEADER) == deck, "Ada to begin on the deck")?
+    s.boards.show(other)
+    let second = h.on("", "agent.join", "Bob", "{}")?
+    must(second.field(BOARD_HEADER) == other, "Bob to begin on the other board")?
+
+    // The front changes all the while; nobody's work follows it.
+    for round in 0..6 {
+        s.boards.show(if round % 2 == 0 { deck } else { other })
+        let a = h.on(deck, "artboard.list", "Ada", "{}")?
+        let b = h.on(other, "artboard.list", "Bob", "{}")?
+        must(a.field(BOARD_HEADER) == deck && a.text().contains("Cover") && !a.text().contains("Only"), "the deck's artboards for Ada")?
+        must(b.field(BOARD_HEADER) == other && b.text().contains("Only") && !b.text().contains("Cover"), "the other board's artboards for Bob")?
+        must(h.on(deck, "card.add", "Ada", "{'kind':'note','text':'deck $round'}")?.status == 200, "a note on the deck")?
+        must(h.on(other, "card.add", "Bob", "{'kind':'note','text':'other $round'}")?.status == 200, "a note on the other board")?
+    }
+    // One wait is under way while the front changes and the other board is worked on.
+    let heard: Result<Said, Trouble> = scope {
+        let waiting = fork { wait_on(h, deck, "Ada") }
+        pause(150)
+        s.boards.show(other)
+        let _ = try h.on(other, "agent.broadcast", "Bob", "{'text':'not for Ada'}")
+        pause(100)
+        let _ = try h.on(deck, "agent.broadcast", "Cleo", "{'text':'for Ada'}")
+        std.tasks.Task.join_ok(move waiting)
+    }
+    let text = match move heard {
+        .Ok(said) => said.text()
+        .Err(why) => fail why
+    }
+    must(text.contains("for Ada") && !text.contains("not for Ada"), "only what happens on the deck")?
+
+    let mine = h.on(deck, "board.get", "Ada", "{}")?.text()
+    let theirs = h.on(other, "board.get", "Bob", "{}")?.text()
+    for round in 0..6 {
+        must(mine.contains("deck $round") && !mine.contains("other $round"), "the deck's notes on the deck")?
+        must(theirs.contains("other $round") && !theirs.contains("deck $round"), "the other notes on the other board")?
+    }
+
+    // Over HTTP the address says which board, and without one it is the one in front.
+    s.boards.show(deck)
+    must(h.tool("/mcp?board=$other", "", "artboard_list", "{}")?.at("result.content.0.text").contains("Only"), "the board of the address over /mcp")?
+    must(h.tool("/mcp", "", "artboard_list", "{}")?.at("result.content.0.text").contains("Cover"), "the board in front over /mcp")?
+    s.boards.show(other)
+
+    let list = h.on(deck, "boards.list", "Ada", "{}")?
+    must(list.count("boards") == 2, "two boards")?
+    must(list.at("boards.0.id") == deck && list.at("boards.0.yours") == "true" && list.at("boards.0.inFront") == "false", "Ada's own board")?
+    must(list.at("boards.1.name") == "other" && list.at("boards.1.yours") == "false" && list.at("boards.1.inFront") == "true", "the board in front")?
+
+    // In the order of the tabs, whichever was opened first; what is not open is passed over.
+    s.boards.arrange([other.clone(), "gone", deck.clone()])
+    let sorted = h.on(deck, "boards.list", "Ada", "{}")?
+    must(sorted.at("boards.0.id") == other && sorted.at("boards.1.id") == deck && sorted.at("boards.1.yours") == "true", "the order of the tabs, not ${sorted.text()}")?
+
+    // On purpose, by name. Ada is then on one board, with nothing held on the one left behind.
+    must(h.on(deck, "agent.claim", "Ada", "{'targetId':'1A'}")?.status == 200, "a claim")?
+    let moved = h.on(deck, "board.use", "Ada", "{'board':'Other'}")?
+    must(moved.field(BOARD_HEADER) == other && moved.at("board.id") == other, "Ada to go to the other board")?
+    // Or by the address that is copied from a tab.
+    must(h.on(deck, "board.use", "Cleo", "{'board':'http://127.0.0.1:4318/?board=$other'}")?.at("board.id") == other, "the board of an address")?
+    must(h.on(deck, "board.use", "Cleo", "{'board':'$deck'}")?.status == 200, "Cleo back on the deck")?
+    let left = h.on(deck, "agents.list", "Cleo", "{}")?.text()
+    must(!left.contains("\"Ada\""), "Ada to be gone from the deck, not $left")?
+    must(h.on(other, "agents.list", "Bob", "{}")?.text().contains("\"Ada\""), "Ada on the other board")?
+    let unknown = h.on(other, "board.use", "Ada", "{'board':'Nowhere'}")?
+    must(unknown.status == 410 && unknown.field(BOARD_HEADER) == other && unknown.at("error").contains("boards_list"), "no way to a board that is not open")?
+
+    // A page asks with the address only.
+    must(h.get("/api/auth/me?board=$other")?.at("board") == other, "the page's board")?
+    must(h.get("/render/deck/1A?board=$deck")?.status == 200, "a picture of the deck while the other board is in front")?
+}
+
+priv fn wait_on(h: Harness, board: str, agent: str) -> Result<Said, Trouble> needs { std.sys.Net } {
+    try h.on(board, "events.wait", agent, "{'types':['broadcast'],'seconds':10}")
+}
+
+fn play_closed_board(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let other = open_other(h, s)?
+    let id = other.id.clone()
+    other.release()
+    let sse = h.stream("deck&board=$id", "")?
+    let done: Result<(), Trouble> = try close_under_waits(h, s, id, sse)
+    std.sys.Net.close_quiet(move sse)
+    if done is .Err(why) { fail why }
+
+    // Opened again it has the same name for agents, so they go on.
+    let again = open_other(h, s)?
+    let same = again.id == id
+    again.release()
+    must(same, "the same id")?
+    must(h.on(id, "artboard.list", "Bob", "{}")?.status == 200, "an answer from the board opened again")?
+    s.boards.close(id)
+    close_as_it_rings(h, s)?
+}
+
+/// The window rings a board right before it closes it, so an agent that waits looks around at that very
+/// moment. It is to hear of the closing, and never that its time is up.
+priv fn close_as_it_rings(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    for round in 0..150 {
+        let state = open_other(h, s)?
+        let id = state.id.clone()
+        let hub = state.hub("default")
+        state.release()
+        let waited: Result<Said, Trouble> = scope {
+            let waiting = fork { wait_for_tag(h, id) }
+            pause(15)
+            let _ = hub.publish(.Ping { timestamp_ms: 0 })
+            s.boards.close(id)
+            std.tasks.Task.join_ok(move waiting)
+        }
+        ProjectHub.release(move hub)
+        match move waited {
+            .Ok(said) => must(said.status == 410, "round $round to end with 410, not ${said.status} ${said.text()}")?
+            .Err(why) => fail why
+        }
+    }
+}
+
+priv fn close_under_waits(h: Harness, s: CanvasServer, id: str, sse: std.os.Fd) needs { PlayServices } fails { Trouble } {
+    let ear = Ear.new()
+    ear.must_hear(sse, "event: board")?
+    let (tagged, heard, took) = scope {
+        let one = fork { wait_for_tag(h, id) }
+        let two = fork { wait_on(h, id, "Cleo") }
+        pause(200)
+        let from_ns = std.sys.Clock.now()
+        s.boards.close(id)
+        let tagged = std.tasks.Task.join_ok(move one)
+        let heard = std.tasks.Task.join_ok(move two)
+        (tagged, heard, (std.sys.Clock.now() - from_ns) / 1_000_000)
+    }
+    for waited in [tagged, heard] {
+        match waited {
+            .Ok(said) => {
+                must(said.status == 410, "410, not ${said.status} ${said.text()}")?
+                must(said.at("error").contains("\"other\" was closed") && said.at("error").contains("board_use"), "what to do, not ${said.at("error")}")?
+            }
+            .Err(why) => fail why.clone()
+        }
+    }
+    must(took < 2000, "waits that end at once, not after $took ms")?
+    must(ear.hears(sse, "\r\n0\r\n\r\n", 3000), "a stream that ends with its board")?
+
+    for op in ["board.get", "mention.wait", "artboard.shot"] {
+        let said = h.on(id, op, "Bob", "{'cardId':'1A'}")?
+        must(said.status == 410 && said.at("error").contains("\"other\" was closed"), "$op to be told of the closing")?
+    }
+    // The way out works from the closed board, and the rest of the window is untouched.
+    let list = h.on(id, "boards.list", "Bob", "{}")?
+    must(list.count("boards") == 1 && list.at("boards.0.yours") == "false" && list.field(BOARD_HEADER) == "", "the one board left")?
+    must(h.on(id, "board.use", "Bob", "{'board':'deck · deck'}")?.field(BOARD_HEADER) == s.state.id, "Bob on the deck")?
+    must(h.on("", "board.get", "Bob", "{}")?.status == 200, "the deck in front")?
+    s.boards.close(s.state.id)
+    let none = h.on("", "board.get", "Bob", "{}")?
+    must(none.status == 410 && none.at("error").contains("No board is open"), "no board")?
+    must(h.get("/health")?.status == 200, "a server without boards")?
+}
+
+priv fn wait_for_tag(h: Harness, board: str) -> Result<Said, Trouble> needs { std.sys.Net } { try h.on(board, "mention.wait", "Bob", "{'seconds':60}") }
+
+fn play_back_board(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let other = open_other(h, s)?
+    let id = other.id.clone()
+    other.release()
+    // Never in front: a file saved by an editor still reaches its cards and those waiting.
+    let edited = page_html("Only", "Edited behind", "Body")
+    let revision = doc.content_revision(edited)
+    let woken: Result<Said, Trouble> = scope {
+        let waiting = fork { wait_for_reload(h, id) }
+        pause(200)
+        let wrote: Result<(), Trouble> = try write_file("${h.root}/other/01-only.html", edited)
+        let said = std.tasks.Task.join_ok(move waiting)
+        if wrote is .Err(why) { .Err(why) } else { said }
+    }
+    match move woken {
+        .Ok(said) => must(said.at("events.0.revision") == revision, "the reload, not ${said.text()}")?
+        .Err(why) => fail why
+    }
+    must(h.on(id, "artboard.inspect", "Bob", "{'cardId':'1A','selector':'h1'}")?.at("elements.0.text") == "Edited behind", "the page as edited")?
+
+    // A patch is saved to its file and is not taken for somebody else's edit.
+    let since = h.on(id, "events.wait", "Bob", "{'since':0,'seconds':0}")?.at("next")
+    let patched = h.on(id, "artboard.patch", "Bob", "{'cardId':'1A','selector':'#title','text':'By Bob'}")?
+    must(patched.status == 200 && read_file("${h.root}/other/01-only.html").contains("By Bob"), "the patch on disk")?
+    pause(1500)
+    let after = h.on(id, "events.wait", "Bob", "{'since':$since,'types':['artboard_reloaded'],'seconds':0}")?
+    must(after.count("events") == 1, "one reload, from the patch itself, not ${after.text()}")?
+
+    // A tag written on the board wakes its agent.
+    let tagged: Result<Said, Trouble> = scope {
+        let waiting = fork { wait_for_tag(h, id) }
+        pause(200)
+        let _ = try h.on(id, "card.add", "Cleo", "{'kind':'note','text':'@Bob look at this'}")
+        std.tasks.Task.join_ok(move waiting)
+    }
+    match move tagged {
+        .Ok(said) => must(said.count("mentions") == 1, "the tag, not ${said.text()}")?
+        .Err(why) => fail why
+    }
+    let on_disk = read_file("${h.root}/other/.canvas-data/projects/default/board.json")
+    must(on_disk.contains("@Bob look at this"), "the note on disk")?
+    must(!h.board()?.text().contains("@Bob"), "nothing of it on the deck")?
+}
+
+priv fn wait_for_reload(h: Harness, board: str) -> Result<Said, Trouble> needs { std.sys.Net } {
+    try h.on(board, "events.wait", "Bob", "{'types':['artboard_reloaded'],'seconds':10}")
+}
+
+test "a board is known by its folder, whichever way it is written" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("canvas-board-id", { dir: str =>
+            std.sys.Fs.make_dir_all("$dir/deck")?
+            let before = board_id("$dir/deck", "$dir/deck/.canvas-data", "default")
+            std.sys.Fs.make_dir_all("$dir/deck/.canvas-data")?
+            let real = real_path("$dir/deck") ?? ""
+            assert before == board_id(real, "$real/.canvas-data", "default")
+            assert before != board_id(real, "$real/.canvas-data", "draft")
+            assert before != board_id(real, "$dir", "default")
+        })?
+    }
+}

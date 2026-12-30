@@ -37,7 +37,10 @@ pub struct Client {
     priv last_id: std.sync.Atomic<u64>
 }
 
-pub fn CanvasServer.client(s: CanvasServer) -> Client {
+pub fn CanvasServer.client(s: CanvasServer) -> Client { s.boards.client() }
+
+/// Its operations run on the board in front.
+pub fn Boards.client(s: Boards) -> Client {
     let answers = std.sync.Channel.unbounded<ClientAnswer>()
     let open = answers.sink()
     Client { jobs: s.asked.sink(), answers: move answers, open: move open, gone: std.tasks.CancelSource.new(), last_id: std.sync.Atomic.new<u64>(0) }
@@ -79,11 +82,11 @@ fn drop_client_job(move job: ClientJob) {
 }
 
 /// Runs clients' operations until the server stops.
-fn answer_clients(state: AppState, asked: std.sync.Channel<ClientJob>) needs { OpServices } {
+fn answer_clients(b: Boards, asked: std.sync.Channel<ClientJob>) needs { RouteServices } {
     while move (try asked.recv()) is .Ok(job) {
         if !job.gone.is_cancelled() {
-            let outcome: Result<str, ServerError> = try state.run(job.op, Caller { project: .Some(job.project.clone()) }, std.bytes.of_str(job.body), { => !job.gone.is_cancelled() && !state.is_shutting_down() })
-            let _ = job.to.try_send(ClientAnswer { id: job.id, outcome })
+            let done = b.run(job.op, Caller { project: .Some(job.project.clone()) }, std.bytes.of_str(job.body), { => !job.gone.is_cancelled() && !b.stop.is_stopped() })
+            let _ = job.to.try_send(ClientAnswer { id: job.id, outcome: done.outcome })
         }
         drop_client_job(move job)
     }

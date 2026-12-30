@@ -1,55 +1,6 @@
-/// What the board menu shows and does: where the open board is saved, and the other boards
-/// this machine has opened, each one click from a window of its own.
+/// Programs that the app starts beside itself: the Finder or the file manager, windows of their own for boards, and the app
+/// again after an update.
 namespace app
-
-/// The menu as drawn, with the board each of its rows stands for.
-pub struct OpenMenu {
-    pub menu: render.BoardsMenu
-    pub others: Vec<model.BoardRecord>
-}
-
-/// What the window calls its board: the folder's name, and the project when the folder is
-/// mirrored onto one that is not the usual `default`.
-priv fn board_name(workspace: str, project: str) -> str {
-    let folder = file_name(workspace) ?? workspace.clone()
-    if project == "default" { folder } else { "$folder · $project" }
-}
-
-/// Reads the list for the menu of the window showing `workspace`. Boards whose folder is
-/// gone are left out: there is nothing to open.
-priv fn load_menu(workspace: str, server_url: str, list: Option<model.BoardList>, now_ms: u64) -> OpenMenu
-    needs { std.sys.Env, std.sys.Fs }
-{
-    let others: Vec<model.BoardRecord> = []
-    let rows: Vec<render.BoardsMenuRow> = []
-    let more: u64 = 0
-    if list is .Some(known) {
-        for board in known.records() {
-            if board.folder == workspace || !is_dir(board.folder) { continue }
-            if others.len() == render.HUD_BOARDS_ROWS {
-                more += 1
-                continue
-            }
-            // Only the boards shown are read from disk.
-            let summary = model.summarize(board)
-            rows.push(render.BoardsMenuRow {
-                name: summary.name.clone(),
-                folder: model.display_path(board.folder),
-                detail: summary.detail(now_ms),
-            })
-            others.push(board.clone())
-        }
-    }
-    OpenMenu {
-        menu: render.BoardsMenu {
-            folder: model.display_path(workspace),
-            server: server_url.clone(),
-            others: move rows,
-            more,
-        },
-        others: move others,
-    }
-}
 
 /// The command that opens `board` in a window of its own, run from the program `exe`.
 /// The new window's server takes any free port: this window keeps its own.
@@ -74,11 +25,40 @@ priv fn open_command(exe: str, board: model.BoardRecord, theme: render.ThemeMode
     cmd
 }
 
-/// The command that shows `folder` in the Finder.
-priv fn reveal_command(folder: str) -> std.sys.Command {
+/// The command that shows `path`, a file or a folder, in the Finder. On Linux it opens the folder, or the one a file is in.
+priv fn reveal_command(path: str, is_folder: bool) -> std.sys.Command {
+    if std.os.target() is .Linux {
+        let cmd = std.sys.command("xdg-open")
+        std.sys.arg(mut cmd, if is_folder { path.clone() } else { std.path.parent(path) ?? path.clone() })
+        return cmd
+    }
     let cmd = std.sys.command("open")
     std.sys.arg(mut cmd, "-R")
-    std.sys.arg(mut cmd, folder)
+    std.sys.arg(mut cmd, path)
+    cmd
+}
+
+/// What the app reads from the environment, but for what only its server on a network needs.
+priv const KEPT_VARIABLES: [str; 10] = [
+    "HOME", "NAPKIN_HOME", "NAPKIN_LOG", "NAPKIN_GPU", "NAPKIN_NO_UPDATE_CHECK", "NAPKIN_DOWNLOAD", "NAPKIN_APP_DIR", "NAPKIN_BIN_DIR", "NAPKIN_QA_SOCK",
+    "NAPKIN_QA_QUIET",
+]
+
+/// The command that opens the app at `app` once the process `pid` has ended. The shell gets everything as
+/// arguments, so nothing in a path is read as a command.
+///
+/// `-n`: another window that is still open is a process of its own, and `open` would only bring that one
+/// to the front. `--env`: `open` passes nothing on by itself, and the tabs would be looked for elsewhere.
+priv fn reopen_command(pid: u32, app: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "pid=$$1; shift; while kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done; open -n \"$$@\"", "_", "$pid"] { std.sys.arg(mut cmd, a) }
+    for name in KEPT_VARIABLES {
+        if std.sys.Env.var(name) is .Some(value) {
+            std.sys.arg(mut cmd, "--env")
+            std.sys.arg(mut cmd, "$name=$value")
+        }
+    }
+    std.sys.arg(mut cmd, app)
     cmd
 }
 

@@ -76,8 +76,8 @@ media import container font-face property page keyframes -webkit-keyframes -moz-
 squircle scoop notch superellipse from-image preserve-3d flat vline hline line curve arc ccw cw move of by with large small margin-box origin close ray sides reverse
 butt bevel miter miter-clip arcs context-fill context-stroke non-scaling-stroke linearrgb
 markers stroke
-use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge
-root empty link any-link visited checked disabled read-only read-write required optional valid invalid placeholder-shown default indeterminate focus focus-within focus-visible target defined
+use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge after-edge before-edge
+root empty link any-link -webkit-any-link visited checked disabled read-only read-write required optional valid invalid placeholder-shown default indeterminate focus focus-within focus-visible target defined
 is where has matches -webkit-any -moz-any nth-child nth-last-child nth-of-type nth-last-of-type first-child last-child only-child first-of-type last-of-type only-of-type lang dir host host-context open popover-open modal fullscreen autofill -webkit-autofill user-valid user-invalid in-range out-of-range playing paused target-within local-link past future current state picture-in-picture -webkit-full-screen seeking stalled buffering muted volume-locked
 before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -webkit-file-upload-button palette-mix -webkit-calendar-picker-indicator -webkit-inner-spin-button -webkit-search-cancel-button -webkit-slider-runnable-track -webkit-slider-thumb -webkit-progress-bar -webkit-progress-value -webkit-meter-bar -webkit-meter-optimum-value -webkit-meter-suboptimum-value -webkit-meter-even-less-good-value -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
 n odd even of
@@ -152,7 +152,7 @@ content counter-reset counter-increment counter-set
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
-stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect transform-box mask-type
+stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! alignment-baseline baseline-shift vector-effect transform-box mask-type
 x y cx cy r rx ry d
 """.split()
 
@@ -336,7 +336,7 @@ corner-inline-end-shape corner-right-shape
 
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
-align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
+align-tracks animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
 cursor font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character

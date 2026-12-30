@@ -16,7 +16,7 @@ const PIXEL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 /// What the program provides. The workers read the environment, so it is the snapshot.
 bundle Machine = {
     std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
-    std.sys.Poll.Live, std.sys.Env.Snapshot, std.tasks.PoolTasks, watcher.FsEvents,
+    std.sys.Poll.Live, std.sys.Env.Snapshot, std.tasks.PoolTasks, watcher.FsEvents, mac.ImageIo,
 }
 
 /// The scenarios played against a server. A forked task takes no function value that needs
@@ -52,6 +52,9 @@ enum Play {
     McpWait
     SignIn
     OpenSignIn
+    TwoBoards
+    ClosedBoard
+    BackBoard
 }
 
 fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
@@ -87,11 +90,14 @@ fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails {
         .McpWait => play_mcp_wait(h)?
         .SignIn => play_sign_in(h)?
         .OpenSignIn => play_open_sign_in(h)?
+        .TwoBoards => play_two_boards(h, s)?
+        .ClosedBoard => play_closed_board(h, s)?
+        .BackBoard => play_back_board(h, s)?
     }
 }
 
 /// What a scenario may use. It runs beside the server, in a fork.
-bundle PlayServices = { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+bundle PlayServices = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
 
 /// A running server and the folders it works on.
 struct Harness {

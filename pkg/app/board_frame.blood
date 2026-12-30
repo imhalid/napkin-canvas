@@ -4,13 +4,25 @@ namespace app
 /// How long the camera counts as moving after its last step: until then textures are drawn as they
 /// are, and no sharper ones are asked for.
 priv const CAMERA_SETTLE_NS: u64 = 140_000_000
+/// Pictures are asked for as the camera will need them so much later, which is about how long a large one takes to unpack.
+priv const AHEAD_NS: u64 = 400_000_000
+/// How fast the camera moves is seen from its steps in this time.
+priv const TRAIL_NS: u64 = 80_000_000
 /// The pixels of photos are let go when no more were needed for this long and they are worth it.
 priv const UNPACKED_NS: u64 = 5_000_000_000
 priv const UNPACKED_BYTES: u64 = 32 * 1024 * 1024
 /// Least time between two layouts of an artboard being typed into.
 priv const PREVIEW_NS: u64 = 16_000_000
+/// Frames that something moves in say how fast they follow each other when they are no further apart than this.
+priv const MOST_APART_NS: u64 = 50_000_000
+/// The board is at rest when nothing has moved for this long.
+priv const AT_REST_NS: u64 = 450_000_000
 
-/// How long an artboard's picture took: waiting for a worker, being painted, going to the graphics card, waiting for a frame.
+/// Where the camera was in a frame.
+@derive(Copy)
+priv struct Step { at_ns: u64, camera: model.Camera }
+
+/// How long an image took: waiting for a worker, being painted or unpacked, going to the graphics card, waiting for a frame.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Wait {
@@ -42,6 +54,15 @@ priv struct FrameStats {
     fast_camera: bool = false
     textures: u64 = 0
     texture_mb: u64 = 0
+    /// Cards with a tile, the pages these are on, cards that wait for one, and sharp images of pictures.
+    tiles: u64 = 0
+    tile_pages: u64 = 0
+    tiles_asked: u64 = 0
+    sharp_images: u64 = 0
+    sharp_mb: u64 = 0
+    /// Of all boards since the start: thumbnails that were on disk, and files that were unpacked or laid out.
+    from_disk: u64 = 0
+    unpacked: u64 = 0
     /// Pictures of artboards that workers paint now, and the longest one took since the board opened, from being asked for
     /// to being ready to draw.
     pending: u64 = 0
@@ -58,49 +79,77 @@ fn BoardView.is_fast_camera(v: BoardView, now: u64) -> bool {
     if v.camera_moved_ns is .Some(at) { now.saturating_sub(at) < CAMERA_SETTLE_NS } else { false }
 }
 
-/// Brings everything a frame shows up to date, and draws one.
-pub fn BoardView.redraw(mut v: BoardView, mut frames: Frames, mut ui: render.Ui) needs { AppServices } {
+/// Brings everything a frame shows up to date.
+pub fn BoardView.refresh(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
     let began = mac.now_ns()
     v.drain_events(mut ui)
     v.sync_manager()
+    v.manager.say_failures()
     if v.manager.preview_dirty && began - v.previewed_ns >= PREVIEW_NS {
         let _ = v.manager.refresh_inline_preview()
         v.previewed_ns = began
     }
     v.wall_ms = model.now_ms() - began / 1_000_000
     v.stats.sync_ms = ms(mac.now_ns() - began)
-    v.draw(mut frames, mut ui)
 }
 
-/// Draws a frame of what is known. Called from the live-resize handler too, which has no other
-/// services.
-pub fn BoardView.draw(mut v: BoardView, mut frames: Frames, mut ui: render.Ui) needs { Drawing } {
-    let now = mac.now_ns()
-    ui.now_ms = now / 1_000_000
-    let gliding = v.advance(now)
+/// Before a frame: moves the camera and brings the textures in line with it. Returns whether another
+/// frame is to follow this one. Called from the live-resize handler too, which has no other services.
+pub fn BoardView.prepare(mut v: BoardView, mut frames: Frames, now: u64) -> bool needs { Drawing } {
+    let gliding = v.advance(now, most_fps(mac.refresh_rate()))
     if v.toast is .Some(t) && now - t.since_ns >= TOAST_NS { v.toast = .None }
     if v.unpacked_ns is .Some(at) && now - at >= UNPACKED_NS {
         shot.rest_photos()
         sk.give_back()
     }
+    if v.gallery.worked_ns is .Some(at) && now.saturating_sub(at) >= UNPACKED_NS {
+        v.gallery.worked_ns = .None
+        sk.give_back()
+    }
     let fast = v.is_fast_camera(now)
-    if frames.lost {
-        frames.lost = false
+    if frames.losses != v.losses {
+        v.losses = frames.losses
         v.textures.clear()
         v.details.clear()
+        v.gallery.clear(frames.is_by_cpu())
     }
+    if v.gallery.tiles.is_by_cpu() != frames.is_by_cpu() { v.gallery.clear(frames.is_by_cpu()) }
     let waiting = v.collect_textures(mut frames)
+    if v.collect_photos(mut frames) { waiting = true }
+    let (w, h) = viewport()
+    let seen = render.visible_world_rect(v.it.camera, (w.to_f32(), h.to_f32()))
+    let (next, into) = v.camera_ahead(now, fast)
+    v.ask_photos(Look {
+        seen, scale: (v.it.camera.z * mac.scale_factor()).to_f32(), fast, device: frames.device(),
+        next: render.visible_world_rect(next, (w.to_f32(), h.to_f32())), next_scale: (next.z * mac.scale_factor()).to_f32(), into,
+    })
     v.request_textures(fast, frames.device())
-    let held: Vec<u32> = []
-    v.textures.names(mut held)
-    v.details.names(mut held)
-    frames.keep_only(held)
+    v.note_photos()
     v.stats.textures_ms = ms(mac.now_ns() - now)
     v.stats.fast_camera = fast
-    let .Some(frame) = frames.begin() else { return mac.request_redraw() }
-    let targets = v.paint(mut frame.canvas, mut ui, fast)
-    frames.finish(move frame, ui)
-    v.targets = targets
+    gliding || waiting || v.it.is_animating()
+}
+
+pub fn BoardView.texture_names(v: BoardView, mut out: Vec<u32>) {
+    v.textures.names(mut out)
+    v.details.names(mut out)
+    v.gallery.names(mut out)
+}
+
+fn BoardView.note_photos(mut v: BoardView) {
+    let counts = std.sync.Shared.with(v.links.pool, { p => p.photos.counts() })
+    v.stats.tiles = v.gallery.tiles.slot_count()
+    v.stats.tile_pages = v.gallery.tiles.page_count() + v.gallery.large.page_count()
+    v.stats.tiles_asked = v.gallery.tiles_flying
+    v.stats.sharp_images = v.gallery.sharp.len()
+    v.stats.sharp_mb = v.gallery.sharp.bytes() / (1024 * 1024)
+    v.stats.from_disk = counts.from_disk
+    v.stats.unpacked = counts.made
+}
+
+/// After the frame: `targets` are its controls.
+pub fn BoardView.shown(mut v: BoardView, frames: Frames, targets: Vec<render.HudHitTarget>, now: u64) needs { mac.Sys, sk.Lib } {
+    v.targets = targets.clone()
     v.stats.acquire_ms = ms(frames.waited_ns)
     v.stats.draw_ms = ms(frames.drew_ns)
     v.stats.by_cpu = frames.is_by_cpu()
@@ -109,27 +158,78 @@ pub fn BoardView.draw(mut v: BoardView, mut frames: Frames, mut ui: render.Ui) n
     let unpacked = shot.photo_bytes()
     if unpacked != v.unpacked { v.unpacked_ns = if unpacked >= UNPACKED_BYTES { .Some(now) } else { .None } }
     v.unpacked = unpacked
-    if gliding || waiting || v.it.is_animating() { mac.request_redraw() }
 }
 
-/// Moves a flung camera on by the time since the last frame; whether it still glides.
-fn BoardView.advance(mut v: BoardView, now: u64) -> bool {
-    let dt = if v.last_frame_ns == 0 { 0.0 } else { (now - v.last_frame_ns).to_f64() / 1_000_000_000.0 }
+/// Moves a flung camera on by the time since the last frame; whether it still glides. The screen shows `most` frames a
+/// second.
+fn BoardView.advance(mut v: BoardView, now: u64, most: f64) -> bool {
+    let last = v.last_frame_ns
+    let dt = if last == 0 { 0.0 } else { (now - last).to_f64() / 1_000_000_000.0 }
     v.last_frame_ns = now
-    if dt > 0.0 && dt < 0.1 {
-        let rate = (1.0 / dt).to_f32()
-        v.fps = if v.fps <= 0.0 { rate } else { v.fps * 0.85 + rate * 0.15 }
-    }
     let gliding = v.it.tick_momentum(std.f64.min(dt, 0.1))
+    let moved_ns = std.num.max(v.camera_moved_ns ?? 0, v.dragged_ns)
     if gliding { v.camera_moved_ns = .Some(now) }
+
+    // At rest a frame is drawn for a blinking caret or a message, and how far apart those are says nothing.
+    let rested = now.saturating_sub(v.last_active_ns)
+    if rested >= AT_REST_NS { v.fps = 0.0 }
+    if last != 0 && (gliding || moved_ns > last) {
+        if rested <= MOST_APART_NS { v.fps = next_fps(v.fps, dt, most) }
+        v.last_active_ns = now
+    }
     gliding
 }
 
-/// Uploads what the workers finished, a few per frame. Whether more is waiting.
+/// Where the camera is going to be if it moves on as it does, and the point it zooms in to.
+fn BoardView.camera_ahead(mut v: BoardView, now: u64, fast: bool) -> (model.Camera, Option<model.Point>) {
+    if !fast { v.trail.clear() }
+    while v.trail.len() > 1 && now.saturating_sub(v.trail[0].at_ns) > TRAIL_NS { let _ = v.trail.try_remove(0) }
+    let here = Step { at_ns: now, camera: v.it.camera }
+    let since = if v.trail.is_empty() { here } else { v.trail[0] }
+    v.trail.push(here)
+    if since.at_ns >= now { return (here.camera, .None) }
+    // The first step away from where it rested took no longer than that.
+    let took = std.num.min(now - since.at_ns, TRAIL_NS)
+    (moved_on(since.camera, here.camera, AHEAD_NS.to_f64() / took.to_f64()), zoomed_in_to(since.camera, here.camera))
+}
+
+/// The point of the board that is in the same place of the window with both cameras.
+priv fn zoomed_in_to(a: model.Camera, b: model.Camera) -> Option<model.Point> {
+    if !(b.z > a.z * 1.0001) { return .None }
+    .Some(model.Point.new((a.x - b.x) / (b.z - a.z), (a.y - b.y) / (b.z - a.z)))
+}
+
+/// After `times` as much again of what brought the camera from `a` to `b`: zoomed about the same point, or moved as far.
+priv fn moved_on(a: model.Camera, b: model.Camera, times: f64) -> model.Camera {
+    let k = b.z / a.z
+    if !(k.is_finite() && k > 0.0) { return b }
+    let z = std.f64.clamp(b.z * std.f64.exp(std.f64.ln(k) * times), model.MIN_ZOOM, model.MAX_ZOOM)
+    let far = z / b.z
+    let steps = if std.f64.abs(1.0 - k) < 0.000001 { times } else { (1.0 - far) / (1.0 - k) }
+    model.Camera { x: far * b.x + (b.x - k * a.x) * steps, y: far * b.y + (b.y - k * a.y) * steps, z }
+}
+
+/// What the screen shows in a second, within reason.
+priv fn most_fps(rate: f64) -> f64 { std.f64.clamp(rate, 60.0, 240.0) }
+
+/// `fps` with a frame that took `dt` seconds. What frames take is averaged and not how many fit into a second, or a
+/// slow one would hardly count. Two that are drawn between two pictures of the screen are no faster than it.
+priv fn next_fps(fps: f32, dt: f64, most: f64) -> f32 {
+    let took = std.f64.max(dt, 1.0 / most)
+    let mean = if fps > 0.0 { 0.85 / fps.to_f64() + 0.15 * took } else { took }
+    std.f64.min(1.0 / mean, most).to_f32()
+}
+
+/// Uploads what the workers finished, a few per frame. Whether more is waiting. What was painted for a
+/// board that has gone to a back tab since is let go of.
 fn BoardView.collect_textures(mut v: BoardView, mut frames: Frames) -> bool needs { gpu.Metal, sk.Lib } {
     let uploaded: u64 = 0
     while uploaded < render.MAX_UPLOADS_PER_FRAME {
-        let .Some(done) = std.sync.Shared.with(v.links.pool, { p => p.try_recv() }) else { break }
+        let .Some(done) = std.sync.Shared.with(v.links.pool, { p => p.raster.try_recv() }) else { break }
+        if done.owner != v.serial {
+            if done.image is .Some(i) { i.free() }
+            continue
+        }
         uploaded += 1
         let (asked, taken, painted, ready) = (done.asked_ns, done.taken_ns, done.painted_ns, done.ready_ns)
         let (id, w, h) = (done.id.clone(), done.w, done.h)
@@ -140,16 +240,19 @@ fn BoardView.collect_textures(mut v: BoardView, mut frames: Frames) -> bool need
             .Detail(ticket) => v.details.finish(done.id, ticket, image)
         }
         v.stats.pending = v.stats.pending.saturating_sub(1)
-        let now = std.perf.now_ns()
-        v.stats.longest_wait_ms = std.f64.max(v.stats.longest_wait_ms, ms(now.saturating_sub(asked)))
-        if v.stats.waits.len() >= WAITS { let _ = v.stats.waits.try_remove(0) }
-        v.stats.waits.push(Wait {
-            id, w, h, queue_ms: ms(taken.saturating_sub(asked)), paint_ms: ms(painted.saturating_sub(taken)), move_ms: ms(ready.saturating_sub(painted)),
-            frame_ms: ms(now.saturating_sub(ready)),
-        })
+        v.stats.longest_wait_ms = std.f64.max(v.stats.longest_wait_ms, ms(std.perf.now_ns().saturating_sub(asked)))
+        v.note_wait(id, w, h, asked, taken, painted, ready)
     }
     v.stats.uploaded = uploaded
-    std.sync.Shared.with(v.links.pool, { p => p.has_results() })
+    std.sync.Shared.with(v.links.pool, { p => p.raster.has_results() })
+}
+
+fn BoardView.note_wait(mut v: BoardView, id: str, w: i32, h: i32, asked: u64, taken: u64, painted: u64, ready: u64) {
+    if v.stats.waits.len() >= WAITS { let _ = v.stats.waits.try_remove(0) }
+    v.stats.waits.push(Wait {
+        id: id.clone(), w, h, queue_ms: ms(taken.saturating_sub(asked)), paint_ms: ms(painted.saturating_sub(taken)), move_ms: ms(ready.saturating_sub(painted)),
+        frame_ms: ms(std.perf.now_ns().saturating_sub(ready)),
+    })
 }
 
 /// Asks the workers for the images this camera needs.
@@ -167,7 +270,7 @@ fn BoardView.request_textures(mut v: BoardView, fast: bool, device: u64) needs {
         let visible = r.x < seen.right() && r.right() > seen.x && r.y < seen.bottom() && r.bottom() > seen.y
         let page = card.viewport_or_default()
         let device_w = card.w.to_f32() * device_scale
-        let thumbnail: Option<i32> = if (try v.manager.thumbnails.get(card.id)) is .Ok(image) { .Some(image.width()) } else { .None }
+        let thumbnail: Option<i32> = if (try v.manager.thumbnails.get(card.id)) is .Ok(image) { .Some(image.width()) } else if v.gallery.tile_width(card.id) > 0 { .Some(v.gallery.tile_width(card.id)) } else { .None }
         requests.push(render.TextureRequest {
             id: card.id.clone(), picture_id: picture.id(), viewport: page,
             edge: if visible { render.texture_edge_for(device_w, page, thumbnail) } else { .None },
@@ -201,7 +304,7 @@ fn BoardView.request_textures(mut v: BoardView, fast: bool, device: u64) needs {
 
 fn BoardView.submit(mut v: BoardView, id: str, source: sk.Rect, size: (i32, i32), kind: render.RasterKind, device: u64) needs { sk.Lib } {
     if (try v.manager.pictures.get(id)) is .Ok(picture) {
-        std.sync.Shared.with(v.links.pool, { p => p.submit(id, picture, source, size, kind, device) })
+        std.sync.Shared.with(v.links.pool, { p => p.raster.submit(v.serial, id, picture, source, size, kind, device) })
         v.stats.pending += 1
     }
 }
@@ -217,10 +320,13 @@ priv fn part_on_screen(r: model.Rect, seen: model.Rect, page: [u32; 2]) -> sk.Re
     sk.Rect { x: left.to_f32(), y: top.to_f32(), w: (right - left).to_f32(), h: (bottom - top).to_f32() }
 }
 
-fn BoardView.paint(v: BoardView, mut c: gfx.Canvas, mut ui: render.Ui, fast: bool) -> Vec<render.HudHitTarget> needs { mac.Sys, sk.Lib } {
+/// `update` is what the pill of the update says, or empty.
+pub fn BoardView.paint(v: BoardView, mut c: gfx.Canvas, mut ui: render.Ui, update: str) -> Vec<render.HudHitTarget> needs { mac.Sys, sk.Lib } {
     let images: Map<str, render.Blit> = Map.new()
     let details: Map<str, render.ArtboardDetail> = Map.new()
+    let sharp: Map<str, render.SharpImage> = Map.new()
     for card in v.board.cards {
+        if card.kind is .Image && v.gallery.sharp_image(card.id) is .Some(image) { sharp.insert(card.id.clone(), image) }
         if !(card.kind is .Artboard) { continue }
         if v.textures.image(card.id) is .Some(texture) {
             images.insert(card.id.clone(), texture)
@@ -269,15 +375,30 @@ fn BoardView.paint(v: BoardView, mut c: gfx.Canvas, mut ui: render.Ui, fast: boo
         artboard_images: images,
         artboard_details: .Some(details),
         card_images: v.manager.card_images,
-        project_name: v.name,
+        tiles: .Some(v.gallery.tiles),
+        large_tiles: .Some(v.gallery.large),
+        sharp_images: .Some(sharp),
+        broken_images: .Some(v.gallery.broken),
         fps: v.fps,
+        screen_fps: most_fps(mac.refresh_rate()).to_f32(),
         status_toast: if status.is_empty() { .None } else { .Some(status) },
-        fast_camera: fast,
+        update: if update.is_empty() { .None } else { .Some(update) },
+        fast_camera: v.stats.fast_camera,
         pdf_menu_open: v.pdf_menu,
         pdf_selected_only: v.pdf_selected_only,
-        boards_menu: if v.menu is .Some(open) { .Some(open.menu) } else { .None },
     }
-    render.draw_canvas_scene(mut c, state, mut ui)
+    let targets = render.draw_canvas_scene(mut c, state, mut ui)
+    let (theme, size) = (render.Theme.for_mode(v.theme), (w.to_f32(), h.to_f32()))
+    if !v.it.guides.is_empty() { render.draw_snap_guides(mut c, mut ui, theme, v.it.camera, size, v.it.guides) }
+    if v.card_menu is .Some(open) {
+        let menu = render.CardMenu {
+            at: (open.at.x.to_f32(), open.at.y.to_f32()), selected_count: v.it.selected_cards.len(), can_copy_png: open.can_copy_png,
+            has_file: open.file.is_some(), hovered: open.hovered.clone(),
+        }
+        render.draw_card_context_menu(mut c, mut ui, theme, size, menu, mut targets)
+    }
+    if v.hovered_files > 0 { render.draw_drop_hint(mut c, mut ui, theme, size, v.hovered_files) }
+    targets
 }
 
 priv fn note_edit_of(open: CardEditor, text: str) -> render.NoteEdit from { open, text } {
@@ -287,15 +408,17 @@ priv fn note_edit_of(open: CardEditor, text: str) -> render.NoteEdit from { open
     }
 }
 
-/// When the next frame is due if nothing happens: the caret blinks, the camera settles, a message or
-/// broadcast goes away, typed text is laid out, or unpacked photos are let go.
+/// When the next frame is due if nothing happens: the caret blinks, the camera settles, the board comes to rest, a
+/// message or broadcast goes away, typed text is laid out, or unpacked photos are let go.
 pub fn BoardView.next_deadline(v: BoardView, now: u64) -> Option<u64> {
     let times: Vec<u64> = []
     if v.is_typing() { times.push(now + CARET_NS) }
     if v.camera_moved_ns is .Some(at) { times.push(at + CAMERA_SETTLE_NS) }
+    if v.fps > 0.0 { times.push(v.last_active_ns + AT_REST_NS) }
     if v.manager.preview_dirty { times.push(v.previewed_ns + PREVIEW_NS) }
     if v.toast is .Some(t) { times.push(t.since_ns + TOAST_NS) }
     if v.unpacked_ns is .Some(at) { times.push(at + UNPACKED_NS) }
+    if v.gallery.worked_ns is .Some(at) { times.push(at + UNPACKED_NS) }
     if v.broadcasts.len() > 0 {
         let latest = v.broadcasts[v.broadcasts.len() - 1].timestamp_ms
         if latest > v.dismissed_ms { times.push(now + (latest + BROADCAST_MS).saturating_sub(v.wall_ms + now / 1_000_000) * 1_000_000) }

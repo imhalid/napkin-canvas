@@ -1,0 +1,82 @@
+/// Keys and mouse events of our own, for tests. They are put on this process's queue and take the way
+/// through AppKit that real ones take, without moving the pointer or typing into another app. Moves
+/// alone go straight to the view: a window that ignores the mouse is not to hear of the real ones. On Linux
+/// they go to the queue of `next_event`, past X.
+namespace mac
+
+@derive(Copy, Eq)
+pub enum PostedMouse { Moved, Down, Up, Dragged }
+
+/// `kind` is `EVENT_KEY_DOWN`, `EVENT_KEY_UP` or `EVENT_FLAGS_CHANGED`, `flags` what `NSEvent` has.
+pub fn post_key_event(kind: u64, flags: u64, key: u32, characters: str, ignoring: str) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let Some(window) = the_window() else { return }
+        let pool = Kit.pool_push()
+        let e = Kit.key_event(
+            Kit.ns_event(),
+            sel(c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+            kind, Point { x: 0.0, y: 0.0 }, flags, Real { it: uptime() }, Kit.i64_of(window, sel(c"windowNumber")), .None, ns(characters), ns(ignoring),
+            false, key.to_u16(),
+        )
+        Kit.send_obj_bool(the_app(), sel(c"postEvent:atStart:"), e, false)
+        Kit.pool_pop(pool)
+    }
+}
+
+/// Presses or lets go of the key with this code. `characters` is what it types.
+pub fn post_key(key: u32, held: ModifiersState, pressed: bool, characters: str, ignoring: str) needs { Sys } {
+    if std.os.target() is .Linux {
+        let bits = post_held(held)
+        let typed = "$characters\0$ignoring\0$ignoring\0"
+        return Win.push(Said { kind: 16, a: key, b: bits, c: if pressed { 5 } else { 4 } }, std.bytes.of_str(typed), typed.len())
+    }
+    let flags: u64 = 0
+    if held.shift { flags |= FLAG_SHIFT }
+    if held.control { flags |= FLAG_CONTROL }
+    if held.alt { flags |= FLAG_OPTION }
+    if held.meta { flags |= FLAG_COMMAND }
+    post_key_event(if pressed { EVENT_KEY_DOWN } else { EVENT_KEY_UP }, flags, key, characters, ignoring)
+}
+
+/// Says which modifiers are down, as a change of them does before the next key or click. Returns their bits.
+priv fn post_held(held: ModifiersState) -> u32 needs { Sys } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let bits: u32 = 0
+    if held.shift { bits |= 1 }
+    if held.control { bits |= 2 }
+    if held.alt { bits |= 4 }
+    if held.meta { bits |= 8 }
+    Win.push(Said { kind: 17, a: bits }, [], 0)
+    bits
+}
+
+/// `x` and `y` count from the top left of the window.
+pub fn post_mouse(what: PostedMouse, right: bool, x: f64, y: f64, clicks: i64) needs { Sys } {
+    if std.os.target() is .Linux {
+        let _ = post_held(ModifiersState.from_bits(0))
+        let said = Said { kind: if what == .Moved || what == .Dragged { 10 } else { 13 }, a: if right { 1 } else { 0 }, c: if what == .Down { 1 } else { 0 }, x, y }
+        return Win.push(said, [], 0)
+    }
+    if std.os.target() is .MacOs {
+        let Some(window) = the_window() else { return }
+        let Some(view) = with_shell({ s => s.view }) else { return }
+        let kind: u64 = match what {
+            .Moved => 5
+            .Down => if right { 3 } else { 1 }
+            .Up => if right { 4 } else { 2 }
+            .Dragged => if right { 7 } else { 6 }
+        }
+        let pressure: f32 = if what == .Down { 1.0 } else { 0.0 }
+        let pool = Kit.pool_push()
+        let e = Kit.mouse_event(
+            Kit.ns_event(),
+            sel(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            kind, Point { x, y: Kit.rect_of(view, sel(c"frame")).size.height - y }, 0, Real { it: uptime() }, Kit.i64_of(window, sel(c"windowNumber")),
+            .None, 0, clicks, Real32 { it: pressure },
+        )
+        if what == .Moved { Kit.send_obj(view, sel(c"mouseMoved:"), e) } else { Kit.send_obj_bool(the_app(), sel(c"postEvent:atStart:"), e, false) }
+        Kit.pool_pop(pool)
+    }
+}
+
+priv fn uptime() -> f64 needs { Sys } { Kit.real_of(Kit.get(Kit.ns_process_info(), sel(c"processInfo")), sel(c"systemUptime")).it }

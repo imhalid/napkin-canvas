@@ -173,7 +173,7 @@ priv fn ink_of(cx: Cx, from: u64, to: u64) -> layout.Rect {
             .Decor => r = if step.id == 0 { EVERYWHERE } else { box_ink(cx, step.id, box_of(cx, step.id).border) }
             .Outline => {
                 let st = css_of(cx, step.id)
-                r = inflate(box_of(cx, step.id).border, st.outline.width + std.f32.max(0.0, st.outline_offset) + 1.0)
+                r = inflate(box_of(cx, step.id).border, css.outline_width(st) + std.f32.max(0.0, st.outline_offset) + 1.0)
             }
             .Grip => r = box_of(cx, step.id).border
             .Rules => r = inflate(box_of(cx, step.id).border, 40.0)

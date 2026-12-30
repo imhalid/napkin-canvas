@@ -2,11 +2,15 @@
 
 `napkin open DIR`, or a click on the home screen, shows the artboards of a folder as cards, in the order of their file names. The app watches the folder. When any editor or agent saves a file, its artboard is drawn again.
 
+The keys are written as on a Mac. On Linux `Cmd` is `Ctrl` and `Option` is `Alt`, `Ctrl+Backspace` and `Ctrl` with an arrow go by words, and `Ctrl+Q` ends the app.
+
 - [Where your boards are](#where-your-boards-are)
+- [Tabs](#tabs)
 - [Artboard files](#artboard-files)
 - [Moving around](#moving-around)
 - [Tools](#tools)
 - [Notes on slides, in the browser](#notes-on-slides-in-the-browser)
+- [Arranging cards](#arranging-cards)
 - [Editing an artboard](#editing-an-artboard)
 - [When a save fails](#when-a-save-fails)
 
@@ -14,17 +18,35 @@
 
 A board is saved where its artboards are. The folder you opened holds the `.html` files. A hidden folder in it, `.canvas-data`, holds the board: where each card is, notes, drawings, pictures. If you move or copy the folder, the whole board goes with it.
 
+In `.canvas-data/thumbs` the app keeps small previews of the pictures and artboards on the board, so that a large board does not have to read every file again when it opens. The app removes old previews by itself. You can delete the folder at any time: the previews are made again.
+
 The app remembers every folder you open:
 
-- **On the home screen**, which is what the app and `napkin open` start with, every board is a card with a picture of its first artboards, its folder, and when you last opened it. Click a card or press `Enter` to open it, move with the arrow keys, or type to search by name. **New board…** (`Cmd+N`) makes a folder in `~/Napkin`, or where you choose, and opens it. **Open folder…** (`Cmd+O`) opens a folder you already have. You can also drop a folder on the app's icon in the Dock, or use **Open With** in Finder.
+- **On the home screen**, which is what the app and `napkin open` start with, every board is a card with a picture of its first artboards, its folder, and when you last opened it. Click a card or press `Enter` to open it, move with the arrow keys, or type to search by name. **New board…** (`Cmd+N`) makes a folder in `~/Napkin`, or where you choose, and opens it. **Open folder…** (`Cmd+O`) opens a folder you already have. You can also drop a folder on this screen or on the app's icon in the Dock, or use **Open With** in Finder.
 - **The `⋯` on a card** has **Open in a new window** (also `Cmd` and click, or `Cmd+Enter`), **Show in Finder**, **Copy path** and **Remove from the list**. Removing never deletes files. A board whose folder was moved or deleted stays on the list, marked as gone, until you remove it.
-- **On a board**, `Cmd+O` goes back to the home screen. The board and its server stay open behind it until you open another board, and `Esc` returns to it. A click on the board's name at the top left opens a menu with **All boards**, the folder of this board, and your other boards. A board you click there opens in a window of its own.
+- **On a board**, `+` beside the tabs, `Cmd+T` or `Cmd+O` opens a short list over the board. Type to search and press `Enter`: the board opens in a new tab, or its tab comes to the front if it is open already. **All boards** there leads to the home screen. Your tabs stay, and a click on one, or `Cmd+W`, goes back.
 - **In the browser**, **Delete board** is in the menu of a board on the home screen (`⋯`, or a right click), and **Delete this board** in the menu on the board's name. The board moves to the trash of the server, with its files, and **Restore** under the boards brings it back. The trash is `trash` in the server's data folder; nothing empties it by itself. The main board of the server cannot be deleted.
 - **In a terminal**, `napkin boards` prints the same list, and `napkin open NAME` opens a board by the name of its folder. Boards that are older than the list are found with `napkin boards --scan`.
 
-The list is one small file, `~/.napkin/boards.json`. The pictures on the home screen are next to it, in `~/.napkin/previews`. `NAPKIN_HOME` moves both.
+The list is one small file, `~/.napkin/boards.json`. Next to it are your open tabs, in `tabs.json`, and the pictures on the home screen, in `previews`. `NAPKIN_HOME` moves them all.
 
-Boards you open one after another in the same window share its port, so a connected agent works on the board that is open. Another window runs its own server on a free port, and the first one keeps `4318`. The menu under the board's name shows the address.
+## Tabs
+
+Every board you open is a tab. A board in the back stays open: it watches its folder, saves, and answers its agents. A green dot on a tab says that an agent is working there.
+
+| Input | What it does |
+|---|---|
+| `Cmd+T`, `Cmd+O` or `+` | Open a board |
+| `Ctrl+Tab` and `Ctrl+Shift+Tab`, or `Cmd+Shift+]` and `Cmd+Shift+[` | Next and previous tab |
+| `Cmd+1` to `Cmd+8`, and `Cmd+9` | That tab, and the last one |
+| `Cmd+W`, the `×` on a tab, or a middle click on it | Close the tab. Your work is saved |
+| `Cmd+Shift+T` | Open the tab you closed last, where it was |
+| Drag a tab | Change the order |
+| Click the tab in front, or right-click any tab | Menu: show the folder, copy its path, copy the address for agents, open in a new window, close |
+
+The app opens with the tabs you had. `napkin open DIR` opens that folder alone.
+
+**Windows, ports and agents.** A window runs one server on one port for all its tabs. The first window has port `4318`, another one takes a free port. An agent works on the board that was in front at its first call, and stays there whatever tab you look at. To send it to another board, name the board in its chat, or paste the address from the menu of the tab. If you close the tab of an agent, it is told so, and it can go on when the board is open again.
 
 ## Artboard files
 
@@ -44,6 +66,8 @@ Artboards are drawn, never executed: no JavaScript runs, and nothing is loaded f
 | `Shift+2` | Show the selection |
 | `Shift+0` or `Cmd+0` | Zoom to 100% |
 | `Cmd+=` and `Cmd+-` | Zoom in and out |
+
+The badge at the top right shows the frames per second while something moves. At rest it says **Idle**: then nothing is drawn.
 
 ## Tools
 
@@ -65,6 +89,7 @@ Artboards are drawn, never executed: no JavaScript runs, and nothing is loaded f
 | Shortcut | What it does |
 |---|---|
 | `Cmd+Z` and `Cmd+Shift+Z` | Undo and redo |
+| `Cmd+V` | Paste copied cards, a picture, or picture files copied in Finder (PNG, JPEG, WebP, GIF, BMP, SVG, HEIC, AVIF, TIFF, up to 50 MB each). They land at the pointer, and the files go into `images` in the board's folder, where your pages can use them, all but HEIC, AVIF and TIFF, which [only cards show](DIFFERENCES.md#compared-with-chrome). Undo removes the card and keeps the file |
 | `Cmd+A` | Select every card |
 | `Cmd+E` | Export the deck as a PDF ([modes](CLI.md#pdf-export)) |
 | `Cmd+Shift+L` | Change between light and dark |
@@ -93,6 +118,27 @@ Each note is a number on the slide, and the first one on `1A` is called `1A-1`, 
 On a phone **Annotate** is above the tool bar. A tap on a slide that is too small to hit anything on goes closer first.
 
 The tool is in the browser only. In the Mac app the same notes are cards beside the slide, each with a dot on its element, and `M` in an artboard you edit makes one.
+
+## Arranging cards
+
+| Input | What it does |
+|---|---|
+| Drag a card, or drag its handles | Moves or resizes it. It snaps to the edges and middles of other cards, and to the same gap as between two others. Lines show where |
+| `Shift` while you move | Keep to one direction, across or down |
+| `Shift` while you resize | Keep the proportions. Artboards, pictures and text always keep them |
+| `Cmd` while you drag | No snapping |
+| `Option` and drag | Drag copies off the selected cards. `Esc` takes them away again |
+| `←` `↑` `→` `↓` | Move the selected cards by 1, with `Shift` by 10 |
+| `]` and `[` | Bring the selected cards to the front, or send them to the back |
+| `Cmd+C`, `Cmd+X`, `Cmd+V` | Copy, cut and paste cards, on this board or another one. They land at the pointer |
+| `Cmd+D` | Duplicate the selected cards |
+| `Cmd+Shift+C` | Copy the selected artboard or picture as a PNG, an artboard at twice its size |
+| Right-click a card, or `Ctrl` and click | Menu: duplicate, copy, copy as PNG, bring to front, send to back, tidy up, align left or top, show in Finder, copy the file path, delete. With several cards selected it is for all of them |
+| Drag files from Finder onto the board | Pictures and `.html` files become cards where you drop them |
+
+**A copy of an artboard is a file of its own**, such as `cover-copy.html` beside `cover.html`, so a change to one leaves the other alone. Undo removes the card and keeps the file.
+
+**Files from elsewhere are copied into the board's folder**: pictures into `images`, artboards beside your others. This is so for files you drop, and for cards you paste on another board. Style sheets and pictures that such an artboard links to do not come along; a message names one that is missing. An `.html` file that is in the board's folder already stays where it is.
 
 ## Editing an artboard
 

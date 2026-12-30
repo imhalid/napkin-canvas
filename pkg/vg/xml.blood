@@ -8,9 +8,22 @@ struct Binding {
     /// The element it was declared on.
     depth: u64
 }
-struct Entity {
-    name: str
-    value: str
+/// What a document type declares. Entities may hold others, which grows beyond any file, so there is an end to it.
+struct Entities {
+    values: Map<str, str> = Map.new()
+    /// Bytes they may still put into the document.
+    left: u64 = 1_000_000
+}
+priv fn Entities.take(mut e: Entities, name: str) -> Option<str> {
+    let .Some(value) = e.values.lookup(name) else { return .None }
+    // Empty ones take time too.
+    let cost = value.len() + 16
+    if cost > e.left {
+        e.left = 0
+        return .Some("")
+    }
+    e.left -= cost
+    .Some(value)
 }
 
 const SVG_NS: str = "http://www.w3.org/2000/svg"
@@ -25,7 +38,7 @@ priv fn name_end(b: [u8], from: u64) -> u64 {
 priv fn find_at(s: str, what: str, from: u64) -> u64 { s.find_from(what, from) ?? s.len() }
 
 /// Text with its references replaced. Entities of the document may hold more of them.
-priv fn unescape(raw: str, entities: Vec<Entity>, depth: u32) -> str {
+priv fn unescape(raw: str, mut entities: Entities, depth: u32) -> str {
     if !raw.contains("&") { return raw.clone() }
     let b: [u8] = raw
     let out = std.bytes.Bytes.with_capacity(b.len())
@@ -55,15 +68,10 @@ priv fn unescape(raw: str, entities: Vec<Entity>, depth: u32) -> str {
             _ => {
                 if name.starts_with("#") {
                     known = push_reference(name, mut out)
+                } else if depth < 8 && entities.take(name) is .Some(value) {
+                    out.push_str(unescape(value, mut entities, depth + 1))
                 } else {
                     known = false
-                    for e in entities {
-                        if e.name == name && depth < 8 {
-                            out.push_str(unescape(e.value, entities, depth + 1))
-                            known = true
-                            break
-                        }
-                    }
                 }
             }
         }
@@ -112,7 +120,7 @@ priv fn push_char(mut out: std.bytes.Bytes, v: u32) {
 }
 
 /// `<!ENTITY name "value">` declarations of a document type.
-priv fn read_entities(text: str, mut out: Vec<Entity>) {
+priv fn read_entities(text: str, mut out: Map<str, str>) {
     let b: [u8] = text
     let at = find_at(text, "<!ENTITY", 0)
     while at < b.len() {
@@ -122,7 +130,7 @@ priv fn read_entities(text: str, mut out: Vec<Entity>) {
         if to > from && q < b.len() && (b[q] == '"' || b[q] == '\'') {
             let end = q + 1
             while end < b.len() && b[end] != b[q] { end += 1 }
-            out.push(Entity { name: text[from..to].clone(), value: text[q + 1..end].clone() })
+            if !out.contains(text[from..to]) { out.insert(text[from..to].clone(), text[q + 1..end].clone()) }
             at = end
         }
         at = find_at(text, "<!ENTITY", at + 1)
@@ -170,20 +178,70 @@ priv fn add_text(mut t: dom.Tree, parent: u32, move text: str, start: u64, end: 
 /// The tree of an `.svg` file.
 pub fn parse(src: str) -> dom.Tree { parse_xml(src) }
 priv fn parse_xml(src: str) -> dom.Tree {
-    let t = dom.Tree.new()
+    let r = Reader { t: dom.Tree.new() }
+    read_into(mut r, src, .None, 0)
+    for id in r.open_tags {
+        if id != 0 { r.t.nodes[id.to_u64()].end = src.len() }
+    }
+    r.t
+}
+
+struct Reader {
+    t: dom.Tree
+    entities: Entities = Entities {}
+    names: Vec<Binding> = []
+    open_tags: Vec<u32> = [0]
+    raw_tags: Vec<str> = [""]
+}
+
+/// Text up to the next tag. Entities that hold elements put them here.
+priv fn read_text(mut r: Reader, src: str, from: u64, end: u64, spot: Option<u64>, depth: u32) {
     let b: [u8] = src
-    let entities: Vec<Entity> = []
-    let names: Vec<Binding> = []
-    let open_tags: Vec<u32> = [0]
-    let raw_tags: Vec<str> = [""]
+    let at = from
+    let i = from
+    while i < end && depth < 8 && !r.entities.values.is_empty() {
+        if b[i] != '&' {
+            i += 1
+            continue
+        }
+        let stop = i + 1
+        while stop < end && b[stop] != ';' && b[stop] != '&' && stop - i < 64 { stop += 1 }
+        let marked = false
+        if stop < end && b[stop] == ';' {
+            if r.entities.values.lookup(src[i + 1..stop]) is .Some(value) { marked = value.contains("<") }
+        }
+        if marked && r.entities.take(src[i + 1..stop]) is .Some(value) {
+            put_text(mut r, src, at, i, spot)
+            let open = r.open_tags.len()
+            read_into(mut r, value, .Some(spot ?? i), depth + 1)
+            // It closes what it opens.
+            r.open_tags.truncate(open)
+            r.raw_tags.truncate(open)
+            r.names.retain { n => n.depth < open }
+            at = stop + 1
+        }
+        i = stop
+    }
+    put_text(mut r, src, at, end, spot)
+}
+priv fn put_text(mut r: Reader, src: str, from: u64, end: u64, spot: Option<u64>) {
+    if end <= from { return }
+    let text = unescape(src[from..end].clone(), mut r.entities, 0)
+    add_text(mut r.t, parent_in(r), move text, spot ?? from, spot ?? end)
+}
+/// No deeper than `dom` nests HTML: drawing walks the tree by recursion.
+priv fn parent_in(r: Reader) -> u32 { r.open_tags[std.num.min(r.open_tags.len() - 1, 512)] }
+
+/// Reads `src` into the element that is open. `spot` is where the document has it when it is the value of an entity.
+priv fn read_into(mut r: Reader, src: str, spot: Option<u64>, nested: u32) {
+    let b: [u8] = src
     let at: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
     while at < b.len() {
-        let depth = open_tags.len()
-        // No deeper than `dom` nests HTML: drawing walks the tree by recursion.
-        let parent = open_tags[std.num.min(depth - 1, 512)]
+        let depth = r.open_tags.len()
+        let parent = parent_in(r)
         if b[at] != '<' {
             let end = find_at(src, "<", at)
-            add_text(mut t, parent, unescape(src[at..end].clone(), entities, 0), at, end)
+            read_text(mut r, src, at, end, spot, nested)
             at = end
             continue
         }
@@ -195,7 +253,7 @@ priv fn parse_xml(src: str) -> dom.Tree {
         if rest.starts_with("<![CDATA[") {
             let end = find_at(src, "]]>", at + 9)
             let inner: str = src[at + 9..end].clone()
-            add_text(mut t, parent, move inner, at, end)
+            add_text(mut r.t, parent, move inner, spot ?? at, spot ?? end)
             at = std.num.min(end + 3, b.len())
             continue
         }
@@ -205,7 +263,7 @@ priv fn parse_xml(src: str) -> dom.Tree {
         }
         if rest.starts_with("<!") {
             let end = doctype_end(b, at)
-            read_entities(src[at..end], mut entities)
+            read_entities(src[at..end], mut r.entities.values)
             at = end
             continue
         }
@@ -216,11 +274,11 @@ priv fn parse_xml(src: str) -> dom.Tree {
             let i = depth
             while i > 1 {
                 i -= 1
-                if raw_tags[i] == name {
-                    for j in i..depth { t.nodes[open_tags[j].to_u64()].end = close }
-                    open_tags.truncate(i)
-                    raw_tags.truncate(i)
-                    names.retain { n => n.depth < i }
+                if r.raw_tags[i] == name {
+                    for j in i..depth { r.t.nodes[r.open_tags[j].to_u64()].end = spot ?? close }
+                    r.open_tags.truncate(i)
+                    r.raw_tags.truncate(i)
+                    r.names.retain { n => n.depth < i }
                     break
                 }
             }
@@ -231,7 +289,7 @@ priv fn parse_xml(src: str) -> dom.Tree {
         let start = at
         let end = name_end(b, at + 1)
         if end == at + 1 {
-            add_text(mut t, parent, "<", at, at + 1)
+            add_text(mut r.t, parent, "<", spot ?? at, spot ?? at + 1)
             at += 1
             continue
         }
@@ -269,19 +327,19 @@ priv fn parse_xml(src: str) -> dom.Tree {
                 if at < b.len() && (b[at] == '"' || b[at] == '\'') {
                     let q = at + 1
                     while q < b.len() && b[q] != b[at] { q += 1 }
-                    value = unescape(src[at + 1..q].clone(), entities, 0)
+                    value = unescape(src[at + 1..q].clone(), mut r.entities, 0)
                     at = std.num.min(q + 1, b.len())
                 } else {
                     let q = at
                     while q < b.len() && !is_ws(b[q]) && b[q] != '>' { q += 1 }
-                    value = unescape(src[at..q].clone(), entities, 0)
+                    value = unescape(src[at..q].clone(), mut r.entities, 0)
                     at = q
                 }
             }
             if name == "xmlns" {
-                names.push(Binding { prefix: "", uri: value.clone(), depth })
+                r.names.push(Binding { prefix: "", uri: value.clone(), depth })
             } else if name.starts_with("xmlns:") {
-                names.push(Binding { prefix: name[6..].clone(), uri: value.clone(), depth })
+                r.names.push(Binding { prefix: name[6..].clone(), uri: value.clone(), depth })
             }
             raw.push(dom.Attr { name, value })
         }
@@ -289,7 +347,7 @@ priv fn parse_xml(src: str) -> dom.Tree {
         let prefix: str = if colon < full.len() { full[0..colon].clone() } else { "" }
         let local: str = if colon < full.len() { full[colon + 1..].clone() } else { full.clone() }
         // A file without any namespace is taken to be SVG.
-        let uri: str = match uri_of(names, prefix) {
+        let uri: str = match uri_of(r.names, prefix) {
             .Some(u) => u.to_owned()
             .None => if prefix.is_empty() { SVG_NS } else { prefix.clone() }
         }
@@ -297,23 +355,19 @@ priv fn parse_xml(src: str) -> dom.Tree {
         n.tag = if uri == SVG_NS || uri == HTML_NS { local } else { full.clone() }
         for a in raw {
             let k = a.name.find(":") ?? a.name.len()
-            let own: str = if k < a.name.len() && uri_of(names, a.name[0..k]) is .Some(u) && u == XLINK_NS { "xlink:${a.name[k + 1..]}" } else { a.name.clone() }
+            let own: str = if k < a.name.len() && uri_of(r.names, a.name[0..k]) is .Some(u) && u == XLINK_NS { "xlink:${a.name[k + 1..]}" } else { a.name.clone() }
             n.attrs.push(dom.Attr { name: own, value: a.value.clone() })
         }
-        n.start = start
-        n.open_end = at
-        n.end = at
-        let id = t.add(move n)
-        t.append_child(parent, id)
+        n.start = spot ?? start
+        n.open_end = spot ?? at
+        n.end = spot ?? at
+        let id = r.t.add(move n)
+        r.t.append_child(parent, id)
         if empty {
-            names.retain { m => m.depth < depth }
+            r.names.retain { m => m.depth < depth }
         } else {
-            open_tags.push(id)
-            raw_tags.push(full)
+            r.open_tags.push(id)
+            r.raw_tags.push(full)
         }
     }
-    for id in open_tags {
-        if id != 0 { t.nodes[id.to_u64()].end = b.len() }
-    }
-    t
 }

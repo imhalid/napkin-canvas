@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<defs><clipPath id="c"><path d="M0 60h200v12h-200z"/></clipPath></defs>
+<g font-family="Times" font-size="28">
+<text x="10" y="35">one <tspan opacity=".3">two <tspan fill="red" stroke="black">three</tspan></tspan> four</text>
+<text x="10" y="80">one <tspan clip-path="url(#c)">clipped</tspan> four</text>
+<text x="10" y="120">in <tspan fill="teal">colour</tspan> <tspan opacity="0">none</tspan> on</text>
+<text x="10" y="190">x<tspan style="opacity: .5" text-decoration="underline">under</tspan>x</text>
+</g>
+</svg>

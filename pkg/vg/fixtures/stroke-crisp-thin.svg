@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<g shape-rendering="crispEdges" fill="none" stroke="navy">
+<rect x="10.3" y="10.3" width="40" height="30" stroke-width=".3"/><rect x="60" y="10" width="40" height="30" stroke-width=".6"/><rect x="110" y="10" width="40" height="30"/>
+<path d="M10 60.2h140M10 70.5h140M10.4 80v30M30 80v30M40 80l40 30" stroke-width=".5"/>
+<circle cx="120" cy="95" r="15" stroke-width=".7"/>
+<g transform="translate(10 130) scale(.25)"><path d="M0 0h560M0 40h560M0 80h560M0 0v200M280 0v200M560 0v200"/><path d="M0 200l140-90 140 60 280-150" stroke="crimson" stroke-width="6"/></g>
+</g>
+</svg>

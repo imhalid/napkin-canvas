@@ -19,7 +19,7 @@ def shoot(folder, cells):
     rows = (len(cells) + cols - 1) // cols
     subprocess.run([sys.executable, root / "tools/chrome_ref.py", page, "-W", "2000", "-H", str(rows * 200),
                     "--png", tmp / "sheet.png"], check=True)
-    subprocess.run(["blood", "test", "pkg/vg", "-k", "cut the reference sheet"], check=True, cwd=root,
+    subprocess.run(["blood", "test", "pkg/vg", "-k", "cut the reference sheet", "--timeout=vg.cut the reference sheet=300"], check=True, cwd=root,
                    env={**os.environ, "BLOOD_DEV_JIT": "0", "VG_CUT": str(tmp / "sheet.png"), "VG_CUT_TO": str(folder)})
 
 

@@ -167,7 +167,7 @@ priv fn supports_fn(mut d: Db) -> Tri {
         .FontTech => {
             let t = peek(d)
             d.at += 1
-            tri(t.kind == .Ident && done(d) && (t.word is .Variations | .FeaturesOpentype | .FeaturesAat | .ColorColrv0 | .ColorColrv1 | .ColorSbix | .ColorCbdt | .Palettes))
+            tri(t.kind == .Ident && done(d) && is_font_tech(t.word))
         }
         .FontFormat => {
             let t = peek(d)
@@ -186,6 +186,8 @@ priv struct Fact {
     v: f32
     kind: CT
 }
+
+priv fn is_font_tech(w: W) -> bool { w is .Variations | .FeaturesOpentype | .FeaturesAat | .ColorColrv0 | .ColorColrv1 | .ColorSbix | .ColorCbdt | .Palettes }
 
 /// A length, number, ratio or resolution as one number.
 priv fn media_value(mut d: Db) -> Fact fails { Bad } {

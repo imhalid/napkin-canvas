@@ -1,0 +1,62 @@
+namespace app
+
+test "the rate of frames is no higher than what the screen shows" {
+    assert most_fps(0.0) == 60.0 && most_fps(120.0) == 120.0 && most_fps(1000.0) == 240.0
+    // In pairs, one right after the other: 0.1 and 16.5 ms.
+    let fps: f32 = 0.0
+    for i in 0..200u64 {
+        fps = next_fps(fps, if i % 2 == 0 { 0.0001 } else { 0.0165 }, 120.0)
+        assert fps > 0.0 && fps <= 120.0
+    }
+    assert fps > 70.0 && fps < 90.0
+    // The window has gone to a slower screen.
+    assert next_fps(120.0, 0.0083, 60.0) <= 60.0
+    // One slow frame among fast ones shows.
+    assert next_fps(120.0, 0.05, 120.0) < 75.0
+}
+
+test "frames count while something moves, and the board says once that it is at rest" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let running = server_in(canonical(temp.path()), "rate", false)?
+        defer running.close()
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("rate", model.Board {})? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let now: u64 = 1_000_000_000_000
+
+        let _ = v.advance(now, 120.0)
+        assert v.fps == 0.0 && v.next_deadline(now).is_none()
+        for _ in 0..30 {
+            v.camera_moved_ns = .Some(now + 1_000_000)
+            now += 8_333_333
+            let _ = v.advance(now, 120.0)
+        }
+        assert v.fps > 119.0 && v.fps <= 120.0
+
+        // A frame that is drawn for something else does not count, however late it is.
+        let moved = now
+        now += 200_000_000
+        let _ = v.advance(now, 120.0)
+        assert v.fps > 119.0 && v.next_deadline(now) == .Some(moved + AT_REST_NS)
+        now = moved + AT_REST_NS
+        let _ = v.advance(now, 120.0)
+        assert v.fps == 0.0 && v.next_deadline(now).is_none()
+
+        // The first frame after a rest says how long the rest was, the next one how fast they are.
+        v.dragged_ns = now + 4_999_000_000
+        now += 5_000_000_000
+        let _ = v.advance(now, 120.0)
+        assert v.fps == 0.0 && v.next_deadline(now).is_none()
+        v.dragged_ns = now + 1_000_000
+        now += 16_666_667
+        let _ = v.advance(now, 120.0)
+        assert v.fps > 59.9 && v.fps < 60.1
+
+        // A fling moves the board without the pointer.
+        v.it.velocity = pt(50.0, 0.0)
+        now += 8_333_333
+        assert v.advance(now, 120.0) && v.fps > 60.1 && v.last_active_ns == now
+    }
+}

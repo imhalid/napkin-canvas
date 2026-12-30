@@ -162,6 +162,8 @@ pub struct Layout {
     shards: Vec<Shard> = []
     /// The content of each `<foreignObject>` of the `<svg>`s, by `dom` id: see `compute_part`.
     parts: Map<u32, Layout> = Map.new()
+    /// Outlines that were lacking in `css.Styles.outlines`: with them it comes out differently.
+    asks: Vec<css.Outline> = []
     /// This is such a part: box 0 is the `<foreignObject>`, at 0, 0, and there is no page around it.
     part: bool = false
     /// Extent of the whole document.

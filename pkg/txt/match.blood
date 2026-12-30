@@ -612,6 +612,17 @@ priv fn in_web_range(f: Fonts, web: u32, cp: u32) -> bool {
     false
 }
 
+/// Whether no font of the list before `inst` is for any letter, digit or sign of ASCII. Such a font can lack the space.
+priv fn first_for_letters(f: Fonts, set: u32, inst: u32) -> bool {
+    for k in f.cache.sets[set.to_u64()].insts {
+        if k == inst { return true }
+        let web = f.cache.insts[k.to_u64()].web
+        if web == NONE || f.web[web.to_u64()].rule.ranges.is_empty() { return false }
+        for r in f.web[web.to_u64()].rule.ranges { if r.0 < 0x7f && r.1 > 0x20 { return false } }
+    }
+    true
+}
+
 /// The instance that measures an empty line and draws most characters: the first in the list that
 /// has a space.
 priv fn primary(mut f: Fonts, set: u32) -> u32 needs { sk.Lib } {

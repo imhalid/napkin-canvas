@@ -973,7 +973,7 @@ priv fn float_here(mut e: Eng, s: css.Styles, c: u64, sp: Space, cw: f32, child_
     }
     e.boxes[c].border.x = x - sp.bx + e.boxes[c].margin_w[3]
     e.boxes[c].border.y = y - sp.by + e.boxes[c].margin_w[0] + e.nd[c].cap_top
-    if float_outline(e, s, c, o.w, o.h, cw) is .Some(line) {
+    if float_outline(mut e, s, c, o.w, o.h, cw) is .Some(line) {
         let dx = e.boxes[c].margin_w[3]
         let dy = e.boxes[c].margin_w[0] + e.nd[c].cap_top
         for k in 0..line.len() { line[k] = [line[k][0] + dx, line[k][1] + dy, line[k][2] + dx, line[k][3] + dy] }

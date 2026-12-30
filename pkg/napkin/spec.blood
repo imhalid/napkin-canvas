@@ -280,6 +280,7 @@ fn api_command() -> Command {
         positional("body", "JSON", "JSON object body: inline, `-` for stdin, or `@file.json` [default: {}]", .Text, false),
         Arg { env: "NAPKIN_URL", default: .Some(DEFAULT_URL), ..option("url", "URL", "Canvas server", .Text) },
         Arg { env: "NAPKIN_PROJECT", default: .Some("default"), ..project },
+        Arg { env: "NAPKIN_BOARD", ..option("board", "BOARD", "Open board to call, by name, folder or id (see boards.list) [default: the one in front]", .Text) },
         Arg { env: "NAPKIN_AGENT", ..agent },
         Arg { env: "NAPKIN_TOKEN", ..option("token", "TOKEN", TOKEN_HELP, .Text) },
         flag("fields", "Print the JSON fields OP takes and exit, without calling the server"),
@@ -294,6 +295,12 @@ fn bench_command() -> Command {
         Arg { default: .Some("20"), ..slides },
         Arg { default: .Some("240"), ..option("frames", "FRAMES", "Frames in the camera pan/zoom sweep", .Whole) },
         flag("json", "Print the results as JSON"),
+    ])
+}
+
+fn update_command() -> Command {
+    command("update", "UpdateArgs", "Update the app to the newest release", [
+        flag("check", "Only say whether there is a newer version"),
     ])
 }
 
@@ -328,6 +335,7 @@ pub fn program() -> Command {
             patch_command(),
             api_command(),
             bench_command(),
+            update_command(),
             help_command(),
         ],
         ..root

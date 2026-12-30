@@ -24,13 +24,18 @@ priv fn varr(move items: Vec<std.json.Value>) -> std.json.Value {
 }
 
 priv fn vobj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    sorted(ordered_object(move pairs))
+}
+
+/// When the keys are already sorted and unique, keep the values in place, including large images.
+priv fn ordered_object(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
     let keys = std.buf.new<str>()
     let values = std.buf.new<std.json.Value>()
-    for pair in pairs {
-        keys.push(pair.0.clone())
-        values.push(pair.1.clone())
+    for (key, value) in move pairs {
+        keys.push(move key)
+        values.push(move value)
     }
-    sorted(.Object { keys: move keys, values: move values })
+    .Object { keys: move keys, values: move values }
 }
 
 /// `v` with every object's keys in byte order and the last of any duplicate kept.

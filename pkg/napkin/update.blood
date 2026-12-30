@@ -1,0 +1,24 @@
+/// `napkin update`: puts the newest release in the place of the installed app.
+namespace napkin
+
+/// Whether Ctrl+C was pressed since this was last asked.
+fn is_interrupted(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { (std.sys.Signals.try_recv(signals) ?? .None).is_some() }
+
+fn run_update(args: UpdateArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio }
+    fails { Failure }
+{
+    // Listened for, so that a download that is stopped is cleared away.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail failure("cannot listen for Ctrl+C: ${reason(e)}") }
+    defer signals.close() ?? ()
+    try {
+        let .Some(release) = app.newer_release({ => !is_interrupted(signals) })? else { return println("Napkin Canvas $VERSION is up to date") }
+        if args.check { return println("Update available: ${release.version} (current: $VERSION)") }
+        note("Downloading Napkin Canvas ${release.version}…")
+        let done = app.install_release(release, app.running_app(), { => !is_interrupted(signals) })?
+        println("Updated Napkin Canvas to ${release.version}")
+        note("The app is ${done.app}")
+        if done.in_use { println("Quit and reopen the app to use the new version") }
+        if done.not_linked is .Some(why) { note(why) }
+    } catch { e => fail failure(e.why) }
+}

@@ -50,7 +50,7 @@ pub fn Loader.run(l: Loader, previews: Option<Previews>, notify: || -> ()) needs
     let tidied = false
     loop {
         let idle = look.is_empty() && load.is_empty() && check.is_empty()
-        match l.asks.recv_timeout(if idle { std.u64.MAX } else { 0 }) {
+        match (if idle { next_of(l.asks) } else { l.asks.recv_timeout(0) }) {
             .Ok(.Look(records)) => {
                 if !tidied && previews is .Some(p) { p.tidy(records) }
                 tidied = true

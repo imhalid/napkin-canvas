@@ -189,6 +189,10 @@ fn ArtboardDoc.relayout(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib } {
     if d.layout.find_live(mut d.styles, d.viewport[0].to_f32(), d.viewport[1].to_f32()) {
         d.layout = layout.compute(d.tree, d.styles, mut e.fonts, d.natural, d.viewport[0].to_f32(), d.viewport[1].to_f32())
     }
+    for _ in 0..2 {
+        if d.layout.asks.is_empty() || !d.outline_floats(mut e) { break }
+        d.layout = layout.compute(d.tree, d.styles, mut e.fonts, d.natural, d.viewport[0].to_f32(), d.viewport[1].to_f32())
+    }
     if has_foreign(d.tree) { fill_parts(d.tree, d.styles, mut e.fonts, d.natural, mut d.layout, 0) }
 }
 
@@ -539,6 +543,7 @@ priv fn style_images(s: css.Styles) -> Vec<str> {
         for l in st.masks { push_picture(mut out, l.image) }
         push_picture(mut out, st.text.list_image)
         push_picture(mut out, st.border_image.source)
+        push_picture(mut out, st.shape_image)
         if st.content is .Some(items) {
             for c in items { if c is .Image(p) { push_picture(mut out, p) } }
         }

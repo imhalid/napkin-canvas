@@ -43,23 +43,75 @@ test "macOS: cascades by kind of font, style and language" {
 /// The font for `c` in text set in `family`, by its PostScript name.
 priv fn font_for(mut s: fonts.System, family: str, weight: f32, c: u32) -> str { postscript(s, s.for_char(family, fonts.Want { weight }, "", c)) }
 
+/// Whether `names` has this family itself, rather than a stand-in that answers to the same request.
+priv fn listed(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// PostScript name of the Latin face `order` picks. `order` is one `stand_ins` list, spelled as the
+/// families are named. `suffix` is empty, `-Bold` or `-Italic`. Empty when the first family that is
+/// installed is not one of the faces named here, so a later face is not claimed in its place.
+priv fn metric(names: Vec<str>, order: str, suffix: str) -> str {
+    for n in order.split("|") {
+        if !listed(names, n) { continue }
+        match n {
+            "Liberation Sans" => return "LiberationSans$suffix"
+            "Arimo" => return "Arimo$suffix"
+            "Liberation Serif" => return "LiberationSerif$suffix"
+            "Tinos" => return "Tinos$suffix"
+            "Liberation Mono" => return "LiberationMono$suffix"
+            "Cousine" => return "Cousine$suffix"
+            "DejaVu Sans Mono" => return "DejaVuSansMono$suffix"
+            _ => return ""
+        }
+    }
+    ""
+}
+
 test "Linux: names and missing characters get the fonts Chrome gets" {
     provide { std.sys.Host } {
         if std.os.target() is .MacOs { return }
         // What is installed differs; each font that is there has its part to do.
         let s = open()
-        if !s.styles("Liberation Sans").is_empty() {
-            for name in ["sans-serif", "Arial", "arial", "Helvetica"] {
-                assert font_for(mut s, name, 400.0, 'A') == "LiberationSans" && font_for(mut s, name, 700.0, 'A') == "LiberationSans-Bold"
+        // Generic names prefer Liberation and DejaVu Sans Mono, while Arial, Times New Roman and
+        // Courier New prefer Arimo, Tinos and Cousine ahead of Liberation. Either set may be the
+        // only one installed.
+        if std.os.target() is .Linux {
+            let names = s.names()
+            let sans = "Liberation Sans|Arimo|Noto Sans|DejaVu Sans|Nimbus Sans|FreeSans"
+            let got = metric(names, sans, "")
+            if !got.is_empty() {
+                assert font_for(mut s, "sans-serif", 400.0, 'A') == got && font_for(mut s, "sans-serif", 700.0, 'A') == metric(names, sans, "-Bold")
             }
-            assert font_for(mut s, "serif", 400.0, 'A') == "LiberationSerif" && font_for(mut s, "Times New Roman", 700.0, 'A') == "LiberationSerif-Bold"
-            assert font_for(mut s, "Courier New", 400.0, 'A') == "LiberationMono"
-            assert postscript(s, s.pick("Arial", fonts.Want { slant: .Italic })) == "LiberationSans-Italic"
+            let arial = "Arial|Arimo|Liberation Sans|Nimbus Sans|TeX Gyre Heros"
+            got = metric(names, arial, "")
+            if !got.is_empty() {
+                let bold = metric(names, arial, "-Bold")
+                for name in ["Arial", "arial", "Helvetica"] {
+                    assert font_for(mut s, name, 400.0, 'A') == got && font_for(mut s, name, 700.0, 'A') == bold
+                }
+                assert postscript(s, s.pick("Arial", fonts.Want { slant: .Italic })) == metric(names, arial, "-Italic")
+            }
+            let serif = "Liberation Serif|Tinos|Noto Serif|DejaVu Serif|Nimbus Roman|FreeSerif"
+            got = metric(names, serif, "")
+            if !got.is_empty() { assert font_for(mut s, "serif", 400.0, 'A') == got }
+            got = metric(names, "Times New Roman|Tinos|Liberation Serif|Nimbus Roman|TeX Gyre Termes", "-Bold")
+            if !got.is_empty() { assert font_for(mut s, "Times New Roman", 700.0, 'A') == got }
+            let mono = "DejaVu Sans Mono|Noto Mono|Noto Sans Mono|Liberation Mono|Cousine|Nimbus Mono PS|FreeMono"
+            got = metric(names, mono, "")
+            if !got.is_empty() {
+                assert font_for(mut s, "monospace", 400.0, 'A') == got && font_for(mut s, "monospace", 700.0, 'A') == metric(names, mono, "-Bold")
+            }
+            got = metric(names, "Courier New|Cousine|Liberation Mono|Nimbus Mono PS|TeX Gyre Cursor", "")
+            if !got.is_empty() { assert font_for(mut s, "Courier New", 400.0, 'A') == got }
         }
-        if !s.styles("DejaVu Sans").is_empty() {
-            assert font_for(mut s, "monospace", 400.0, 'A') == "DejaVuSansMono" && font_for(mut s, "monospace", 700.0, 'A') == "DejaVuSansMono-Bold"
+        if std.os.target() is .Linux && !s.styles("DejaVu Sans").is_empty() {
             // Braille, which neither Liberation nor Noto Sans has, whatever the text is set in, and in the regular style: Chrome makes it bold.
-            assert font_for(mut s, "sans-serif", 400.0, 0x2801) == "DejaVuSans" && font_for(mut s, "serif", 700.0, 0x2801) == "DejaVuSans"
+            // DejaVu Serif already has it, so a serif that resolves to DejaVu Serif stays there.
+            assert font_for(mut s, "sans-serif", 400.0, 0x2801) == "DejaVuSans"
+            let braille = font_for(mut s, "serif", 700.0, 0x2801)
+            assert if font_for(mut s, "serif", 400.0, 'A') == "DejaVuSerif" { braille == "DejaVuSerif" || braille == "DejaVuSerif-Bold" } else { braille == "DejaVuSans" }
         }
         if !s.styles("Liberation Sans").is_empty() || !s.styles("DejaVu Sans").is_empty() || !s.styles("Noto Sans").is_empty() {
             for name in ["sans-serif", "serif", "monospace", "system-ui"] {

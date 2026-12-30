@@ -13,6 +13,8 @@ fn window_delegate_class() -> Obj needs { Sys } {
     method(c, c"windowDidResignKey:", Own.resigned_key(), c"v@:@")
     method(c, c"windowDidChangeOcclusionState:", Own.occlusion_changed(), c"v@:@")
     method(c, c"windowDidChangeScreen:", Own.screen_changed(), c"v@:@")
+    method(c, c"windowWillEnterFullScreen:", Own.entering_full(), c"v@:@")
+    method(c, c"windowDidExitFullScreen:", Own.left_full(), c"v@:@")
     Kit.register_class(c)
     c
 }
@@ -57,12 +59,53 @@ pub fn screen_changed(this: Obj, cmd: Sel, note: Obj) needs { Sys } {
     }
 }
 
+// -- a title bar of the program's own ---------------------------------------------------------
+
+/// With an empty compact toolbar the system centres the window buttons in a taller bar.
+fn set_toolbar(window: Obj, on: bool) needs { Sys } {
+    if !on { return Kit.send_opt(window, sel(c"setToolbar:"), .None) }
+    let bar = pooled(move Kit.own_obj(Kit.get(Kit.ns_toolbar(), sel(c"alloc")), sel(c"initWithIdentifier:"), ns("bar")))
+    let compact: i64 = 4
+    Kit.send_i64(window, sel(c"setToolbarStyle:"), compact)
+    Kit.send_obj(window, sel(c"setToolbar:"), bar)
+}
+
+/// Looks where the window buttons are now.
+fn find_buttons() needs { Sys } {
+    if !with_shell({ s => s.own_bar }) { return }
+    let Some(window) = the_window() else { return }
+    if is_fullscreen() { return with_shell { s => s.title_bar.buttons_end = 0.0 } }
+    let zoom_button: u64 = 2
+    let Some(button) = Kit.find_u64(window, sel(c"standardWindowButton:"), zoom_button) else { return }
+    let r = Kit.rect_of_rect_opt(button, sel(c"convertRect:toView:"), Kit.rect_of(button, sel(c"bounds")), .None)
+    let height = Kit.rect_of(window, sel(c"frame")).size.height
+    let bar = TitleBar { middle: height - r.origin.y - r.size.height / 2.0, buttons_end: r.origin.x + r.size.width }
+    with_shell { s => s.title_bar = bar }
+}
+
+/// In full screen the toolbar would be a grey bar under the menus.
+@target(os: "macos")
+@c_fn("bmac_entering_full")
+pub fn entering_full(this: Obj, cmd: Sel, note: Obj) needs { Sys } {
+    if with_shell({ s => s.own_bar }) && the_window() is .Some(w) { set_toolbar(w, false) }
+}
+
+@target(os: "macos")
+@c_fn("bmac_left_full")
+pub fn left_full(this: Obj, cmd: Sel, note: Obj) needs { Sys } {
+    if with_shell({ s => s.own_bar }) && the_window() is .Some(w) {
+        set_toolbar(w, true)
+        resized()
+    }
+}
+
 fn app_delegate_class() -> Obj needs { Sys } {
     if Kit.class(c"BmacAppDelegate") is .Some(made) { return made }
     let c = Kit.new_class(Kit.ns_object(), c"BmacAppDelegate", 0)
     adopt(c, c"NSApplicationDelegate")
     method(c, c"applicationShouldTerminate:", Own.should_terminate(), c"Q@:@")
     method(c, c"quitAsked:reply:", Own.quit_asked(), c"v@:@@")
+    method(c, c"checkForUpdates:", Own.check_updates(), c"v@:@")
     method(c, c"application:openURLs:", Own.open_urls(), c"v@:@@")
     method(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Own.reopen(), c"B@:@B")
     method(c, c"applicationSupportsSecureRestorableState:", Own.yes_to(), c"B@:@")
@@ -93,6 +136,11 @@ pub fn should_terminate(this: Obj, cmd: Sel, sender: Obj) -> u64 needs { Sys } {
 pub fn quit_asked(this: Obj, cmd: Sel, event: Obj, reply: Obj) needs { Sys } {
     if the_window() is .Some(_) { push_quit() } else { Kit.send_opt(the_app(), sel(c"terminate:"), .None) }
 }
+
+/// The menu item names no target: AppKit finds the delegate when nothing in the window takes it.
+@target(os: "macos")
+@c_fn("bmac_check_updates")
+pub fn check_updates(this: Obj, cmd: Sel, sender: Obj) needs { Sys } { push(.CheckForUpdates) }
 
 @target(os: "macos")
 @c_fn("bmac_open_urls")
@@ -129,6 +177,7 @@ priv fn set_menu(name: str) needs { Sys } {
     // handles itself.
     let menu = pooled(move Kit.own(Kit.ns_menu(), sel(c"new")))
     let _ = menu_item(menu, "About $name", c"orderFrontStandardAboutPanel:", "")
+    let _ = menu_item(menu, "Check for Updates…", c"checkForUpdates:", "")
     Kit.send_obj(menu, sel(c"addItem:"), Kit.get(Kit.ns_menu_item(), sel(c"separatorItem")))
     let services = pooled(move Kit.own(Kit.ns_menu(), sel(c"new")))
     Kit.send_obj(
@@ -254,7 +303,8 @@ fn open_window(config: WindowConfig) needs { Sys } fails { Error } {
     start_app(config.app_name, config.accessory)
 
     let (titled, closable, miniaturizable, resizable): (u64, u64, u64, u64) = (1, 2, 4, 8)
-    let style = titled | closable | miniaturizable | (if config.resizable { resizable } else { 0 })
+    let full_size_content: u64 = 1 << 15
+    let style = titled | closable | miniaturizable | (if config.resizable { resizable } else { 0 }) | (if config.own_title_bar { full_size_content } else { 0 })
     let content = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: config.width, height: config.height } }
     let buffered: u64 = 2
     let window = keep(move Kit.init_window(
@@ -269,7 +319,14 @@ fn open_window(config: WindowConfig) needs { Sys } fails { Error } {
     Kit.send_bool(window, sel(c"setReleasedWhenClosed:"), false)
     Kit.send_bool(window, sel(c"setRestorable:"), false)
     Kit.send_obj(window, sel(c"setTitle:"), ns(config.title))
-    Kit.send_bool(window, sel(c"setAcceptsMouseMovedEvents:"), true)
+    Kit.send_bool(window, sel(c"setAcceptsMouseMovedEvents:"), !config.ignore_mouse)
+    if config.own_title_bar {
+        let (hidden, no_separator): (i64, i64) = (1, 1)
+        Kit.send_bool(window, sel(c"setTitlebarAppearsTransparent:"), true)
+        Kit.send_i64(window, sel(c"setTitleVisibility:"), hidden)
+        Kit.send_i64(window, sel(c"setTitlebarSeparatorStyle:"), no_separator)
+        set_toolbar(window, true)
+    }
     if config.min_width > 0.0 && config.min_height > 0.0 {
         Kit.send_size(window, sel(c"setContentMinSize:"), Size { width: config.min_width, height: config.min_height })
     }
@@ -301,7 +358,7 @@ fn open_window(config: WindowConfig) needs { Sys } fails { Error } {
     Kit.send_real(layer, sel(c"setContentsScale:"), Real { it: Kit.real_of(window, sel(c"backingScaleFactor")).it })
     with_shell { s => s.layer = .Some(layer) }
 
-    let view = keep(move new_view(content))
+    let view = keep(move new_view(content, !config.ignore_mouse))
     let (width_sizable, height_sizable): (u64, u64) = (2, 16)
     Kit.send_u64(view, sel(c"setAutoresizingMask:"), width_sizable | height_sizable)
     let pixels = Kit.rect_of_rect(window, sel(c"convertRectToBacking:"), content).size
@@ -326,11 +383,16 @@ fn open_window(config: WindowConfig) needs { Sys } fails { Error } {
         s.marked = 0
         s.ime_rect = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 0.0, height: 0.0 } }
         s.input_source = source.clone()
+        s.own_bar = config.own_title_bar
+        s.title_bar = TitleBar {}
+        s.bar_height = 0.0
+        s.bar_taken.clear()
         s.view = .Some(view)
         s.window = .Some(window)
         std.mem.replace(mut s.window_delegate, .Some(delegate))
     }
     let_go(old_delegate)
+    find_buttons()
 
     // From macOS 14.
     if Kit.ask_sel(view, sel(c"respondsToSelector:"), sel(c"displayLinkWithTarget:selector:")) {

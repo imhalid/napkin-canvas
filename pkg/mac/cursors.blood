@@ -17,6 +17,21 @@ pub enum CursorIcon {
 }
 
 pub fn set_cursor(icon: CursorIcon) needs { Sys } {
+    if std.os.target() is .Linux {
+        Win.cursor(match icon {
+            .Default => 0
+            .Pointer => 1
+            .Grab => 2
+            .Grabbing => 3
+            .Crosshair => 4
+            .Text => 5
+            .Move => 6
+            .NwseResize => 7
+            .NeswResize => 8
+            .NsResize => 9
+            .EwResize => 10
+        })
+    }
     if std.os.target() is .MacOs {
         let (window, view, was) = with_shell({ s => (s.window, s.view, s.cursor) })
         let Some(w) = window else { return }

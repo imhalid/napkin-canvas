@@ -153,7 +153,7 @@ fn BoardView.sync_ime(mut v: BoardView) needs { mac.Sys } {
     if typing == v.ime_on { return }
     if typing {
         let r = v.typed_rect() ?? model.Rect.new(0.0, 0.0, 1.0, 1.0)
-        mac.set_ime_cursor_area(r.x, r.y, std.f64.max(r.w, 1.0), std.f64.max(r.h, 1.0))
+        place_ime(r.x, r.y, std.f64.max(r.w, 1.0), std.f64.max(r.h, 1.0))
     }
     mac.set_ime_allowed(typing)
     v.ime_on = typing

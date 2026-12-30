@@ -120,7 +120,7 @@ priv fn check_window(mut report: Report) needs { mac.Sys, SelfTest, std.sys.Stdi
     check(
         mut report,
         "menu",
-        menu == "|About mac demo|Services|Hide mac demo|Hide Others|Show All|Quit mac demo",
+        menu == "|About mac demo|Check for Updates…|Services|Hide mac demo|Hide Others|Show All|Quit mac demo",
         menu,
     )
 
@@ -327,8 +327,121 @@ priv fn check_ime(mut report: Report) needs { mac.Sys, SelfTest, std.sys.Stdio }
     let _ = drain(50 * MS)
 }
 
+/// Red, green and blue over yellow, white and black.
+priv const PICTURE: [u8; 78] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x03,
+    0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0x12, 0x16, 0xf1, 0x4d, 0x00, 0x00, 0x00, 0x15, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0xda, 0x63, 0xf8, 0xcf, 0xc0, 0xc0, 0x00, 0xc1, 0xff, 0x81, 0xd4, 0x7f, 0x20, 0xf1, 0x1f, 0x00, 0x4a, 0xc9,
+    0x08, 0xf8, 0x5f, 0xb3, 0x7d, 0x75, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]
+
+/// The PNG on the clipboard; empty for none.
+priv fn pasted(most: u64) -> Vec<u8> needs { mac.Sys } {
+    match move mac.clipboard_picture(most) {
+        .Png(png) => move png,
+        _ => [],
+    }
+}
+
+priv fn check_pictures(mut report: Report) needs { mac.Sys, SelfTest, std.sys.Stdio } {
+    check(mut report, "text is no picture", mac.clipboard_picture(1000) is .None && mac.clipboard_files().is_empty(), "")
+    copy_picture(PICTURE, false)
+    let png = pasted(PICTURE.len())
+    check(mut report, "clipboard picture", png[..].eq(PICTURE[..]), "${png.len()} bytes")
+    check(mut report, "too large a picture", mac.clipboard_picture(PICTURE.len() - 1) is .TooLarge, "")
+    copy_picture(PICTURE, true)
+    let turned = pasted(100_000)
+    let same = turned.len() > 24 && turned[..8].eq(PICTURE[..8]) && turned[16..24].eq(PICTURE[16..24])
+    check(mut report, "clipboard TIFF as PNG", same && colors_of(turned) == colors_of(PICTURE), colors_of(turned))
+    let file = "/System/Library/CoreServices/SystemVersion.plist"
+    copy_file(file)
+    let files = mac.clipboard_files()
+    check(mut report, "copied file", files.len() == 1 && files[0] == file, std.text.join(files, ", "))
+    let now = mac.local_time() ?? ""
+    check(mut report, "time for a file name", now.len() == 17 && now.starts_with("20"), now)
+}
+
+priv fn check_copies(mut report: Report) needs { mac.Sys, std.sys.Stdio } {
+    let kept = mac.set_clipboard_png(PICTURE)
+    let png = pasted(PICTURE.len())
+    check(mut report, "copied picture", kept && png[..].eq(PICTURE[..]) && mac.clipboard_text() is .None, "${png.len()} bytes")
+
+    let cards = "{\"cards\":[{\"id\":\"a\",\"text\":\"привет 👋\"}]}"
+    let stored = mac.set_clipboard_napkin(cards, "привет")
+    let back = mac.clipboard_napkin() ?? "(none)"
+    let text = mac.clipboard_text() ?? "(none)"
+    check(mut report, "copied cards and their text", stored && back == cards && text == "привет", "$back $text")
+    let bare = mac.set_clipboard_napkin(cards, "")
+    let bare_back = mac.clipboard_napkin() ?? "(none)"
+    check(mut report, "copied cards without a text", bare && bare_back == cards && mac.clipboard_text() is .None, bare_back)
+
+    let _ = mac.set_clipboard("plain")
+    check(mut report, "text takes the cards away", mac.clipboard_napkin() is .None, "")
+    let _ = mac.set_clipboard_napkin(cards, "")
+    let _ = mac.set_clipboard_png(PICTURE)
+    check(mut report, "a picture takes the cards away", mac.clipboard_napkin() is .None, "")
+}
+
+/// What is waiting for `next_event`, which gives nothing without a window.
+priv fn waiting() -> Vec<str> needs { mac.Sys } {
+    let queue = mac.with_shell({ s => std.mem.take(mut s.queue) })
+    let lines: Vec<str> = []
+    for q in queue {
+        lines.push(event_json(q.event))
+    }
+    lines
+}
+
+priv fn check_drops(mut report: Report, target: mac.Obj) needs { mac.Sys, SelfTest, std.sys.Stdio } {
+    check(mut report, "files are let in", takes_files(target), "")
+    let file = "/System/Library/CoreServices/SystemVersion.plist"
+    copy_file(file)
+    let _ = waiting()
+    let (x, y) = pointer_in(target, 100.0, 50.0)
+    let over = "{\"event\":\"FilesHovered\",\"x\":$x,\"y\":$y,\"count\":1}"
+    let (entered, moved) = drag_past(target, 100.0, 50.0)
+    let past = joined(waiting())
+    let left = "{\"event\":\"FilesHoverLeft\"}"
+    check(mut report, "files dragged past", entered == 1 && moved == 1 && past == " $over $over $left", past)
+    let taken = drop_on(target, 100.0, 50.0)
+    let landed = joined(waiting())
+    let dropped = "{\"event\":\"FilesDropped\",\"x\":$x,\"y\":$y,\"paths\":[\"$file\"]}"
+    check(mut report, "files dropped", taken && landed == " $over $dropped", landed)
+
+    let _ = mac.set_clipboard("text")
+    let (answer, _) = drag_past(target, 100.0, 50.0)
+    let refused = !drop_on(target, 100.0, 50.0)
+    let silent = joined(waiting())
+    check(mut report, "text is not dropped", answer == 0 && refused && silent.is_empty(), silent)
+}
+
+// These two need no window, so CI runs them. The rest of this file runs by hand.
+test "where there is no AppKit nothing is copied" {
+    if std.os.target() is .MacOs { return }
+    provide { mac.Sys } {
+        assert !mac.set_clipboard_png(PICTURE) && !mac.set_clipboard_napkin("{}", "text") && mac.clipboard_napkin() is .None
+    }
+}
+
+// One test, because tests may run at once and there is one state behind all of these.
+test "pictures, files and cards go on and off the clipboard, and files are dropped" {
+    if std.os.target() is .MacOs {
+        provide { std.sys.Host, mac.Sys, SelfTest } {
+            mac.use_pasteboard("napkin.mac.tests")
+            assert mac.set_clipboard("text")
+            let report = Report { passed: 0, failed: 0 }
+            check_pictures(mut report)
+            check_copies(mut report)
+            let target = loose_view()
+            check_drops(mut report, target)
+            mac.let_go(.Some(target))
+            assert report.failed == 0 && report.passed == 15
+        }
+    }
+}
+
 priv fn check_app(mut report: Report) needs { mac.Sys, SelfTest, std.sys.Stdio } {
-    use_private_pasteboard()
+    mac.use_pasteboard("napkin.mac.selftest")
     let stored = mac.set_clipboard("привет 👋")
     let back = match mac.clipboard_text() {
         .Some(t) => move t,
@@ -342,6 +455,10 @@ priv fn check_app(mut report: Report) needs { mac.Sys, SelfTest, std.sys.Stdio }
         .None => "",
     }
     check(mut report, "long clipboard text", long_back == long, "${long_back.len()} bytes")
+
+    check_pictures(mut report)
+    check_copies(mut report)
+    check_drops(mut report, view())
 
     mac.set_title("mac demo — проверка")
     let icons: [mac.CursorIcon] = [

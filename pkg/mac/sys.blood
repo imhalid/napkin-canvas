@@ -77,12 +77,13 @@ const NOT_FOUND: u64 = 9_223_372_036_854_775_807
 const UTF8: u64 = 4
 
 /// Main thread only.
-pub bundle Sys = { Kit, Own }
+pub bundle Sys = { Kit, Own, Win }
 
 /// Safe to call from any thread.
 pub shareable extern service Waker {
     @target(os: "macos") fn uptime(clock: u32) -> u64 = "clock_gettime_nsec_np"
     @target(os: "linux") fn clock(id: i32, mut out: TimeSpec) -> i32 = "clock_gettime"
+    @target(os: "linux") fn ring() = "nkw_wake"
     fn class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
     fn extra(c: Obj) -> Addr = "object_getIndexedIvars"
     fn make_place() -> Addr = "bmac_make_place"
@@ -115,6 +116,9 @@ pub extern service Kit {
     fn find_own(to: Obj, s: Sel) -> Option<Owned> = "objc_msgSend"
     fn find_own_obj(to: Obj, s: Sel, a: Obj) -> Option<Owned> = "objc_msgSend"
     fn find_owned(to: Obj, s: Sel, a: Owned) -> Option<Obj> = "objc_msgSend"
+    fn find_u64(to: Obj, s: Sel, a: u64) -> Option<Obj> = "objc_msgSend"
+    fn own_obj(to: Obj, s: Sel, a: Obj) -> Owned = "objc_msgSend"
+    fn find_u64_obj(to: Obj, s: Sel, a: u64, b: Obj) -> Option<Obj> = "objc_msgSend"
     fn find_u64_bool(to: Obj, s: Sel, a: u64, b: bool) -> Option<Obj> = "objc_msgSend"
     fn get(to: Obj, s: Sel) -> Obj = "objc_msgSend"
     fn get_real(to: Obj, s: Sel, move a: Real) -> Obj = "objc_msgSend"
@@ -158,6 +162,7 @@ pub extern service Kit {
     fn u64_of(to: Obj, s: Sel) -> u64 = "objc_msgSend"
     fn u64_of_u64(to: Obj, s: Sel, a: u64) -> u64 = "objc_msgSend"
     fn begin_sheet(to: Obj, s: Sel, window: Obj, done: Addr) = "objc_msgSend"
+    fn data_of(to: Obj, s: Sel, @ptr bytes: [u8], len: u64) -> Obj = "objc_msgSend"
     fn get_bytes(to: Obj, s: Sel, @ptr mut out: [u8], len: u64) = "objc_msgSend"
     fn init_string(to: Obj, s: Sel, @ptr bytes: [u8], len: u64, encoding: u64) -> Option<Owned> = "objc_msgSend"
     fn init_tracking_area(
@@ -250,6 +255,7 @@ pub extern service Kit {
     @objc_class("NSDate") fn ns_date() -> Obj
     @objc_class("NSObject") fn ns_object() -> Obj
     @objc_class("NSString") fn ns_string() -> Obj
+    @objc_class("NSData") fn ns_data() -> Obj
     @objc_class("NSAttributedString") fn ns_attributed_string() -> Obj
     @objc_class("NSCharacterSet") fn ns_character_set() -> Obj
     @objc_class("NSArray") fn ns_array() -> Obj
@@ -273,6 +279,12 @@ pub extern service Kit {
     @objc_class("NSOpenPanel") fn ns_open_panel() -> Obj
     @objc_class("NSSavePanel") fn ns_save_panel() -> Obj
     @objc_class("NSURL") fn ns_url() -> Obj
+    @objc_class("NSToolbar") fn ns_toolbar() -> Obj
+    @objc_class("NSAppearance") fn ns_appearance() -> Obj
+    @objc_class("NSUserDefaults") fn ns_defaults() -> Obj
+    @objc_class("NSBitmapImageRep") fn ns_bitmap() -> Obj
+    @objc_class("NSDateFormatter") fn ns_date_formatter() -> Obj
+    @objc_class("NSLocale") fn ns_locale() -> Obj
 
     // -- constants --
     @c_symbol("kCFRunLoopCommonModes") fn common_modes() -> std.ffi.Ptr<Obj>

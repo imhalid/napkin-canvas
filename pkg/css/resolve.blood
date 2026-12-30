@@ -172,7 +172,8 @@ priv fn same_font(k: UnitKey, tx: TextStyle) -> bool {
 priv fn line_px(mut e: Eng, tx: TextStyle) -> f32 {
     match tx.line_height {
         .Px(v) => v
-        .Number(n) => n * tx.size / 100.0
+        // Lengths are whole 64ths of a px in Chrome, and what is a multiple of one shows it.
+        .Number(n) => std.f32.floor(n * tx.size / 100.0 * 64.0) / 64.0
         .Normal => {
             let u = unit_shares(mut e, tx)
             if u == NONE { return tx.size * 1.2 }
@@ -970,8 +971,14 @@ priv fn shape_of(mut e: Eng, v: V, tx: TextStyle) -> Shape {
             if f == .Circle {
                 return .Circle { radius: opt_len(mut e, a, tx), extent, at }
             }
-            let radii: Option<Pair> = if a is .Nil { .None } else { .Some(pair_of(mut e, a, b, tx)) }
-            .Ellipse { radii, extent, at }
+            let radii: Option<Pair> = .None
+            if !(a is .Nil) {
+                let nil = Pair { x: .Auto, y: .Auto }
+                if !(a is .Kw(_)) { nil.x = len(mut e, a, tx) }
+                if !(b is .Kw(_)) { nil.y = len(mut e, b, tx) }
+                radii = .Some(nil)
+            }
+            .Ellipse { radii, extent, down: extent_of(kw_of(item(e.d, v, 5))), at }
         }
         .Polygon => {
             let points: Vec<Pair> = []
@@ -1088,7 +1095,8 @@ priv fn align_of(w: W) -> Align {
 priv fn line_style_of(w: W) -> LineStyle {
     match w {
         .Hidden => .Hidden
-        .Solid | .Auto => .Solid
+        .Solid => .Solid
+        .Auto => .Auto
         .Dashed => .Dashed
         .Dotted => .Dotted
         .Double => .Double

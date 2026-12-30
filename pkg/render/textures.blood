@@ -25,7 +25,7 @@ pub fn texture_size(viewport: [u32; 2], edge: u32) -> (i32, i32) {
 priv fn pixel_edge(px: f32) -> i32 { std.f32.max(1.0, std.f32.round(px)).to_i32() }
 
 /// With mipmaps.
-priv fn texture_bytes(viewport: [u32; 2], edge: u32) -> u64 {
+pub fn texture_bytes(viewport: [u32; 2], edge: u32) -> u64 {
     let (w, h) = texture_size(viewport, edge)
     w.to_u64() * h.to_u64() * 4 * 4 / 3
 }
@@ -41,6 +41,26 @@ pub fn texture_edge_for(device_w: f32, viewport: [u32; 2], thumbnail_w: Option<i
         if texture_size(viewport, edge).0.to_f32() >= needed { return .Some(edge) }
     }
     .Some(TEXTURE_EDGES[TEXTURE_EDGES.len() - 1])
+}
+
+/// Longest edges of the texture of an image card.
+pub const IMAGE_EDGES: [u32; 4] = [512, 1024, 2048, 4096]
+/// A picture up to this large has a texture of all its own px where the third of these is too small: whoever is that close
+/// then waits for nothing more, wherever they go on it.
+pub const OWN_PX: u64 = 32_000_000
+pub const OWN_EDGE: u32 = 8192
+
+/// The edge of the texture that an image of `size` needs when all of it is `device_w` px wide on screen, or `None`
+/// when its tile with `tile_w` px is sharp enough, or is all there is of it.
+pub fn image_edge_for(device_w: f32, size: [u32; 2], tile_w: i32) -> Option<u32> {
+    let needed = device_w * SHARP_ENOUGH
+    if tile_w.to_f32() >= needed || tile_w.to_i64() >= size[0].to_i64() { return .None }
+    let long = std.num.max(size[0], size[1])
+    for edge in IMAGE_EDGES {
+        if edge > IMAGE_EDGES[2] && long <= OWN_EDGE && size[0].to_u64() * size[1].to_u64() <= OWN_PX { return .Some(long) }
+        if texture_size(size, edge).0.to_f32() >= needed || edge >= long { return .Some(edge) }
+    }
+    .Some(IMAGE_EDGES[IMAGE_EDGES.len() - 1])
 }
 
 /// One artboard as `ArtboardTextures.frame` sees it this frame.
@@ -86,6 +106,8 @@ priv struct Texture {
     wanted_edge: u32
     /// Last frame its artboard still existed with this picture.
     seen: u64
+    /// Where it was among the requests of that frame.
+    place: u64
 }
 
 priv struct PendingTexture {
@@ -108,9 +130,13 @@ pub struct ArtboardTextures {
     /// Bytes of the textures being painted.
     priv reserved: u64 = 0
     priv max_bytes: u64 = DEFAULT_TEXTURE_BYTES
+    /// For photos, whose textures take long to make again. Requests are answered in their order. One that is in use and
+    /// larger than it has to be goes only for one that comes before it; for others it is first made again, smaller.
+    priv in_order: bool = false
 }
 
 pub fn ArtboardTextures.with_budget(max_bytes: u64) -> ArtboardTextures { ArtboardTextures { max_bytes } }
+pub fn ArtboardTextures.of_photos(max_bytes: u64) -> ArtboardTextures { ArtboardTextures { max_bytes, in_order: true } }
 /// Number of resident textures.
 pub fn ArtboardTextures.len(t: ArtboardTextures) -> u64 { t.entries.len() }
 /// Bytes of texture memory held.
@@ -125,6 +151,12 @@ pub fn ArtboardTextures.clear(mut t: ArtboardTextures) needs { sk.Lib } {
     t.entries.clear()
     t.pending.clear()
     t.held = 0
+    t.reserved = 0
+}
+
+/// Forgets the jobs under way: nobody will `finish` them.
+pub fn ArtboardTextures.forget_jobs(mut t: ArtboardTextures) {
+    t.pending.clear()
     t.reserved = 0
 }
 
@@ -150,6 +182,28 @@ pub fn ArtboardTextures.image(t: ArtboardTextures, id: str) -> Option<Blit> {
     }
 }
 
+/// The edge of the texture an artboard has.
+pub fn ArtboardTextures.edge(t: ArtboardTextures, id: str) -> Option<u32> {
+    match t.entry(id) {
+        .Some(i) => .Some(t.entries[i].edge)
+        .None => .None
+    }
+}
+
+/// The edge of the texture that is being painted for it.
+pub fn ArtboardTextures.under_way(t: ArtboardTextures, id: str) -> Option<u32> {
+    match t.pending_at(id) {
+        .Some(p) => .Some(t.pending[p].edge)
+        .None => .None
+    }
+}
+
+/// Drops every texture that this frame did not ask for.
+pub fn ArtboardTextures.drop_unneeded(mut t: ArtboardTextures) needs { sk.Lib } {
+    let i: u64 = 0
+    while i < t.entries.len() { if t.entries[i].last_used == t.frames { i += 1 } else { t.drop_entry(i) } }
+}
+
 /// Starts a frame with every artboard of the board and returns the textures to paint now. Each must
 /// be answered with `finish`; until then it is not asked for again. `image` then has this frame's
 /// textures.
@@ -165,6 +219,7 @@ pub fn ArtboardTextures.frame(mut t: ArtboardTextures, requests: [TextureRequest
         }
         if known is .Some(i) {
             t.entries[i].seen = frame
+            t.entries[i].place = index
             if requests[index].edge is .Some(edge) {
                 t.entries[i].last_used = frame
                 t.entries[i].wanted_edge = edge
@@ -183,6 +238,8 @@ pub fn ArtboardTextures.frame(mut t: ArtboardTextures, requests: [TextureRequest
     // Artboards showing only a thumbnail come before ones that already have a texture.
     let jobs: Vec<TextureJob> = []
     absent.append_move(too_coarse)
+    if t.in_order { absent.sort_by { a, b => a.index.cmp(b.index) } }
+    let short = false
     for job in absent {
         let id = requests[job.index].id.clone()
         let picture_id = requests[job.index].picture_id
@@ -193,7 +250,10 @@ pub fn ArtboardTextures.frame(mut t: ArtboardTextures, requests: [TextureRequest
         let bytes = texture_bytes(requests[job.index].viewport, job.edge)
         // When everything resident is in use at the right size, the thumbnail or the coarser
         // texture serves this artboard.
-        if !t.make_room(bytes, id, frame) { continue }
+        if !t.make_room(bytes, id, frame, job.index) {
+            short = true
+            continue
+        }
         // A job under way for an older picture or a smaller edge is superseded: `finish` drops its
         // result.
         if at is .Some(p) {
@@ -205,7 +265,21 @@ pub fn ArtboardTextures.frame(mut t: ArtboardTextures, requests: [TextureRequest
         t.reserved += bytes
         jobs.push(job)
     }
+    if short && t.in_order { t.make_smaller(requests, mut jobs) }
     jobs
+}
+
+/// Has the textures in use that are larger than they have to be made again. Until then they stay.
+fn ArtboardTextures.make_smaller(mut t: ArtboardTextures, requests: [TextureRequest], mut jobs: Vec<TextureJob>) {
+    for e in t.entries {
+        if t.pending.len() >= MAX_PENDING_TEXTURES { return }
+        if e.last_used != t.frames || e.edge <= e.wanted_edge || t.pending_at(e.id).is_some() { continue }
+        let bytes = texture_bytes(requests[e.place].viewport, e.wanted_edge)
+        if bytes >= e.bytes { continue }
+        t.pending.push(PendingTexture { id: e.id.clone(), picture_id: e.picture_id, edge: e.wanted_edge, bytes })
+        t.reserved += bytes
+        jobs.push(TextureJob { index: e.place, edge: e.wanted_edge })
+    }
 }
 
 /// Takes the texture painted for a job (`None` when painting failed) and returns whether it was
@@ -226,8 +300,12 @@ pub fn ArtboardTextures.finish(mut t: ArtboardTextures, id: str, picture_id: u64
         painted.free()
         return false
     }
-    if t.entry(id) is .Some(old) { t.drop_entry(old) }
-    t.entries.push(Texture { id: id.clone(), picture_id, image: painted, edge, bytes, last_used: t.frames, wanted_edge: edge, seen: t.frames })
+    let place: u64 = 0
+    if t.entry(id) is .Some(old) {
+        place = t.entries[old].place
+        t.drop_entry(old)
+    }
+    t.entries.push(Texture { id: id.clone(), picture_id, image: painted, edge, bytes, last_used: t.frames, wanted_edge: edge, seen: t.frames, place })
     t.held += bytes
     true
 }
@@ -240,13 +318,13 @@ fn ArtboardTextures.drop_entry(mut t: ArtboardTextures, i: u64) needs { sk.Lib }
 }
 
 /// Evicts until `extra` more bytes fit: textures no artboard needed this frame first, oldest first,
-/// then ones larger than their artboard needs. Returns whether it fits.
-fn ArtboardTextures.make_room(mut t: ArtboardTextures, extra: u64, keep: str, frame: u64) -> bool needs { sk.Lib } {
+/// then ones larger than their artboard needs. `place` is that of the request it is for. Returns whether it fits.
+fn ArtboardTextures.make_room(mut t: ArtboardTextures, extra: u64, keep: str, frame: u64, place: u64) -> bool needs { sk.Lib } {
     while t.held + t.reserved + extra > t.max_bytes {
         let victim: Option<u64> = .None
         for i in 0..t.entries.len() {
             if t.entries[i].id == keep { continue }
-            if t.entries[i].last_used == frame && t.entries[i].edge <= t.entries[i].wanted_edge { continue }
+            if t.entries[i].last_used == frame && (t.entries[i].edge <= t.entries[i].wanted_edge || (t.in_order && t.entries[i].place < place)) { continue }
             if victim is .Some(v) {
                 let (a, b) = (t.entries[i].last_used, t.entries[v].last_used)
                 if a > b || (a == b && t.entries[i].id >= t.entries[v].id) { continue }
@@ -340,6 +418,9 @@ pub fn ArtboardDetails.clear(mut d: ArtboardDetails) needs { sk.Lib } {
     d.pending.clear()
 }
 
+/// Forgets the jobs under way: nobody will `finish` them.
+pub fn ArtboardDetails.forget_jobs(mut d: ArtboardDetails) { d.pending.clear() }
+
 priv fn wanted(requests: [DetailRequest], id: str, picture_id: u64) -> bool {
     for i in 0..requests.len() {
         if requests[i].id == id { return requests[i].picture_id == picture_id && !(requests[i].need is .Nothing) }
@@ -423,6 +504,8 @@ pub enum RasterKind {
 
 /// A part of an artboard to paint on a worker thread.
 pub struct RasterJob {
+    /// The board it is for, by a number of the caller's: copies of a board share the ids of its cards.
+    pub owner: u64
     pub id: str
     /// A counted reference that the worker gives back.
     pub picture: sk.Recorded
@@ -463,6 +546,7 @@ pub fn Painted.free(p: Painted) needs { mac.Metal, sk.Lib } {
 
 /// A finished `RasterJob`. `image` is `None` when painting failed.
 pub struct RasterDone {
+    pub owner: u64
     pub id: str
     pub picture_id: u64
     pub kind: RasterKind
@@ -539,10 +623,14 @@ pub fn RasterPool.work(p: RasterPool, notify: || -> ()) needs { mac.Metal, sk.Li
     defer if queue != 0 { mac.metal.free(queue) }
     loop {
         let job = p.jobs.recv() catch { _ => return }
+        if queue != 0 && mac.metal.is_lost(queue) {
+            mac.metal.free(queue)
+            queue = 0
+        }
         if job.device != 0 && queue == 0 { queue = mac.metal.new_queue(job.device) }
         let taken_ns = std.perf.now_ns()
         let (image, painted_ns) = paint_region(job.picture, job.source, job.size, job.device, queue, job.kind is .Texture(_))
-        let done = RasterDone { picture_id: job.picture.id(), image, id: job.id, kind: job.kind, asked_ns: job.asked_ns, taken_ns, painted_ns, ready_ns: std.perf.now_ns(), w: job.size.0, h: job.size.1 }
+        let done = RasterDone { owner: job.owner, picture_id: job.picture.id(), image, id: job.id, kind: job.kind, asked_ns: job.asked_ns, taken_ns, painted_ns, ready_ns: std.perf.now_ns(), w: job.size.0, h: job.size.1 }
         job.picture.free()
         if p.done.send(move done) is .Err(_) { return }
         notify()
@@ -550,9 +638,9 @@ pub fn RasterPool.work(p: RasterPool, notify: || -> ()) needs { mac.Metal, sk.Li
 }
 
 /// Queues a job. Its result arrives through `try_recv`.
-pub fn RasterPool.submit(p: RasterPool, id: str, picture: sk.Recorded, source: sk.Rect, size: (i32, i32), kind: RasterKind, device: u64) needs { sk.Lib } {
+pub fn RasterPool.submit(p: RasterPool, owner: u64, id: str, picture: sk.Recorded, source: sk.Rect, size: (i32, i32), kind: RasterKind, device: u64) needs { sk.Lib } {
     picture.retain()
-    if p.jobs.send(RasterJob { id: id.clone(), picture, source, size, kind, device, asked_ns: std.perf.now_ns() }) is .Err(_) { picture.free() }
+    if p.jobs.send(RasterJob { owner, id: id.clone(), picture, source, size, kind, device, asked_ns: std.perf.now_ns() }) is .Err(_) { picture.free() }
 }
 
 /// The next finished job, if any.

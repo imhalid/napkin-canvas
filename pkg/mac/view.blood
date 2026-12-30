@@ -18,7 +18,11 @@ const PHASE_ENDED: u64 = 8
 const PHASE_CANCELLED: u64 = 16
 const PHASE_MAY_BEGIN: u64 = 32
 
+const DRAG_NOTHING: u64 = 0
+const DRAG_COPY: u64 = 1
+
 const KEY_SPACE: u16 = 0x31
+const KEY_TAB: u16 = 0x30
 
 /// Addresses of the methods, by the names C knows them by.
 pub extern service Own {
@@ -29,6 +33,8 @@ pub extern service Own {
 
     @c_symbol("bmac_yes") fn yes() -> std.ffi.CFn<fn(Obj, Sel) -> bool>
     @c_symbol("bmac_yes_to") fn yes_to() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> bool>
+    @c_symbol("bmac_no") fn no() -> std.ffi.CFn<fn(Obj, Sel) -> bool>
+    @c_symbol("bmac_whole") fn whole() -> std.ffi.CFn<fn(Obj, Sel) -> Rect>
     @c_symbol("bmac_nothing") fn nothing() -> std.ffi.CFn<fn(Obj, Sel) -> Option<Obj>>
     @c_symbol("bmac_backing_layer") fn backing_layer() -> std.ffi.CFn<fn(Obj, Sel) -> Obj>
     @c_symbol("bmac_set_frame_size") fn set_frame_size() -> std.ffi.CFn<fn(Obj, Sel, move Size) -> ()>
@@ -51,6 +57,7 @@ pub extern service Own {
     @c_symbol("bmac_key_down") fn key_down() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_key_up") fn key_up() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_flags_changed") fn flags_changed() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+    @c_symbol("bmac_key_equivalent") fn key_equivalent() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> bool>
     @c_symbol("bmac_cancel_operation") fn cancel_operation() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
 
     @c_symbol("bmac_button_down") fn button_down() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
@@ -64,13 +71,21 @@ pub extern service Own {
     @c_symbol("bmac_scroll") fn scroll() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_magnify") fn magnify() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
 
+    @c_symbol("bmac_drag_entered") fn drag_entered() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u64>
+    @c_symbol("bmac_drag_moved") fn drag_moved() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u64>
+    @c_symbol("bmac_drag_exited") fn drag_exited() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("bmac_dropped") fn dropped() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> bool>
+
     @c_symbol("bmac_should_close") fn should_close() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> bool>
     @c_symbol("bmac_became_key") fn became_key() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_resigned_key") fn resigned_key() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_occlusion_changed") fn occlusion_changed() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+    @c_symbol("bmac_entering_full") fn entering_full() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+    @c_symbol("bmac_left_full") fn left_full() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_screen_changed") fn screen_changed() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_should_terminate") fn should_terminate() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u64>
     @c_symbol("bmac_quit_asked") fn quit_asked() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>
+    @c_symbol("bmac_check_updates") fn check_updates() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
     @c_symbol("bmac_open_urls") fn open_urls() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>
     @c_symbol("bmac_panel_closed") fn panel_closed() -> std.ffi.CFn<fn(Addr, i64) -> ()>
     @c_symbol("bmac_reopen") fn reopen() -> std.ffi.CFn<fn(Obj, Sel, Obj, bool) -> bool>
@@ -110,10 +125,15 @@ fn view_class() -> Obj needs { Sys } {
 
     method(c, c"keyDown:", Own.key_down(), c"v@:@")
     method(c, c"keyUp:", Own.key_up(), c"v@:@")
+    method(c, c"performKeyEquivalent:", Own.key_equivalent(), c"B@:@")
     method(c, c"flagsChanged:", Own.flags_changed(), c"v@:@")
     method(c, c"cancelOperation:", Own.cancel_operation(), c"v@:@")
     method(c, c"_wantsKeyDownForEvent:", Own.yes_to(), c"B@:@")
 
+    // Without these two the window server moves the window for every press in the title bar, before
+    // the view hears of it.
+    method(c, c"mouseDownCanMoveWindow", Own.no(), c"B@:")
+    method(c, c"_opaqueRectForWindowMoveWhenInTitlebar", Own.whole(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:")
     method(c, c"mouseDown:", Own.button_down(), c"v@:@")
     method(c, c"mouseUp:", Own.button_up(), c"v@:@")
     method(c, c"rightMouseDown:", Own.right_down(), c"v@:@")
@@ -129,17 +149,26 @@ fn view_class() -> Obj needs { Sys } {
     method(c, c"acceptsFirstMouse:", Own.first_mouse(), c"B@:@")
     method(c, c"scrollWheel:", Own.scroll(), c"v@:@")
     method(c, c"magnifyWithEvent:", Own.magnify(), c"v@:@")
+
+    method(c, c"draggingEntered:", Own.drag_entered(), c"Q@:@")
+    method(c, c"draggingUpdated:", Own.drag_moved(), c"Q@:@")
+    method(c, c"draggingExited:", Own.drag_exited(), c"v@:@")
+    method(c, c"performDragOperation:", Own.dropped(), c"B@:@")
+    // Files that are held still are nothing new.
+    method(c, c"wantsPeriodicDraggingUpdates", Own.no(), c"B@:")
     Kit.register_class(c)
     c
 }
 
-/// The layer has to be in the state by now: the view takes it when told that it wants one.
-fn new_view(frame: Rect) -> Owned needs { Sys } {
+/// The layer has to be in the state by now: the view takes it when told that it wants one. It hears
+/// where the pointer is if it `tracks` it, whatever is in front of the window, and then also takes files.
+fn new_view(frame: Rect, tracks: bool) -> Owned needs { Sys } {
     let owned = Kit.own_rect(Kit.get(view_class(), sel(c"alloc")), sel(c"initWithFrame:"), frame)
     let view = Obj { raw: owned.raw }
     Kit.send_bool(view, sel(c"setWantsLayer:"), true)
     let redraw_during_resize: i64 = 2
     Kit.send_i64(view, sel(c"setLayerContentsRedrawPolicy:"), redraw_during_resize)
+    if !tracks { return owned }
     let (entered_and_exited, moved, always, in_visible_rect): (u64, u64, u64, u64) = (0x01, 0x02, 0x80, 0x200)
     let nowhere = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 0.0, height: 0.0 } }
     let area = Kit.init_tracking_area(
@@ -147,13 +176,20 @@ fn new_view(frame: Rect) -> Owned needs { Sys } {
         nowhere, entered_and_exited | moved | always | in_visible_rect, view, .None,
     )
     Kit.send_obj(view, sel(c"addTrackingArea:"), pooled(move area))
+    let files = Kit.get_obj(Kit.ns_array(), sel(c"arrayWithObject:"), ns("public.file-url"))
+    Kit.send_obj(view, sel(c"registerForDraggedTypes:"), files)
     owned
 }
 
 // Every method that only says yes, or nothing.
 @target(os: "macos") @c_fn("bmac_yes") pub fn yes(this: Obj, cmd: Sel) -> bool { true }
+@target(os: "macos") @c_fn("bmac_no") pub fn no(this: Obj, cmd: Sel) -> bool { false }
 @target(os: "macos") @c_fn("bmac_yes_to") pub fn yes_to(this: Obj, cmd: Sel, what: Obj) -> bool { true }
 @target(os: "macos") @c_fn("bmac_nothing") pub fn nothing(this: Obj, cmd: Sel) -> Option<Obj> { .None }
+
+@target(os: "macos")
+@c_fn("bmac_whole")
+pub fn whole(this: Obj, cmd: Sel) -> Rect needs { Sys } { Kit.rect_of(this, sel(c"bounds")) }
 
 @target(os: "macos")
 @c_fn("bmac_backing_layer")
@@ -447,6 +483,16 @@ pub fn key_down(this: Obj, cmd: Sel, e: Obj) needs { Sys } {
     if forward { push_key_event(e, true) }
 }
 
+/// AppKit offers Tab with Control held here and nowhere else.
+@target(os: "macos")
+@c_fn("bmac_key_equivalent")
+pub fn key_equivalent(this: Obj, cmd: Sel, e: Obj) -> bool needs { Sys } {
+    let chord = Kit.u64_of(e, sel(c"modifierFlags")) & (FLAG_COMMAND | FLAG_CONTROL)
+    if Kit.u64_of(e, sel(c"type")) != EVENT_KEY_DOWN || Kit.u16_of(e, sel(c"keyCode")) != KEY_TAB || chord != FLAG_CONTROL { return false }
+    key_down(this, cmd, e)
+    true
+}
+
 @target(os: "macos")
 @c_fn("bmac_key_up")
 pub fn key_up(this: Obj, cmd: Sel, e: Obj) needs { Sys } {
@@ -542,9 +588,38 @@ fn button_of(code: u32) -> MouseButton {
     }
 }
 
+/// Whether the event is on the program's title bar, where it has nothing of its own. A click with
+/// Control held is a right click, which is always the program's.
+fn on_free_bar(view: Obj, e: Obj) -> bool needs { Sys } {
+    if Kit.u64_of(e, sel(c"modifierFlags")) & FLAG_CONTROL != 0 { return false }
+    let p = view_point(view, e)
+    with_shell { s =>
+        let taken = p.y < 0.0 || p.y >= s.bar_height
+        for r in s.bar_taken {
+            if p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height { taken = true }
+        }
+        !taken
+    }
+}
+
+/// What a title bar does when it is pressed.
+fn press_bar(e: Obj) needs { Sys } {
+    let Some(window) = the_window() else { return }
+    // The release goes to the window server.
+    with_shell { s => s.activation_click = false }
+    if Kit.i64_of(e, sel(c"clickCount")) != 2 { return Kit.send_obj(window, sel(c"performWindowDragWithEvent:"), e) }
+    let set = Kit.get(Kit.ns_defaults(), sel(c"standardUserDefaults"))
+    match text_of(Kit.find_obj(set, sel(c"stringForKey:"), ns("AppleActionOnDoubleClick"))) {
+        "None" => {}
+        "Minimize" => Kit.send_opt(window, sel(c"performMiniaturize:"), .None)
+        _ => Kit.send_opt(window, sel(c"performZoom:"), .None)
+    }
+}
+
 @target(os: "macos")
 @c_fn("bmac_button_down")
 pub fn button_down(this: Obj, cmd: Sel, e: Obj) needs { Sys } {
+    if Kit.i64_of(e, sel(c"buttonNumber")) == 0 && on_free_bar(this, e) { return press_bar(e) }
     press(this, e, Kit.i64_of(e, sel(c"buttonNumber")), true)
 }
 
@@ -630,4 +705,60 @@ pub fn magnify(this: Obj, cmd: Sel, e: Obj) needs { Sys } {
     }
     let p = view_point(this, e)
     push(.PinchGesture { delta: Kit.real_of(e, sel(c"magnification")).it, phase: phase, x: p.x, y: p.y })
+}
+
+// -- files dragged in -------------------------------------------------------------------------
+
+fn drag_point(view: Obj, drag: Obj) -> Point needs { Kit } {
+    Kit.point_of_point_opt(view, sel(c"convertPoint:fromView:"), Kit.point_of(drag, sel(c"draggingLocation")), .None)
+}
+
+/// Reports where the files are now, and answers what dropping them there would do.
+fn hover(view: Obj, drag: Obj) -> u64 needs { Sys } {
+    let count = with_shell { s => s.dragged }
+    if count == 0 { return DRAG_NOTHING }
+    let p = drag_point(view, drag)
+    push(.FilesHovered { x: p.x, y: p.y, count: count })
+    DRAG_COPY
+}
+
+fn end_hover() needs { Sys } {
+    let count = with_shell { s =>
+        let was = s.dragged
+        s.dragged = 0
+        was
+    }
+    if count > 0 { push(.FilesHoverLeft) }
+}
+
+@target(os: "macos")
+@c_fn("bmac_drag_entered")
+pub fn drag_entered(this: Obj, cmd: Sel, drag: Obj) -> u64 needs { Sys } {
+    // Counted once: Finder's files are looked up one by one, and there can be thousands.
+    let files = files_on(Kit.get(drag, sel(c"draggingPasteboard")))
+    let count = files.len().to_u32()
+    with_shell { s => s.dragged = count }
+    hover(this, drag)
+}
+
+@target(os: "macos")
+@c_fn("bmac_drag_moved")
+pub fn drag_moved(this: Obj, cmd: Sel, drag: Obj) -> u64 needs { Sys } { hover(this, drag) }
+
+@target(os: "macos")
+@c_fn("bmac_drag_exited")
+pub fn drag_exited(this: Obj, cmd: Sel, drag: Option<Obj>) needs { Sys } { end_hover() }
+
+@target(os: "macos")
+@c_fn("bmac_dropped")
+pub fn dropped(this: Obj, cmd: Sel, drag: Obj) -> bool needs { Sys } {
+    let paths = files_on(Kit.get(drag, sel(c"draggingPasteboard")))
+    if paths.is_empty() {
+        end_hover()
+        return false
+    }
+    with_shell { s => s.dragged = 0 }
+    let p = drag_point(this, drag)
+    push(.FilesDropped { x: p.x, y: p.y, paths: move paths })
+    true
 }

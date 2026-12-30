@@ -1,0 +1,173 @@
+/// Updates of the open window. Downloads take their time, so only the task in `Updater.run` looks for
+/// them and installs them. `Screens` hears what comes of it, shows the pill and ends the app when the
+/// new version is there.
+namespace app
+
+priv enum UpdateJob {
+    /// Look for a newer version; `true` when the person asked and is to hear what comes of it, whatever that is.
+    Check(bool)
+    Install
+}
+
+/// What the window is told.
+pub enum UpdateNews {
+    Checking
+    UpToDate
+    Available { version: str, asked: bool }
+    Downloading(str)
+    /// The new version is where the app is, at this path.
+    ReadyToRestart { app: str, version: str }
+    /// Why it came to nothing, as it is said to the person.
+    Failed(str)
+}
+
+/// Both ends of the updater; ends in `release`.
+pub struct Updater {
+    priv jobs: std.sync.Channel<UpdateJob>
+    priv news: std.sync.Channel<UpdateNews>
+    /// The app this program is in.
+    priv running: Option<str>
+}
+
+pub fn Updater.new(running: Option<str>) -> Updater {
+    Updater { jobs: std.sync.Channel.unbounded<UpdateJob>(), news: std.sync.Channel.unbounded<UpdateNews>(), running: running.clone() }
+}
+
+/// Looks for a newer version and says so only when there is one.
+pub fn Updater.check_quietly(u: Updater) { let _ = u.jobs.send(.Check(false)) }
+
+/// Looks for a newer version for the person, who hears what comes of it.
+pub fn Updater.check_now(u: Updater) { let _ = u.jobs.send(.Check(true)) }
+
+pub fn Updater.install_now(u: Updater) { let _ = u.jobs.send(.Install) }
+
+pub fn Updater.try_recv(u: Updater) -> Option<UpdateNews> { u.news.try_recv().ok() }
+
+/// Ends `run`, and a download that is under way.
+pub fn Updater.close(u: Updater) { u.jobs.close() }
+
+pub fn Updater.release(move u: Updater) {
+    let Updater { jobs, news, running: _ } = move u
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+}
+
+/// Works until `close`, and sleeps while there is nothing to do. `notify` is called after each piece of
+/// news.
+pub fn Updater.run(u: Updater, notify: || -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    while next_of(u.jobs) is .Ok(job) {
+        // What was asked for before `close` still comes.
+        if u.jobs.is_closed() { return }
+        match job {
+            .Check(asked) => u.look(asked, notify)
+            .Install => u.install(notify)
+        }
+    }
+}
+
+fn Updater.tell(u: Updater, what: UpdateNews, notify: || -> ()) {
+    let _ = u.news.send(what.clone())
+    notify()
+}
+
+fn Updater.look(u: Updater, asked: bool, notify: || -> ()) needs { std.sys.Env, std.sys.Process } {
+    if asked { u.tell(.Checking, notify) }
+    match (try newer_release({ => !u.jobs.is_closed() })) {
+        .Ok(.Some(release)) => u.tell(.Available { version: release.version.clone(), asked }, notify)
+        .Ok(.None) => if asked { u.tell(.UpToDate, notify) }
+        .Err(e) => if asked { u.tell(.Failed("Update check failed: ${e.why}"), notify) }
+    }
+}
+
+/// Looks again first: the address is that of the newest release, which may be another one by now.
+fn Updater.install(u: Updater, notify: || -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    try {
+        let .Some(release) = newer_release({ => !u.jobs.is_closed() })? else { return u.tell(.UpToDate, notify) }
+        u.tell(.Downloading(release.version.clone()), notify)
+        let done = install_release(release, u.running, { => !u.jobs.is_closed() })?
+        u.tell(.ReadyToRestart { app: done.app.clone(), version: release.version.clone() }, notify)
+    } catch { e => u.tell(.Failed("Update failed: ${e.why}"), notify) }
+}
+
+priv fn run_updates(updater: std.sync.Shared<Updater>) needs { mac.Waker, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    std.sync.Shared.with(updater, { u => u.run(|| mac.wake()) })
+}
+
+/// Whether the window looks for a newer version when it opens: an installed app does, and so does a test
+/// that says where to look. `running` is the app this program is in.
+priv fn checks_at_start(running: Option<str>, on_mac: bool) -> bool needs { std.sys.Env } {
+    if !on_mac || std.sys.Env.var("NAPKIN_NO_UPDATE_CHECK") == .Some("1") { return false }
+    if !(std.sys.Env.var("NAPKIN_DOWNLOAD") ?? "").is_empty() { return true }
+    running.is_some() && Quiet.asked() == .No
+}
+
+// ---- the window's side
+
+/// What the pill says; `None` when there is nothing to update to.
+fn Screens.update_label(s: Screens) -> Option<str> {
+    if s.updating { return .Some("Updating…") }
+    if s.newer is .Some(version) { .Some("Update $version") } else { .None }
+}
+
+fn Screens.check_for_updates(mut s: Screens) needs { mac.Sys, mac.Waker } {
+    if s.updating { return s.tell("Napkin Canvas is being updated") }
+    std.sync.Shared.with(s.updater, { u => u.check_now() })
+}
+
+fn Screens.install_update(mut s: Screens) needs { mac.Sys } {
+    if s.updating { return }
+    s.updating = true
+    std.sync.Shared.with(s.updater, { u => u.install_now() })
+    mac.request_redraw()
+}
+
+/// Takes in what the updater had to say. Returns whether the app has to end, to open again as the new
+/// version.
+fn Screens.hear_updates(mut s: Screens) -> bool needs { mac.Sys, mac.Waker } {
+    while std.sync.Shared.with(s.updater, { u => u.try_recv() }) is .Some(news) {
+        mac.request_redraw()
+        match news {
+            .Checking => s.tell("Checking for updates…")
+            .UpToDate => {
+                s.newer = .None
+                s.updating = false
+                s.tell("Napkin Canvas ${server.VERSION} is up to date")
+            }
+            .Available { version, asked } => {
+                s.newer = .Some(version.clone())
+                if asked { s.tell("Napkin Canvas $version is available") }
+            }
+            .Downloading(version) => {
+                s.newer = .Some(version.clone())
+                // A check that was under way when it was pressed may have ended since.
+                s.updating = true
+            }
+            .Failed(why) => {
+                s.updating = false
+                s.tell(why)
+            }
+            .ReadyToRestart { app, version } => {
+                s.newer = .None
+                s.updating = false
+                if s.comes_back() {
+                    s.reopen = .Some(app.clone())
+                    return true
+                }
+                s.tell("Napkin Canvas $version is installed. Quit and open the app again to use it")
+            }
+        }
+    }
+    false
+}
+
+/// Whether the window would open again as it is now: its tabs are kept, and every edit can be saved.
+fn Screens.comes_back(s: Screens) -> bool {
+    for i in 0..s.tab_count() { if s.tabs[i].is_open() && s.tabs[i].view[0].save_error.is_some() { return false } }
+    s.kept.is_some()
+}
+
+/// Has the new version open once this process has ended, if that is why it ends.
+fn Screens.open_again(mut s: Screens) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(app) = s.reopen.take() else { return }
+    if (try launch(reopen_command(std.sys.Process.pid(), app))) is .Err(why) { warn("cannot open the new version: ${io_text(why)}") }
+}

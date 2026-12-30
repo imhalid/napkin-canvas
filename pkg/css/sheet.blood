@@ -578,7 +578,7 @@ priv fn at_rule(mut d: Db, s: Scope) {
                 d.at = stop
                 d.end = old
                 let w = enter(mut d)
-                font_face(mut d)
+                font_face(mut d, s.layer)
                 leave(mut d, w)
                 return
             }
@@ -685,7 +685,7 @@ priv fn end_descriptor(mut d: Db, old: u32) {
 
 /// No family can have this name; one can have the empty name.
 priv const NAMELESS: str = "\u{0}"
-priv fn font_face(mut d: Db) {
+priv fn font_face(mut d: Db, layer: u32) {
     let f = FontFace { family: NAMELESS, sources: [] }
     while next_descriptor(mut d) is .Some(x) {
         font_descriptor(mut d, mut f, x.0.word) catch { Bad {} => {} }
@@ -693,13 +693,23 @@ priv fn font_face(mut d: Db) {
     }
     if f.family != NAMELESS && f.sources.len() > 0 {
         d.fonts.push(move f)
+        d.font_layers.push(layer)
     }
+}
+/// Once every sheet is read: faces of a stronger layer come later, where they win.
+priv fn settle_fonts(mut d: Db) {
+    let order: Vec<(u32, u64)> = []
+    for i in 0..d.fonts.len() { order.push((d.layers[d.font_layers[i].to_u64()].rank, i)) }
+    order.sort()
+    let all = std.mem.take(mut d.fonts)
+    for o in order { d.fonts.push(all[o.1].clone()) }
 }
 priv fn font_descriptor(mut d: Db, mut f: FontFace, w: W) fails { Bad } {
     match w {
         .FontFamily => {
             let v = font_family(mut d)?
             need_end(d)?
+            if count(v) > 1 { fail Bad {} }
             match item(d, v, 0) {
                 .Str(i) => { f.family = d.names[i.to_u64()].clone() }
                 .Kw(g) => { f.family = word_text(g) }
@@ -710,7 +720,7 @@ priv fn font_descriptor(mut d: Db, mut f: FontFace, w: W) fails { Bad } {
             let list: Vec<FontSource> = []
             loop {
                 match (try font_source(mut d)) {
-                    .Ok(s) => if s is .Some(x) {
+                    .Ok(s) => if s is .Some(x) && (done(d) || peek(d).kind == .Comma) {
                         list.push(x.clone())
                     }
                     .Err(_) => {}
@@ -808,6 +818,7 @@ priv fn font_source(mut d: Db) -> Option<FontSource> fails { Bad } {
     }
     let v = url_value(mut d)?
     let format = ""
+    let known = true
     while peek(d).kind == .Function {
         let f = fn_here(d)
         let w = enter(mut d)
@@ -815,9 +826,15 @@ priv fn font_source(mut d: Db) -> Option<FontSource> fails { Bad } {
         if f == .Format && (t.kind is .Str | .Ident) {
             format = std.text.ascii_lower_str(std.text.from_utf8_lossy(tok_text(d, t)))
         }
+        while f == .Tech && !done(d) {
+            known = known && peek(d).kind == .Ident && is_font_tech(peek(d).word)
+            d.at += 1
+            let _ = eat_comma(mut d)
+        }
         leave(mut d, w)
     }
     let .Url(i) = v else { fail Bad {} }
+    if !known { return .None }
     .Some(.Url { url: d.names[i.to_u64()].clone(), format })
 }
 
@@ -872,9 +889,8 @@ priv fn unicode_ranges(d: Db) -> Vec<(u32, u32)> fails { Bad } {
         while i < s.len() && is_blank(s[i]) {
             i += 1
         }
-        if i >= s.len() || s[i] != ',' {
-            break
-        }
+        if i >= s.len() { break }
+        if s[i] != ',' { fail Bad {} }
         i += 1
     }
     out
@@ -904,6 +920,14 @@ priv fn property_rule(mut d: Db, name: Tok) {
     }
     if r.syntax.is_empty() || !has_inherits || (!r.has_initial && r.syntax != "*") {
         return
+    }
+    // Its first value has to be the same everywhere.
+    if r.syntax != "*" {
+        for i in r.from..r.to {
+            let t = d.toks[i.to_u64()]
+            if t.kind == .Dimension && (t.word is .Em | .Rem | .Ex | .Rex | .Ch | .Rch | .Cap | .Rcap | .Ic | .Ric | .Lh | .Rlh | .Cqw | .Cqh | .Cqi | .Cqb | .Cqmin | .Cqmax) || t.kind == .Function && t.word == .Var { return }
+        }
+        if !is_of_type(mut d, r.from, r.to, r.syntax) { return }
     }
     for i in 0..d.registered.len() {
         if d.registered[i].name == r.name {

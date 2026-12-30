@@ -21,9 +21,6 @@ priv struct QaCard {
 }
 
 @derive(std.Json)
-priv struct QaMenu { folder: str, server: str, others: Vec<str>, more: u64 }
-
-@derive(std.Json)
 priv struct QaInline { artboard_id: str, selector: str, text: str, caret: u64, anchor: Option<u64> }
 
 @derive(std.Json)
@@ -36,13 +33,13 @@ priv struct QaElement { ok: bool = true, element: model.ElementHit, screen: QaRe
 priv struct QaState {
     ok: bool = true
     screen: str = "board"
+    window: QaWindow
     server: str
     window_id: u64
     viewport: Vec<f64>
     scale_factor: f64
     theme: str
     board_name: str
-    boards_menu: Option<QaMenu>
     camera: QaCamera
     tool: str
     fps: f32
@@ -61,11 +58,10 @@ priv struct QaState {
     hud_targets: Vec<QaBox>
 }
 
-/// Carries out a command the way the mouse and keys would, and answers with the state after it.
-pub fn BoardView.on_qa(mut v: BoardView, mut frames: Frames, mut ui: render.Ui, q: QaCommand) -> str needs { AppServices } {
+/// Carries out a command. Returns the answer, or `None` for the state after the next frame.
+pub fn BoardView.on_qa(mut v: BoardView, mut ui: render.Ui, q: QaCommand) -> Option<str> needs { AppServices } {
     v.drain_events(mut ui)
     match q.op {
-        "state" => {}
         "redraw" => { let _ = v.manager.refresh_inline_preview() }
         "move" => v.on_pointer_moved(mut ui, q.at())
         "click" => v.qa_click(mut ui, q.at())
@@ -90,19 +86,12 @@ pub fn BoardView.on_qa(mut v: BoardView, mut frames: Frames, mut ui: render.Ui, 
             v.it.on_wheel(q.dx, q.dy, at, q.zoom)
             if v.it.camera != camera { v.camera_moved_ns = .Some(mac.now_ns()) }
         }
-        "click_hud" => {
-            if v.targets.is_empty() { v.redraw(mut frames, mut ui) }
-            match control_at(v.targets, q.id) {
-                .Ok(at) => v.qa_click(mut ui, at)
-                .Err(refused) => return refused
-            }
+        "click_hud" => match control_at(v.targets, q.id) {
+            .Ok(at) => v.qa_click(mut ui, at)
+            .Err(refused) => return .Some(refused)
         }
-        "element_rect" => return v.qa_element(q)
+        "element_rect" => return .Some(v.qa_element(q))
         "shortcut" => {
-            if q.primary && !q.shift && !q.alt && std.text.lower(q.key) == "o" {
-                v.wants_home = true
-                return "{\"ok\":true}"
-            }
             v.on_shortcut(mut ui, q.key, q.primary, q.shift, q.alt)
             v.it.set_modifiers(false, false)
         }
@@ -115,10 +104,9 @@ pub fn BoardView.on_qa(mut v: BoardView, mut frames: Frames, mut ui: render.Ui, 
             v.type_text(mut ui, q.text)
             let _ = v.manager.refresh_inline_preview()
         }
-        _ => return refusal("unknown op: ${q.op}")
+        _ => return .Some(refusal("unknown op: ${q.op}"))
     }
-    v.redraw(mut frames, mut ui)
-    std.json.encode(v.qa_state())
+    .None
 }
 
 fn BoardView.qa_click(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
@@ -135,7 +123,7 @@ fn BoardView.qa_element(mut v: BoardView, q: QaCommand) -> str needs { AppServic
     std.json.encode(QaElement { element: hit.clone(), screen: rect_of(screen) })
 }
 
-fn BoardView.qa_state(v: BoardView) -> QaState needs { mac.Sys } {
+fn BoardView.qa_state(v: BoardView, window: QaWindow) -> QaState needs { mac.Sys } {
     let camera = v.it.camera
     let cards: Vec<QaCard> = []
     for c in v.board.cards {
@@ -143,12 +131,6 @@ fn BoardView.qa_state(v: BoardView) -> QaState needs { mac.Sys } {
             id: c.id.clone(), code: c.code.clone(), kind: c.kind, title: c.title.clone(), text: c.text.clone(), html_path: c.html_path.clone(),
             screen: rect_of(render.world_to_screen_rect(camera, c.rect())),
         })
-    }
-    let menu: Option<QaMenu> = .None
-    if v.menu is .Some(open) {
-        let others: Vec<str> = []
-        for b in open.others { others.push(b.folder.clone()) }
-        menu = .Some(QaMenu { folder: open.menu.folder.clone(), server: open.menu.server.clone(), others, more: open.menu.more })
     }
     let inline: Option<QaInline> = .None
     if v.manager.inline_editor is .Some(e) {
@@ -161,8 +143,8 @@ fn BoardView.qa_state(v: BoardView) -> QaState needs { mac.Sys } {
     }
     let (w, h) = viewport()
     QaState {
-        server: v.server_url.clone(), window_id: mac.window_id(), viewport: [w, h], scale_factor: mac.scale_factor(),
-        theme: if v.theme.is_dark() { "dark" } else { "light" }, board_name: v.name.clone(), boards_menu: menu,
+        window: window.clone(), server: v.server_url.clone(), window_id: mac.window_id(), viewport: [w, h], scale_factor: mac.scale_factor(),
+        theme: if v.theme.is_dark() { "dark" } else { "light" }, board_name: v.name.clone(),
         camera: QaCamera { x: camera.x, y: camera.y, z: camera.z }, tool: tool_name(v.it.tool), fps: v.fps, frame: v.stats.clone(),
         active_artboard_id: v.it.active_artboard_id.clone(), selected_cards: v.it.selected_cards.clone(),
         selected_element: v.it.selected_element.clone(), hovered_element: v.it.hovered_element.clone(), inline_editor: inline, card_editor: card_text,

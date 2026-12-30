@@ -375,20 +375,25 @@ pub fn ArtboardCache.load_image_cached(mut c: ArtboardCache, path: str) -> CardI
 }
 
 fn ArtboardCache.decode_svg(mut c: ArtboardCache, path: str, bytes: [u8]) -> sk.Image needs { sk.Lib } fails { RenderError } {
+    c.raster_svg(path, bytes, SVG_RASTER_EDGE)?.0
+}
+
+/// An SVG with its longest side at `edge` px, and its size in CSS px. The caller frees the image.
+pub fn ArtboardCache.raster_svg(mut c: ArtboardCache, path: str, bytes: [u8], edge: f32) -> (sk.Image, [u32; 2]) needs { sk.Lib } fails { RenderError } {
     let .Some(picture) = doc.record_svg(mut c.engine, bytes, doc.url_of_path(path)) else {
         fail RenderError.Decode { path: path.clone(), reason: "not an SVG image" }
     }
     let longest = std.num.max(picture.size[0], picture.size[1]).to_f32()
-    let scale = std.f32.max(MIN_RASTER_SCALE, std.f32.min(SVG_RASTER_EDGE / longest, 64.0))
+    let scale = std.f32.max(MIN_RASTER_SCALE, std.f32.min(edge / longest, 64.0))
     let image = try { rasterize_picture(picture.picture, picture.size, scale, gfx.TRANSPARENT)? }
     picture.picture.free()
     match image {
-        .Ok(i) => i
+        .Ok(i) => (i, picture.size)
         .Err(why) => fail why
     }
 }
 
-priv fn is_svg(path: str, bytes: [u8]) -> bool {
+pub fn is_svg(path: str, bytes: [u8]) -> bool {
     let lower = std.text.ascii_lower_str(path)
     if lower.ends_with(".svg") || lower.ends_with(".svgz") { return true }
     let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 512)]).replace("\u{feff}", "").trim()

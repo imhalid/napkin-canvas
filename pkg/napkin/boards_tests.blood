@@ -12,17 +12,21 @@ fn listed(folder: str, opens: u32) -> model.BoardRecord {
 
 test "a board is opened by name only when one board has it" {
     provide { std.sys.Host, std.sys.FsSys, Sys } {
-        let here = std.sys.cwd()?
-        let name = std.text.upper(file_name(here))
-        let known: Vec<model.BoardRecord> = [listed(here, 1), listed("/nowhere/deck", 1)]
-        let .Some(found) = board_named(known, name)? else { fail failure("unexpected") }
-        assert found.folder == here
+        let scratch = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move scratch)
+        let alpha = std.path.join(scratch.path(), "Alpha")
+        std.sys.Fs.make_dir_all(alpha)?
+        let missing = std.path.join(scratch.path(), "missing-deck")
+        let known: Vec<model.BoardRecord> = [listed(alpha, 1), listed(missing, 1)]
+        let .Some(found) = board_named(known, "ALPHA")? else { fail failure("unexpected") }
+        assert found.folder == alpha
         // A board whose folder is gone, a name nobody has and a path are not names.
-        for other in ["deck", "no-such-board", "some/deck", "../deck", "/deck"] { assert board_named(known, other)? is .None }
+        for other in ["missing-deck", "deck", "no-such-board", "some/deck", "../deck", "/deck"] { assert board_named(known, other)? is .None }
 
         // Two boards with one name: neither is guessed.
-        let parent = std.path.parent(here)?
-        let .Err(why) = (try board_named([listed(parent, 1), listed(parent, 1)], file_name(parent))) else { fail failure("unexpected") }
+        let beta = std.path.join(scratch.path(), "beta")
+        std.sys.Fs.make_dir_all(beta)?
+        let .Err(why) = (try board_named([listed(beta, 1), listed(beta, 1)], "beta")) else { fail failure("unexpected") }
         assert why.message.starts_with("2 boards are called")
         assert why.message.split("napkin open").len() == 3
     }

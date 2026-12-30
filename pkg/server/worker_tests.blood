@@ -52,13 +52,11 @@ test "edits of one artboard at the same time are all kept, whatever the workers 
     provide { sk.Lib, Machine } {
         let failure = in_temp { root: str =>
             let workers = DocWorkers.new(4)
-            let guard = watcher.SelfWriteGuard.new()
             let outcome: Result<(), Trouble> = scope {
                 let asking = fork { edit_together(workers, root) }
-                workers.run(4, guard)
+                workers.run(4)
                 std.tasks.Task.join_ok(move asking)
             }
-            guard.release()
             workers.release()
             said(move outcome)
         }
@@ -106,7 +104,9 @@ priv fn edit_together(workers: DocWorkers, root: str) -> Result<(), Trouble> nee
 
 priv fn edit_one(workers: DocWorkers, page: Page, i: u64, failed: std.sync.Atomic<u64>) needs { std.sys.Fs } {
     let patch = src.StylePatch { selector: .Some("#p$i"), text: .Some("new $i") }
-    if (try workers.patch(page, patch, .None, { => true })) is .Err(_) { let _ = failed.fetch_add(1, std.sync.Ordering.SeqCst) }
+    let guard = watcher.SelfWriteGuard.new()
+    defer guard.release()
+    if (try workers.patch(guard, page, patch, .None, { => true })) is .Err(_) { let _ = failed.fetch_add(1, std.sync.Ordering.SeqCst) }
 }
 
 priv fn draw_one(workers: DocWorkers, page: Page, i: u64, failed: std.sync.Atomic<u64>) needs { std.sys.Fs } {

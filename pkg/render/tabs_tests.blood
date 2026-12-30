@@ -1,0 +1,331 @@
+namespace render
+
+fn labels_of(names: [str]) -> Vec<TabLabel> {
+    let out: Vec<TabLabel> = []
+    for name in names { out.push(TabLabel { name: name.clone() }) }
+    out
+}
+
+fn many_labels(count: u64) -> Vec<TabLabel> {
+    let out: Vec<TabLabel> = []
+    for i in 0..count { out.push(TabLabel { name: "Presentation of part $i" }) }
+    out
+}
+
+fn row_of(mut ui: Ui, width: f32, labels: [TabLabel]) -> TabRow needs { sk.Lib } { TabRow.new(mut ui, (width, 40.0), 90.0, labels) }
+
+/// The targets of a strip as it is drawn.
+fn strip_targets(s: TabStrip, mut ui: Ui) -> Vec<HudHitTarget> needs { sk.Lib } {
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, s.viewport.0, s.viewport.1))
+    let targets = draw_tab_strip(mut c, s, mut ui)
+    let _ = c.finish()
+    targets
+}
+
+test "tabs are as wide as their names, then the widest give way" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let labels = labels_of(["deck", "Brand sheet for the spring campaign", "Pitch"])
+        let wide = row_of(mut ui, 1440.0, labels)
+        assert wide.tabs[1].w > wide.tabs[2].w && wide.max_scroll == 0.0
+        assert wide.tabs[0].x == 90.0
+        for i in 1..3u64 { assert wide.tabs[i].x > wide.tabs[i - 1].right() }
+        // The button follows the last tab.
+        assert wide.plus.x > wide.tabs[2].right() && wide.plus.x < wide.tabs[2].right() + 12.0
+
+        let tight = row_of(mut ui, 520.0, labels)
+        assert tight.tabs[0].w == wide.tabs[0].w && tight.tabs[2].w == wide.tabs[2].w && tight.tabs[1].w < wide.tabs[1].w
+        assert tight.max_scroll == 0.0
+        ui.free()
+    }
+}
+
+test "many tabs scroll, and the button and a free part stay in the window" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let labels = many_labels(30)
+        for width in [700.0f32, 1024.0f32, 1440.0f32] {
+            let row = row_of(mut ui, width, labels)
+            assert row.max_scroll > 0.0
+            assert row.plus.right() + 40.0 < width.to_f64()
+            assert row.area.right() <= row.plus.x
+            // Every tab can be brought into view as a whole.
+            for i in 0..labels.len() {
+                let scroll = row.scroll_to_show(i, 0.0)
+                assert scroll >= 0.0 && scroll <= row.max_scroll
+                assert row.tabs[i].x - scroll >= row.area.x - 0.01 && row.tabs[i].right() - scroll <= row.area.right() + 0.01
+                // One in view stays where it is.
+                assert row.scroll_to_show(i, scroll) == scroll
+            }
+        }
+        assert row_of(mut ui, 1440.0, []).tabs.is_empty()
+        ui.free()
+    }
+}
+
+test "squeezed tabs keep a width that tells their names" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let labels = some_labels(15)
+        let natural = row_of(mut ui, 9000.0, labels)
+        assert natural.max_scroll == 0.0
+        for width in [420.0f32, 640.0f32, 1024.0f32, 1440.0f32] {
+            for count in [1u64, 3, 8, 15] {
+                let row = row_of(mut ui, width, labels[..count])
+                for i in 0..count {
+                    let (w, own) = (row.tabs[i].w, natural.tabs[i].w)
+                    // A short name gives nothing away, and a long one keeps the least width.
+                    if own <= 132.0 { assert w == own } else { assert w >= 132.0 && w <= own }
+                }
+                // It scrolls only when all are as narrow as they get.
+                if row.max_scroll > 0.0 { for t in row.tabs { assert t.w <= 132.0 } }
+            }
+        }
+        ui.free()
+    }
+}
+
+test "a cut name fills its tab, and ends under the close button" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            for live in [false, true] {
+                let labels = many_labels(15)
+                labels[1].live = live
+                let row = TabRow.new(mut ui, (1440.0, 38.0), 90.0, labels)
+                assert row.tabs[1].w == 132.0
+                for front in [0u64, 1] {
+                    let still = shot_of_strip(mut ui, theme, row, labels, front, "")
+                    let hot = shot_of_strip(mut ui, theme, row, labels, front, "tab:1")
+                    let r = row.tabs[1]
+                    let from = if live { 24.0 } else { 12.0 }
+                    // Nothing before the name but the dot, and little left free at both sides.
+                    if !live { assert still.inked_in(r.x + 3.0, r.x + 11.0) == 0 }
+                    assert still.inked_in(r.x + from, r.x + from + 8.0) > 0
+                    assert still.inked_in(r.right() - 24.0, r.right() - 12.0) > 0 && still.inked_in(r.right() - 11.0, r.right() - 3.0) == 0
+                    // Under the pointer the name is as before up to the fade, and there is nothing of it at the button.
+                    assert hot.inked_in(r.x + from, r.x + from + 60.0) > 60 && hot.inked_in(r.right() - 26.0, r.right() - 22.0) == 0
+                    assert has_target(hot.targets, "tab-close:1") && !has_target(still.targets, "tab-close:1")
+                }
+            }
+        }
+        ui.free()
+    }
+}
+
+fn shot_of_strip(mut ui: Ui, theme: Theme, row: TabRow, labels: [TabLabel], front: u64, hovered: str) -> Shot needs { sk.Lib } {
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 1440.0, 38.0))
+    let targets = draw_tab_strip(mut c, TabStrip { viewport: (1440.0, 38.0), height: 38.0, theme, row, labels, front: .Some(front), hovered: .Some(hovered) }, mut ui)
+    Shot { targets, px: shot.pixels_of_picture(c.finish(), ui.images, 1440, 38), w: 1440 }
+}
+
+/// How many points between two places of a tab, at the height of its name, are unlike the tab itself: they
+/// belong to a name, a dot or a button.
+priv fn Shot.inked_in(s: Shot, from: f64, to: f64) -> u64 {
+    // Above the name.
+    let fill = s.light_at(from.to_u64(), 7)
+    let out: u64 = 0
+    for x in from.to_u64()..to.to_u64() { for y in 11..28u64 { if (s.light_at(x, y) - fill).abs() > 60 { out += 1 } } }
+    out
+}
+
+test "a held tab takes the place of the one it covers by half" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let row = row_of(mut ui, 1440.0, labels_of(["one", "a name that is longer", "three"]))
+        assert row.place_of(0, row.tabs[0].x) == 0
+        assert row.place_of(0, row.tabs[1].center().x - row.tabs[0].w - 1.0) == 0
+        assert row.place_of(0, row.tabs[1].center().x - row.tabs[0].w + 1.0) == 1
+        assert row.place_of(0, 5000.0) == 2
+        assert row.place_of(2, row.tabs[1].center().x - 1.0) == 1
+        assert row.place_of(2, -50.0) == 0
+        ui.free()
+    }
+}
+
+test "a tab closes by its button, which is there under the pointer" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let labels = labels_of(["deck", "שלום", "品牌手册"])
+        labels[1].live = true
+        let row = row_of(mut ui, 1440.0, labels)
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            let s = TabStrip { viewport: (1440.0, 900.0), height: 40.0, theme, row, labels, front: .Some(0) }
+            let still = strip_targets(s, mut ui)
+            for t in still { assert !t.id.starts_with(TAB_CLOSE_PREFIX) }
+            assert hit_id(still, row.tabs[2].center()) == "tab:2" && hit_id(still, row.plus.center()) == TAB_NEW
+            s.hovered = .Some("tab:1")
+            let hot = strip_targets(s, mut ui)
+            let close = find_target(hot, "tab-close:1")
+            assert is_inside(close, row.tabs[1]) && hit_id(hot, close.center()) == "tab-close:1"
+            assert hit_id(hot, row.tabs[1].center()) == "tab:1" && !has_target(hot, "tab-close:0")
+            // Nothing is there that the row does not show.
+            s.carried = .Some((1, 300.0))
+            let held = strip_targets(s, mut ui)
+            assert find_target(held, "tab:1").x == 300.0 && !has_target(held, "tab-close:1")
+        }
+        ui.free()
+    }
+}
+
+test "scrolled tabs take no presses outside of the row" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let labels = many_labels(30)
+        let row = row_of(mut ui, 900.0, labels)
+        let targets = strip_targets(TabStrip { viewport: (900.0, 600.0), height: 40.0, theme: Theme.DARK, row, labels, front: .Some(12), scroll: 333.0 }, mut ui)
+        for t in targets {
+            if t.id.starts_with(TAB_PREFIX) { assert t.rect.x >= row.area.x && t.rect.right() <= row.area.right() }
+        }
+        assert hit_id(targets, model.Point.new(20.0, 20.0)) == "" && hit_id(targets, row.plus.center()) == TAB_NEW
+        ui.free()
+    }
+}
+
+test "the menu of a tab stays in the window" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        let labels = many_labels(5)
+        for width in [420.0f32, 1440.0f32] {
+            let row = row_of(mut ui, width, labels)
+            for i in 0..5u64 {
+                let s = TabStrip { viewport: (width, 600.0), height: 40.0, theme: Theme.LIGHT, row, labels, front: .Some(0), menu: .Some(i) }
+                s.scroll = row.scroll_to_show(i, 0.0).to_f32()
+                let targets = strip_targets(s, mut ui)
+                let panel = find_target(targets, TAB_MENU)
+                assert is_inside(panel, model.Rect.new(0.0, 40.0, width.to_f64(), 560.0))
+                for id in [TAB_MENU_REVEAL, TAB_MENU_COPY_PATH, TAB_MENU_COPY_ADDRESS, TAB_MENU_WINDOW, TAB_MENU_CLOSE] {
+                    assert is_inside(find_target(targets, id), panel) && hit_id(targets, find_target(targets, id).center()) == id
+                }
+            }
+        }
+        ui.free()
+    }
+}
+
+const SOME_NAMES: [str; 15] = [
+    "Pitch deck", "שלום עולם", "品牌手册", "Landing page", "Brand", "A very long name of a board that nobody can read in full",
+    "Осенний каталог", "Roadmap 2027", "מצגת למשקיעים בתל אביב", "春季产品发布会演示文稿", "Onboarding", "Icons", "Report", "Tideline", "Demo",
+]
+
+fn some_labels(count: u64) -> Vec<TabLabel> {
+    let labels = labels_of(SOME_NAMES[..count])
+    if count > 1 { labels[count - 2].live = true }
+    labels
+}
+
+/// A strip in a window of this width, with the tab `front` in view.
+fn some_strip(mut ui: Ui, theme: Theme, width: f32, labels: [TabLabel], front: u64) -> (TabRow, f32) needs { sk.Lib } {
+    let row = TabRow.new(mut ui, (width, 38.0), 90.0, labels)
+    let scroll = row.scroll_to_show(front, 0.0).to_f32()
+    (row, scroll)
+}
+
+test "the front tab stands out, the others lie on the row, and nothing leaves it" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let ui = Ui.new()
+        for theme in [Theme.DARK, Theme.LIGHT] {
+            for width in [420.0f32, 760.0f32, 1440.0f32] {
+                for count in [1u64, 3, 8, 15] {
+                    for front in [0u64, count / 2, count - 1] {
+                        let labels = some_labels(count)
+                        let (row, scroll) = some_strip(mut ui, theme, width, labels, front)
+                        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, width, 60.0))
+                        c.clear(gfx.rgb(0xff00ff))
+                        let targets = draw_tab_strip(mut c, TabStrip { viewport: (width, 60.0), height: 38.0, theme, row, labels, front: .Some(front), scroll }, mut ui)
+                        let s = Shot { targets, px: shot.pixels_of_picture(c.finish(), ui.images, width.to_i32(), 60), w: width.to_u64() }
+
+                        // Beside the name, at half its height.
+                        let r = find_target(s.targets, "tab:$front")
+                        assert !s.close((r.x + 6.0).to_u64(), 19, theme.strip_bg)
+                        for i in 0..count {
+                            if i == front || !has_target(s.targets, "tab:$i") { continue }
+                            let other = find_target(s.targets, "tab:$i")
+                            if other.w > 40.0 && other.x > row.area.x + 24.0 && other.right() < row.area.right() - 24.0 {
+                                assert s.close((other.x + 6.0).to_u64(), 19, theme.strip_bg)
+                            }
+                        }
+                        // The name of the front tab can be read.
+                        assert s.inked(r) > 20
+                        // Room for the window's buttons, and the board under the row.
+                        for x in [4u64, 40, 80] { assert s.close(x, 19, theme.strip_bg) }
+                        for x in 0..width.to_u64() { assert s.close(x, 58, gfx.rgb(0xff00ff)) }
+                    }
+                }
+            }
+        }
+        ui.free()
+    }
+}
+
+/// With `PAINT_OUT`, a folder, the row and the picker are drawn there to be looked at.
+test "pictures of the row and the picker" {
+    provide { sk.Lib, std.sys.Host } {
+        let .Some(to) = std.sys.Env.var("PAINT_OUT") else { return }
+        let ui = Ui.new()
+        for (theme, name) in [(Theme.DARK, "dark"), (Theme.LIGHT, "light")] {
+            let strips: [(f32, u64, u64, str); 12] = [
+                (1440.0, 1, 0, ""), (1440.0, 3, 1, "tab-close:0"), (1440.0, 8, 0, "tab:5"), (1440.0, 8, 5, "tab:5"), (1440.0, 15, 3, "tab:5"), (1440.0, 15, 14, ""),
+                (640.0, 1, 0, ""), (640.0, 3, 2, ""), (640.0, 8, 5, "tab:5"), (640.0, 8, 0, "tab:1"), (640.0, 15, 0, ""), (640.0, 15, 8, "tab:7"),
+            ]
+            let c = frame_canvas((1440.0, 920.0), 2.0)
+            c.clear(theme.canvas_bg)
+            let top: f32 = 0.0
+            for (width, count, front, hovered) in strips {
+                let labels = some_labels(count)
+                let (row, scroll) = some_strip(mut ui, theme, width, labels, front)
+                let _ = c.save()
+                c.translate(0.0, top)
+                c.clip_rect(0.0, 0.0, width, 38.0)
+                let _ = draw_tab_strip(mut c, TabStrip { viewport: (width, 38.0), height: 38.0, theme, row, labels, front: .Some(front), hovered: .Some(hovered), scroll }, mut ui)
+                c.restore()
+                top += 54.0
+            }
+            // The menu, over the board.
+            let labels = some_labels(3)
+            let (row, _) = some_strip(mut ui, theme, 1440.0, labels, 0)
+            c.translate(0.0, top)
+            let _ = draw_tab_strip(mut c, TabStrip { viewport: (1440.0, 270.0), height: 38.0, theme, row, labels, front: .Some(0), hovered: .Some(TAB_MENU_COPY_ADDRESS), menu: .Some(0) }, mut ui)
+            save_picture("$to/tabs-$name.png", move c, ui, 2880, 1840)?
+
+            for (size, wide) in [((1440.0f32, 860.0f32), "wide"), ((520.0f32, 560.0f32), "narrow")] {
+                picture_of_picker("$to/picker-$name-$wide.png", theme, size, mut ui)?
+            }
+        }
+        ui.free()
+    }
+}
+
+fn save_picture(path: str, move c: gfx.Canvas, ui: Ui, w: i32, h: i32) needs { sk.Lib, std.sys.Fs } fails { RenderError, std.sys.IoError } {
+    let image = shot.image_of_picture(c.finish(), ui.images, w, h)
+    let png: Result<Vec<u8>, RenderError> = try encode_png(image)
+    image.free()
+    std.sys.Fs.write_atomic(path, png?)?
+}
+
+fn picture_of_picker(path: str, theme: Theme, size: (f32, f32), mut ui: Ui) needs { sk.Lib, std.sys.Fs } fails { RenderError, std.sys.IoError } {
+    let cards = [
+        some_card("Pitch deck"), some_card("שלום עולם"), some_card("品牌手册"), some_card("Landing page"), some_card("מצגת למשקיעים בתל אביב"),
+        some_card("春季产品发布会演示文稿"), some_card("A very long name of a board that nobody can read in full"), some_card("Осенний каталог"), some_card("Demo"),
+    ]
+    cards[2].detail = "Open now"
+    let home = some_home(theme, size, cards, [])
+    home.selected = .Some(1)
+    let c = frame_canvas(size, 2.0)
+    c.clear(theme.canvas_bg)
+    let _ = draw_picker(mut c, home, mut ui)
+    save_picture(path, move c, ui, (size.0 * 2.0).to_i32(), (size.1 * 2.0).to_i32())?
+}
+
+priv fn Shot.light_at(s: Shot, x: u64, y: u64) -> i64 {
+    let i = (y * s.w + x) * 4
+    s.px[i].to_i64() + s.px[i + 1].to_i64() + s.px[i + 2].to_i64()
+}
+
+/// How many points of the tab at `r` belong to its name: they are unlike what it is filled with.
+priv fn Shot.inked(s: Shot, r: model.Rect) -> u64 {
+    let fill = s.light_at((r.x + 6.0).to_u64(), 19)
+    let out: u64 = 0
+    for x in (r.x + 24.0).to_u64()..(r.right() - 24.0).to_u64() { for y in 11..28u64 { if (s.light_at(x, y) - fill).abs() > 150 { out += 1 } } }
+    out
+}

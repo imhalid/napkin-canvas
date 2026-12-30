@@ -113,7 +113,7 @@ priv fn lines_with_letter(mut e: Eng, s: css.Styles, id: u64, p: u64, at: u64, l
 /// The lines beside a letter, which goes down with the first of them where that makes room for annotations.
 /// `was` is how far it has gone already. Returns how far it is now.
 priv fn beside_letter(mut e: Eng, s: css.Styles, p: u64, at: u64, letter: u32, bfc: u64, ox: f32, oy: f32, cw: f32, opts: txt.LineOptions, was: f32) -> f32 {
-    e.text[at] = e.prep[p].lines(s, cw, bands(e, bfc, ox, oy, cw), opts)
+    e.text[at] = e.prep[p].lines(s, cw, bands(e, bfc, ox, oy, cw), opts, e.outlines)
     let by = e.text[at].sunk - was
     if by.abs() < 0.005 { return was }
     let i = e.bfcs[bfc].len()
@@ -124,6 +124,6 @@ priv fn beside_letter(mut e: Eng, s: css.Styles, p: u64, at: u64, letter: u32, b
         break
     }
     e.boxes[letter.to_u64()].border.y += by
-    e.text[at] = e.prep[p].lines(s, cw, bands(e, bfc, ox, oy, cw), opts)
+    e.text[at] = e.prep[p].lines(s, cw, bands(e, bfc, ox, oy, cw), opts, e.outlines)
     was + by
 }

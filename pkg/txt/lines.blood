@@ -2,13 +2,15 @@
 namespace txt
 
 /// Room taken from the left and the right anywhere between `top` and `bottom`.
-priv fn taken(bands: Vec<Band>, top: f32, bottom: f32) -> (f32, f32) {
+priv fn taken(bands: Vec<Band>, shapes: Vec<Vec<[f32; 4]>>, width: f32, top: f32, end: f32) -> (f32, f32) {
     let l: f32 = 0.0
     let r: f32 = 0.0
+    // A line has some height, or it would touch what ends where it starts.
+    let bottom = std.f32.max(end, top + 0.015625)
     for b in bands {
-        if b.top < std.f32.max(bottom, top + 0.015625) && b.bottom > top {
+        if b.top < bottom && b.bottom > top {
             if b.shaped {
-                let d = depth(b, top, bottom)
+                let d = depth(b, shapes[b.shape.to_u64()], width, top, bottom)
                 l = std.f32.max(l, std.f32.min(d, b.left))
                 r = std.f32.max(r, std.f32.min(d, b.right))
                 continue
@@ -19,14 +21,22 @@ priv fn taken(bands: Vec<Band>, top: f32, bottom: f32) -> (f32, f32) {
     }
     (l, r)
 }
+priv fn taken_by_shape(bands: Vec<Band>, top: f32, bottom: f32) -> bool {
+    for b in bands { if b.shaped && b.top < bottom && b.bottom > top { return true } }
+    false
+}
 /// The most a float's shape takes between two heights.
-priv fn depth(b: Band, top: f32, bottom: f32) -> f32 {
+priv fn depth(b: Band, pieces: Vec<[f32; 4]>, width: f32, from: f32, to: f32) -> f32 {
     let out: f32 = 0.0
-    for e in b.edges {
-        let (y1, d1, y2, d2) = if e[0] <= e[2] { (e[0], e[1], e[2], e[3]) } else { (e[2], e[3], e[0], e[1]) }
-        if y1 >= bottom && y1 > top || y2 <= top && y2 < bottom { continue }
-        out = std.f32.max(out, if y1 < top { d1 + (d2 - d1) * (top - y1) / (y2 - y1) } else { d1 })
-        out = std.f32.max(out, if y2 > bottom { d1 + (d2 - d1) * (bottom - y1) / (y2 - y1) } else { d2 })
+    let top = from - b.y
+    let bottom = to - b.y
+    let right = b.right > 0.0
+    for e in pieces {
+        if e[1] >= bottom && e[3] >= bottom || e[1] <= top && e[3] <= top { continue }
+        let (x1, y1, x2, y2) = if e[1] <= e[3] { (e[0], e[1], e[2], e[3]) } else { (e[2], e[3], e[0], e[1]) }
+        let a = b.x + if y1 < top { x1 + (x2 - x1) * (top - y1) / (y2 - y1) } else { x1 }
+        let z = b.x + if y2 > bottom { x1 + (x2 - x1) * (bottom - y1) / (y2 - y1) } else { x2 }
+        out = std.f32.max(out, if right { width - std.f32.min(a, z) } else { std.f32.max(a, z) })
     }
     out
 }
@@ -35,7 +45,12 @@ priv fn next_edge(bands: Vec<Band>, y: f32) -> f32 {
     let out: f32 = std.f32.INFINITY
     for b in bands {
         if b.bottom > y {
-            let next = if b.shaped && b.top <= y { std.f32.min(b.bottom, y + 1.0) } else { b.bottom }
+            let next = b.bottom
+            if b.shaped && b.top <= y {
+                // One of a great height is gone down in larger steps, and far down a pixel is no step.
+                let step = y + std.f32.max(1.0, (b.bottom - b.top) / 4096.0)
+                if step > y && step < next { next = step }
+            }
             if next < out { out = next }
         }
     }
@@ -78,7 +93,7 @@ priv fn fit_of(t: css.TextStyle) -> Fit {
     if t.align is .Start | .Left && last is .Start | .Left { .Show } else { .Ends }
 }
 
-priv fn set_lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts: LineOptions) -> Paragraph {
+priv fn set_lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts: LineOptions, shapes: Vec<Vec<[f32; 4]>>) -> Paragraph {
     let out = Paragraph { width, colored: p.colored.clone() }
     if p.items.is_empty() { return out }
     let t = p.style.to_u64()
@@ -95,7 +110,7 @@ priv fn set_lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts
     out.xy.reserve(p.glyphs.len() * 2 + 8)
     out.clusters.reserve(p.glyphs.len() + 4)
     out.stops.reserve(p.text.len() + 16)
-    let plan = if opts.skip == 0.0 { plan_lines(p, s.all[t].text.wrap, width, if hanging { 0.0 } else { indent }, bands, align is .Justify) } else { [] }
+    let plan = if opts.skip == 0.0 { plan_lines(p, s.all[t].text.wrap, width, if hanging { 0.0 } else { indent }, bands, shapes, align is .Justify) } else { [] }
     // A clamped block that does not fit is not balanced.
     if opts.clamp > 0 && (opts.more || plan.len() > opts.clamp.to_u64()) { plan = [] }
     let at = first_pos(p)
@@ -115,7 +130,7 @@ priv fn set_lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts
     while !at_end(p, at) {
         if near.len() > 4 {
             let rest: Vec<Band> = []
-            for i in 0..near.len() { if near[i].bottom > y { rest.push(near[i].clone()) } }
+            for i in 0..near.len() { if near[i].bottom > y { rest.push(near[i]) } }
             if rest.len() < near.len() { near = move rest }
         }
         let first = out.lines.is_empty()
@@ -125,8 +140,10 @@ priv fn set_lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts
         let tall = strut
         let before = sizes(out)
         let solid = d.solid
+        // A line that came out lower than the one tried beside a shape has more room there: once more, as high as it is.
+        let eased = false
         while true {
-            let gone = taken(near, y, y + tall)
+            let gone = taken(near, shapes, width, y, y + tall)
             let avail = width - gone.0 - gone.1 - more
             let k = out.lines.len()
             let cut = if k < plan.len() && !plan[k].known {
@@ -170,11 +187,21 @@ priv fn set_lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts
             if scale != 1.0 { grown[0].tab_at = tabs_of(if first && p.first.len() > 0 { p.first[0] } else { p }, cut, more) }
             let h = if scale != 1.0 { cut.trim *= scale; place_line(grown[0], s, mut d, mut out, cut, slot, frame) } else if first && p.first.len() > 0 { place_line(p.first[0], s, mut d, mut out, cut, slot, frame) } else { place_line(p, s, mut d, mut out, cut, slot, frame) }
             if h > tall && !near.is_empty() {
-                let now = taken(near, y, y + h)
+                let now = taken(near, shapes, width, y, y + h)
                 if now.0 != gone.0 || now.1 != gone.1 {
                     roll_back(mut out, before)
                     d.solid = solid
                     tall = h
+                    continue
+                }
+            }
+            if h < tall && tall > strut && !eased && taken_by_shape(near, y, y + tall) {
+                let now = taken(near, shapes, width, y, y + std.f32.max(h, strut))
+                if now.0 != gone.0 || now.1 != gone.1 {
+                    roll_back(mut out, before)
+                    d.solid = solid
+                    tall = std.f32.max(h, strut)
+                    eased = true
                     continue
                 }
             }

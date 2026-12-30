@@ -24,6 +24,13 @@ fn Harness.call_in(h: Harness, project: str, op: str, agent: str, body: str) -> 
     said
 }
 
+/// Asks for `op` as `napkin mcp` does, naming a board; the deck's project is each board's own.
+fn Harness.on(h: Harness, board: str, op: str, agent: str, body: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    let text = body.replace("'", "\"")
+    let place = if board.is_empty() { "" } else { "X-Canvas-Board: $board\r\n" }
+    h.raw("POST /api/$op HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\nX-Canvas-Agent: $agent\r\n${place}Connection: close\r\n\r\n$text")?
+}
+
 /// [[server.Harness.call]] that must succeed.
 fn Harness.ok(h: Harness, op: str, agent: str, body: str) -> Said needs { std.sys.Net } fails { Trouble } {
     let said = h.call(op, agent, body)?

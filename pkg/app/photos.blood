@@ -1,0 +1,413 @@
+/// Picture files and pages become images on worker threads, so that the one that draws never waits for a file.
+///
+/// The thread that draws submits jobs to a `PhotoPool` and collects what came of them. It keeps few under way at a time
+/// (`Gallery`), so that what comes on screen next does not wait behind a thousand others.
+namespace app
+
+/// The most of a file that is read, whatever a card says is a picture.
+priv const MOST_PHOTO_FILE: u64 = 256 * 1024 * 1024
+/// Images of pages that a worker keeps for the next page.
+priv const KEPT_PAGE_IMAGES: u64 = 32 * 1024 * 1024
+/// An SVG has no pixels of its own: it counts as an image with this longest side.
+priv const SVG_EDGE: u32 = 4096
+/// Raise it when what is kept of a page is another thing.
+priv const PAGE_VERSION: u32 = 1
+
+/// What a worker is to make.
+pub enum PhotoWork {
+    /// The tile of a picture file, with its longest side at most this many px.
+    Tile(i32)
+    /// All of the picture with its longest side at this many px, for `render.ArtboardTextures.finish`.
+    Whole(u32)
+    /// `source` of it, in px of an image of `whole`, for `render.ArtboardDetails.finish`.
+    Part { ticket: u64, source: sk.Rect, size: (i32, i32), whole: (u32, u32) }
+    /// The tile of a page laid out at `viewport`, and with `picture` the page itself, to be drawn at any size.
+    Page { viewport: [u32; 2], picture: bool, edge: i32 }
+    /// Nothing for the screen: deletes the thumbnails that none of these is the name of.
+    Tidy(Set<str>)
+}
+
+pub struct PhotoJob {
+    /// The board it is for, as in `render.RasterJob`.
+    pub owner: u64
+    pub id: str
+    /// Which state of the card's file, by a number that comes back with the result.
+    pub edition: u64
+    pub path: str
+    pub work: PhotoWork
+    /// Where the thumbnails are kept.
+    pub data_dir: str
+    /// The board's folder, for pages that frame others.
+    pub folder: str
+    /// The Metal device that images go to; 0 leaves them on the CPU.
+    pub device: u64
+    pub asked_ns: u64 = 0
+}
+
+/// What is known of a page once it was read.
+pub struct ReadPage {
+    pub revision: str
+    pub title: Option<str>
+    pub loaded_assets: Vec<str>
+    /// To be freed by whoever collects it.
+    pub picture: Option<sk.Recorded>
+}
+
+/// What came of a `PhotoJob`, for whoever collects it to own.
+pub struct PhotoDone {
+    pub owner: u64
+    pub id: str
+    pub edition: u64
+    pub path: str
+    pub work: PhotoWork
+    pub tile: Option<render.PreparedTile> = .None
+    pub image: Option<render.Painted> = .None
+    /// Width and height of the whole picture as it is shown, or of the page.
+    pub size: (u32, u32)
+    /// The thumbnails on disk that belong to it.
+    pub kept: Vec<str> = []
+    pub page: Option<ReadPage> = .None
+    /// Why there is no tile and no image.
+    pub error: Option<str> = .None
+    /// When it was asked for, a worker took it, its pixels were there, and it lay where `device` can draw it.
+    pub asked_ns: u64 = 0
+    pub taken_ns: u64 = 0
+    pub unpacked_ns: u64 = 0
+    pub ready_ns: u64 = 0
+}
+
+priv fn PhotoDone.of(job: PhotoJob) -> PhotoDone { PhotoDone { owner: job.owner, id: job.id.clone(), edition: job.edition, path: job.path.clone(), work: job.work.clone(), size: (0, 0), asked_ns: job.asked_ns } }
+
+pub fn PhotoDone.free(move d: PhotoDone) needs { mac.Metal, sk.Lib } {
+    if d.image is .Some(i) { i.free() }
+    if d.page is .Some(page) && page.picture is .Some(p) { p.free() }
+}
+
+/// How the work went, for tests and the QA socket.
+@derive(Copy, Eq, Show)
+pub struct PhotoCounts {
+    /// Tiles that were on disk.
+    pub from_disk: u64 = 0
+    /// Files that were unpacked, and pages that were laid out.
+    pub made: u64 = 0
+}
+
+/// Both ends of the workers, like `render.RasterPool`.
+pub struct PhotoPool {
+    /// `.None` is a word that there is one in `close`.
+    priv jobs: std.sync.Channel<Option<PhotoJob>>
+    /// Sharp images of what somebody looks at: these go before all the tiles, whoever asked first.
+    priv close: std.sync.Channel<PhotoJob>
+    priv done: std.sync.Channel<PhotoDone>
+    priv from_disk: std.sync.Atomic<u64>
+    priv made: std.sync.Atomic<u64>
+    /// 1 once nobody waits for results any more.
+    priv closing: std.sync.Atomic<u64>
+}
+
+pub fn PhotoPool.new() -> PhotoPool {
+    PhotoPool {
+        jobs: std.sync.Channel.unbounded<Option<PhotoJob>>(), close: std.sync.Channel.unbounded<PhotoJob>(), done: std.sync.Channel.unbounded<PhotoDone>(),
+        from_disk: std.sync.Atomic.new<u64>(0), made: std.sync.Atomic.new<u64>(0), closing: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+/// Queues a job; false when the pool is closed.
+pub fn PhotoPool.submit(p: PhotoPool, move job: PhotoJob) -> bool {
+    if !(job.work is .Whole(_) | .Part { .. }) { return p.jobs.send(.Some(move job)).is_ok() }
+    p.close.send(move job).is_ok() && p.jobs.send(.None).is_ok()
+}
+
+pub fn PhotoPool.try_recv(p: PhotoPool) -> Option<PhotoDone> {
+    match move p.done.try_recv() {
+        .Ok(done) => .Some(done)
+        .Err(_) => .None
+    }
+}
+
+pub fn PhotoPool.has_results(p: PhotoPool) -> bool { p.done.len() > 0 }
+pub fn PhotoPool.counts(p: PhotoPool) -> PhotoCounts { PhotoCounts { from_disk: p.from_disk.load(.SeqCst), made: p.made.load(.SeqCst) } }
+
+/// Lets the workers return after what they are at. What is queued is not done: the window waits for them to close.
+pub fn PhotoPool.close(p: PhotoPool) {
+    p.closing.store(1, .SeqCst)
+    p.close.close()
+    p.jobs.close()
+}
+
+/// Frees the pool with what nobody collected, once its workers have returned.
+pub fn PhotoPool.release(move p: PhotoPool) needs { mac.Metal, sk.Lib } {
+    let PhotoPool { jobs, close, done, .. } = move p
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move close)
+    std.sync.Channel.close_drain(move done) { move left => left.free() }
+}
+
+/// Does jobs until the pool closes. `notify` is called after each, to wake the thread that collects them.
+pub fn PhotoPool.work(p: PhotoPool, notify: || -> ()) needs { mac.ImageIo, mac.Metal, sk.Lib, std.sys.Clock, std.sys.Fs } {
+    let hand = Hand {}
+    while move (try p.jobs.recv()) is .Ok(next) {
+        while p.closing.load(.SeqCst) == 0 && move p.close.try_recv() is .Ok(job) {
+            let _ = p.done.send(hand.does(p, job))
+            notify()
+        }
+        if p.closing.load(.SeqCst) != 0 { continue }
+        if move next is .Some(job) {
+            let _ = p.done.send(hand.does(p, job))
+            notify()
+        }
+    }
+    hand.free()
+}
+
+/// Does what is queued on the thread that calls. For tests, which have no workers.
+fn PhotoPool.work_here(p: PhotoPool) needs { mac.ImageIo, mac.Metal, sk.Lib, std.sys.Clock, std.sys.Fs } {
+    let hand = Hand {}
+    while move p.jobs.try_recv() is .Ok(next) {
+        while move p.close.try_recv() is .Ok(job) { let _ = p.done.send(hand.does(p, job)) }
+        if move next is .Some(job) { let _ = p.done.send(hand.does(p, job)) }
+    }
+    hand.free()
+}
+
+/// What one worker keeps from job to job.
+priv struct Hand {
+    /// One, once an SVG or a page needed it.
+    cache: Vec<render.ArtboardCache> = []
+    /// Of the Metal device, so that frames do not wait behind it.
+    queue: u64 = 0
+}
+
+priv fn Hand.free(move h: Hand) needs { mac.Metal, sk.Lib } {
+    if h.queue != 0 { mac.metal.free(h.queue) }
+    let Hand { cache, .. } = move h
+    for c in move cache { c.free() }
+}
+
+priv fn Hand.does(mut h: Hand, p: PhotoPool, job: PhotoJob) -> PhotoDone needs { mac.ImageIo, mac.Metal, sk.Lib, std.sys.Clock, std.sys.Fs } {
+    if h.queue != 0 && mac.metal.is_lost(h.queue) {
+        mac.metal.free(h.queue)
+        h.queue = 0
+    }
+    if job.device != 0 && h.queue == 0 { h.queue = mac.metal.new_queue(job.device) }
+    let done = PhotoDone.of(job)
+    done.taken_ns = std.perf.now_ns()
+    let went: Result<(), NoPhoto> = match job.work {
+        .Tile(edge) => try { h.tile(p, job, edge, mut done)? }
+        .Whole(edge) => try { h.whole(p, job, edge, mut done)? }
+        .Part { source, size, whole, .. } => try { h.part(p, job, source, size, whole, mut done)? }
+        .Page { viewport, picture, edge } => try { h.page(p, job, viewport, picture, edge, mut done)? }
+        .Tidy(live) => {
+            let _ = ThumbDiskCache.new(job.data_dir).prune_except(live, DEFAULT_THUMB_DISK_BYTES)
+            .Ok(())
+        }
+    }
+    if went is .Err(why) { done.error = .Some(why.what) }
+    done.ready_ns = std.perf.now_ns()
+    done
+}
+
+/// Why a job has no result, for the person who looks into the terminal.
+priv struct NoPhoto { what: str }
+
+priv fn read_photo(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { NoPhoto } {
+    std.sys.Fs.read_regular_bounded(path, MOST_PHOTO_FILE) catch { e => fail NoPhoto { what: "it cannot be read ($e)" } }
+}
+
+/// The picture in a file, upright, with its longest side at most `edge`, and the size of all of it.
+priv fn Hand.unpack(mut h: Hand, p: PhotoPool, path: str, bytes: [u8], edge: u32) -> (mac.DecodedImage, (u32, u32))
+    needs { mac.ImageIo, sk.Lib, std.sys.Fs } fails { NoPhoto }
+{
+    let _ = p.made.fetch_add(1, .SeqCst)
+    if render.is_svg(path, bytes) {
+        h.need_cache()
+        let (image, size) = h.cache[0].raster_svg(path, bytes, edge.to_f32()) catch { why => fail NoPhoto { what: "$why" } }
+        let long = std.num.max(size[0], size[1]).to_f64()
+        let px = pixels_of(image)
+        image.free()
+        h.cache[0].engine.keep_images(KEPT_PAGE_IMAGES)
+        let k = SVG_EDGE.to_f64() / std.f64.max(long, 1.0)
+        return (px, (std.num.max((size[0].to_f64() * k).to_u32(), 1), std.num.max((size[1].to_f64() * k).to_u32(), 1)))
+    }
+    let image = mac.decode_thumbnail(bytes, edge)
+    if image.is_none() && pix.decode_fitted(bytes, pix.How { upright: true }, edge) is .Some(px) {
+        image = .Some(mac.DecodedImage { w: px.w, h: px.h, opaque: px.opaque, rgba: px.rgba, premultiplied: false })
+    }
+    let .Some(d) = image else { fail NoPhoto { what: "it is not a picture, or too large or too damaged" } }
+    let all = whole_size(bytes, d.w, d.h)
+    (d, all)
+}
+
+/// The size of a picture of which `w` by `h` px were unpacked. Of a damaged file the header may say anything.
+priv fn whole_size(bytes: [u8], w: u32, h: u32) -> (u32, u32) needs { mac.ImageIo } {
+    let size = server.picture_size(bytes) ?? [w, h]
+    (std.num.max(size[0], w), std.num.max(size[1], h))
+}
+
+priv fn pixels_of(i: sk.Image) -> mac.DecodedImage needs { sk.Lib } {
+    mac.DecodedImage { w: i.width().to_u32(), h: i.height().to_u32(), opaque: i.is_opaque(), rgba: i.pixels(0, 0, i.width(), i.height()), premultiplied: false }
+}
+
+priv fn Hand.need_cache(mut h: Hand) needs { sk.Lib, std.sys.Fs } { if h.cache.is_empty() { h.cache.push(render.ArtboardCache.new()) } }
+
+/// Whatever size the tile has, one thumbnail is kept on disk.
+priv fn Hand.tile(mut h: Hand, p: PhotoPool, job: PhotoJob, most: i32, mut done: PhotoDone) needs { mac.ImageIo, sk.Lib, std.sys.Fs } fails { NoPhoto } {
+    let info = std.sys.Fs.stat(job.path) catch { e => fail NoPhoto { what: "it cannot be read ($e)" } }
+    let disk = ThumbDiskCache.new(job.data_dir)
+    let edge = render.ATLAS_MAX_CONTENT.to_u32()
+    let key = ThumbKey.for_image(job.path, info.len, info.modified.ns, edge)
+    done.kept.push(key.hash.clone())
+    if move disk.get(key) is .Some(kept) {
+        done.size = (kept.orig_w, kept.orig_h)
+        let (w, k) = (kept.w.to_i32(), kept.h.to_i32())
+        done.tile = render.prepare_tile_within(w, k, kept.into_bgra(), most)
+        if done.tile.is_some() {
+            let _ = p.from_disk.fetch_add(1, .SeqCst)
+            return
+        }
+    }
+    let bytes = read_photo(job.path)?
+    let (image, size) = h.unpack(p, job.path, bytes, edge)?
+    done.size = size
+    done.tile = tile_of(disk, key, image.into_straight(), size, most)
+    if done.tile.is_none() { fail NoPhoto { what: "there is no memory for it" } }
+}
+
+/// Keeps a small image on disk and makes a tile of it.
+priv fn tile_of(disk: ThumbDiskCache, key: ThumbKey, move d: mac.DecodedImage, size: (u32, u32), most: i32) -> Option<render.PreparedTile> needs { std.sys.Fs } {
+    // A disk that is full or read-only costs time at the next start, nothing else.
+    let _ = disk.put(key, size.0, size.1, d.w, d.h, d.opaque, d.rgba)
+    let (w, h) = (d.w.to_i32(), d.h.to_i32())
+    render.prepare_tile_within(w, h, pix.Pixels { w: d.w, h: d.h, opaque: d.opaque, rgba: move d.rgba }.into_bgra(), most)
+}
+
+priv fn Hand.whole(mut h: Hand, p: PhotoPool, job: PhotoJob, edge: u32, mut done: PhotoDone) needs { mac.ImageIo, mac.Metal, sk.Lib, std.sys.Fs } fails { NoPhoto } {
+    let bytes = read_photo(job.path)?
+    if job.device != 0 && !render.is_svg(job.path, bytes) && move mac.unpack_canvas(bytes, edge) is .Some(c) {
+        defer c.free()
+        done.unpacked_ns = std.perf.now_ns()
+        if gpu.make_image_of_canvas(job.device, h.queue, gfx.Image { id: sk.new_name(), w: c.w.to_i32(), h: c.h.to_i32() }, c, true) is .Some(made) {
+            let _ = p.made.fetch_add(1, .SeqCst)
+            done.size = whole_size(bytes, c.w, c.h)
+            done.image = .Some(.Texture(made))
+            return
+        }
+    }
+    let (d, size) = h.unpack(p, job.path, bytes, edge)?
+    done.size = size
+    done.unpacked_ns = std.perf.now_ns()
+    done.image = .Some(h.painted(job.device, d.w, d.h, d.premultiplied, d.rgba, true)?)
+}
+
+priv fn Hand.painted(h: Hand, device: u64, w: u32, k: u32, premultiplied: bool, rgba: [u8], mipmapped: bool) -> render.Painted needs { mac.Metal, sk.Lib } fails { NoPhoto } {
+    let image = sk.Image.from_rgba(w.to_i32(), k.to_i32(), premultiplied, rgba)
+    if image.is_none() { fail NoPhoto { what: "there is no memory for it" } }
+    render.Painted.of(image, device, h.queue, mipmapped)
+}
+
+priv fn Hand.part(mut h: Hand, p: PhotoPool, job: PhotoJob, source: sk.Rect, size: (i32, i32), whole: (u32, u32), mut done: PhotoDone)
+    needs { mac.ImageIo, mac.Metal, sk.Lib, std.sys.Fs } fails { NoPhoto }
+{
+    let bytes = read_photo(job.path)?
+    let long = std.num.max(whole.0, whole.1).to_f32()
+    // No larger than it takes to have `size` px of `source`
+    let edge = std.num.clamp((long * size.0.to_f32() / std.f32.max(source.w, 1.0)).ceil().to_u32(), 1, std.num.max(whole.0, whole.1))
+    let (d, all) = h.unpack(p, job.path, bytes, edge)?
+    done.size = all
+    done.unpacked_ns = std.perf.now_ns()
+    let k = d.w.to_f32() / whole.0.to_f32()
+    let (x, y) = (std.num.min((source.x * k).round().to_u32(), d.w - 1), std.num.min((source.y * k).round().to_u32(), d.h - 1))
+    let (w, t) = (std.num.clamp((source.w * k).round().to_u32(), 1, d.w - x), std.num.clamp((source.h * k).round().to_u32(), 1, d.h - y))
+    let rgba: Vec<u8> = Vec.with_capacity(w.to_u64() * t.to_u64() * 4)
+    for row in y..y + t {
+        let at = (row.to_u64() * d.w.to_u64() + x.to_u64()) * 4
+        rgba.push_bytes(d.rgba[at..at + w.to_u64() * 4])
+    }
+    done.image = .Some(h.painted(job.device, w, t, d.premultiplied, rgba, false)?)
+}
+
+// ---- pages
+
+/// What is kept of a page beside its tile, so that a board of three hundred slides opens without laying one of them out.
+@derive(std.Json)
+struct PageRecord {
+    version: u32
+    revision: str
+    title: Option<str>
+    assets: Vec<str>
+    /// Every file that went into it.
+    files: Vec<Stamp>
+}
+
+/// Another state of any of its files is another thumbnail: `revision` is of the HTML alone.
+fn PageRecord.key(r: PageRecord, path: str, viewport: [u32; 2]) -> ThumbKey {
+    let state = r.revision.clone()
+    for f in r.files { state.push("\n${f.size ?? std.u64.MAX}\n${f.changed_ns}\n${f.path}") }
+    ThumbKey.for_artboard(path, state, viewport, render.ATLAS_MAX_CONTENT.to_u32())
+}
+
+priv fn Hand.page(mut h: Hand, p: PhotoPool, job: PhotoJob, viewport: [u32; 2], with_picture: bool, most: i32, mut done: PhotoDone)
+    needs { sk.Lib, std.sys.Fs } fails { NoPhoto }
+{
+    let disk = ThumbDiskCache.new(job.data_dir)
+    let name = ThumbKey.for_page(job.path, viewport)
+    done.size = (viewport[0], viewport[1])
+    if !with_picture && page_on_disk(disk, name, job.path, viewport, most, mut done) {
+        let _ = p.from_disk.fetch_add(1, .SeqCst)
+        return
+    }
+    let _ = p.made.fetch_add(1, .SeqCst)
+    h.need_cache()
+    h.cache[0].engine.folder = job.folder.clone()
+    let files: Vec<Stamp> = []
+    // Noted before it is read: a file saved meanwhile then counts as changed.
+    note_file(mut files, job.path)
+    let page = doc.ArtboardDoc.from_file(mut h.cache[0].engine, job.path, viewport, DOC_SCALE) catch { why => fail NoPhoto { what: "$why" } }
+    for file in page.loaded_assets { note_file(mut files, file) }
+    // One that is not there yet may be written later.
+    for file in page.missing_files() { note_file(mut files, file) }
+    let record = PageRecord { version: PAGE_VERSION, revision: page.revision.clone(), title: page.title(), assets: page.loaded_assets.clone(), files }
+    let recorded = try { h.cache[0].paint_to_picture(page)? }
+    page.free()
+    h.cache[0].engine.keep_images(KEPT_PAGE_IMAGES)
+    let picture = match recorded {
+        .Ok(picture) => picture
+        .Err(why) => fail NoPhoto { what: "$why" }
+    }
+    let small = page_pixels(picture, viewport)
+    done.page = .Some(ReadPage { revision: record.revision.clone(), title: record.title.clone(), loaded_assets: record.assets.clone(), picture: if with_picture { .Some(picture) } else { .None } })
+    if !with_picture { picture.free() }
+    let .Some(px) = small else { fail NoPhoto { what: "there is no memory for it" } }
+    let key = record.key(job.path, viewport)
+    done.kept = [name.hash.clone(), key.hash.clone()]
+    done.tile = tile_of(disk, key, mac.DecodedImage { w: px.w, h: px.h, opaque: true, rgba: px.rgba, premultiplied: false }, done.size, most)
+    // Last: without its tile it says nothing.
+    let _ = disk.put_page(name, record)
+}
+
+/// The tile of a page whose files are all as they were.
+priv fn page_on_disk(disk: ThumbDiskCache, name: ThumbKey, path: str, viewport: [u32; 2], most: i32, mut done: PhotoDone) -> bool needs { std.sys.Fs } {
+    let .Some(record) = disk.get_page(name) else { return false }
+    // The page's own file is the first.
+    if record.version != PAGE_VERSION || record.files.is_empty() || record.files[0].path != path { return false }
+    for file in record.files { if Stamp.of(file.path) != file { return false } }
+    let key = record.key(path, viewport)
+    let .Some(kept) = move disk.get(key) else { return false }
+    let (w, h) = (kept.w.to_i32(), kept.h.to_i32())
+    done.tile = render.prepare_tile_within(w, h, kept.into_bgra(), most)
+    if done.tile.is_none() { return false }
+    done.kept = [name.hash.clone(), key.hash.clone()]
+    done.page = .Some(ReadPage { revision: record.revision, title: record.title, loaded_assets: record.assets, picture: .None })
+    true
+}
+
+/// Drawn at twice the size and halved, which keeps small text and photos smooth.
+priv fn page_pixels(picture: sk.Recorded, viewport: [u32; 2]) -> Option<pix.Pixels> needs { sk.Lib } {
+    let edge = render.ATLAS_MAX_CONTENT.to_u32()
+    let (w, h) = render.texture_size(viewport, edge * 2)
+    let all = sk.Rect { x: 0.0, y: 0.0, w: viewport[0].to_f32(), h: viewport[1].to_f32() }
+    let .Some(image) = render.rasterize_region(picture, all, (w, h)) else { return .None }
+    let px = pix.Pixels { w: w.to_u32(), h: h.to_u32(), rgba: image.pixels(0, 0, w, h), opaque: true }
+    image.free()
+    pix.shrunk(px, edge)
+}

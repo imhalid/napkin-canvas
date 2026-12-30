@@ -34,7 +34,7 @@ priv fn all_refused() needs { mac.Metal } {
 test "Metal draws quads, copies pixels and refuses what does not fit" {
     provide { mac.Metal } {
         if !(std.os.target() is .MacOs) {
-            all_refused()
+            if !(std.os.target() is .Linux) { all_refused() }
             return
         }
         let device = new_device()
@@ -111,6 +111,81 @@ test "Metal draws quads, copies pixels and refuses what does not fit" {
 
         assert memory(device) > 0
         for o in [commands, target, photo, memory_of_items, quads_over, queue, device, 0] { free(o) }
+    }
+}
+
+/// The tests that draw end early without a graphics card. `NEEDS_GPU` is for a machine where that would hide something.
+test "there is a graphics card where one is needed" {
+    provide { mac.Metal, std.sys.Host } {
+        if std.sys.Env.var("NEEDS_GPU") is .None { return }
+        let device = new_device()
+        assert device != 0
+        free(device)
+    }
+}
+
+test "Vulkan clears, copies and keeps pixels, and refuses what does not fit" {
+    provide { mac.Metal } {
+        if !(std.os.target() is .Linux) { return }
+        assert new_queue(0) == 0 && new_texture(0, mac.PX_COLOR, 1, 1, 0, 0) == 0 && room(0) is .None && max_size(0) == 0 && state(0) == 2
+        let device = new_device()
+        // No graphics card and none played by the CPU
+        if device == 0 { return }
+        let queue = new_queue(device)
+        let most = max_size(device)
+        assert queue != 0 && most >= 4096
+        let again = new_device()
+        assert again == device
+        free(again)
+        let why = ""
+        assert new_library(device, TWO_QUADS, mut why) == 0 && new_library_of_words(device, []) == 0
+        // Words that say there is more than there is
+        let broken = new_library_of_words(device, [4, 0x65646f63, 1000, 7])
+        assert new_pipeline(broken, "code", "code", mac.PX_COLOR, mac.DRAW_OVER) == 0 && new_pipeline(broken, "none", "none", mac.PX_COLOR, mac.DRAW_OVER) == 0
+        free(broken)
+
+        let memory_of_items = new_buffer(device, 1024)
+        let .Some(there) = room(memory_of_items) else { assert false; return }
+        assert there.at(1024, 0) is .Some(_) && there.at(1000, 25) is .None
+        let target = new_texture(device, mac.PX_COLOR, 8, 8, 0, 1)
+        let photo = new_texture(device, mac.PX_COLOR, 4, 4, 1, 0)
+        assert target != 0 && photo != 0
+        assert new_texture(device, mac.PX_COLOR, 0, 8, 0, 0) == 0 && new_texture(device, mac.PX_COLOR, most + 1, 8, 0, 0) == 0
+        let square: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        assert write_texture(photo, 2, 1, 2, 2, square) == 1
+        assert write_texture(photo, 3, 1, 2, 2, square) == 0 && write_texture(photo, 0, 0, 2, 3, square) == 0 && write_texture(target, 0, 0, 2, 2, square) == 0
+        let commands = new_commands(queue)
+        assert commands != 0 && state(commands) == 0
+        make_mips(commands, photo)
+        let pass = new_pass(commands, target, 1, 1.0, 0.0, 0.0, 1.0)
+        assert pass != 0 && new_pass(commands, target, 1, 0.0, 0.0, 0.0, 0.0) == 0
+        end_pass(pass)
+        assert new_pass(commands, photo, 1, 0.0, 0.0, 0.0, 0.0) == 0
+        let copy = new_texture(device, mac.PX_COLOR, 4, 4, 0, 0)
+        assert copy_whole(commands, photo, copy) == 1 && copy_whole(commands, photo, target) == 0
+        // Used by commands that were not sent yet
+        free(copy)
+        commit(commands)
+        wait(commands)
+        assert state(commands) == 1 && time_ns(commands) < 10_000_000_000
+        let back: [u8; 16] = [0; 16]
+        assert read_texture(target, 3, 6, 2, 2, mut back) == 1 && back.to_vec() == [0u8, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]
+        assert read_texture(photo, 2, 1, 2, 2, mut back) == 1 && back.to_vec() == square.to_vec()
+        // Nobody wrote there
+        assert read_texture(photo, 0, 1, 2, 2, mut back) == 1 && back.to_vec() == Vec.zeroed_u8(16)
+        assert read_texture(photo, 2, 1, 2, 3, mut back) == 0
+        assert memory(device) > 0
+        // More than is kept for uploads, and more at once than there are spare buffers
+        for i in 0..40u32 {
+            let large = new_texture(device, mac.PX_COLOR, 1500, 1500, 1, 0)
+            let px = Vec.filled(1500 * 1500 * 4, (i + 1).to_u8())
+            assert large != 0 && write_texture(large, 0, 0, 1500, 1500, px) == 1
+            assert i % 8 != 7 || read_texture(large, 1498, 1498, 2, 2, mut back) == 1 && back[15] == (i + 1).to_u8()
+            free(large)
+        }
+        // The device last or first
+        for o in [target, memory_of_items, queue, device, commands, photo, 0] { free(o) }
+        assert new_device() != 0
     }
 }
 

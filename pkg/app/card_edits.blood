@@ -1,0 +1,227 @@
+/// Copying, cutting, pasting and duplicating the selected cards, and dragging copies off them.
+///
+/// `card_clip` makes the cards and their files. Here they get onto the clipboard, into the history and to the disk.
+namespace app
+
+/// An SVG has no pixels of its own: it is copied as a picture with this longest side.
+priv const COPIED_SVG_EDGE: f32 = 2048.0
+
+/// Cmd+C, X, V and D, and Cmd+Shift+C, while no text is being typed. Whether the key was one of them: an artboard
+/// that is being edited has its own Cmd+Shift+C, and takes no cards.
+fn BoardView.on_card_key(mut v: BoardView, mut ui: render.Ui, key: str, shift: bool) -> bool needs { AppServices } {
+    if key == "v" && !shift {
+        v.paste_anything(mut ui)
+        return true
+    }
+    if v.it.active_artboard_id.is_some() || v.it.drag.is_some() { return false }
+    if key == "c" && shift {
+        v.copy_as_png()
+    } else if key == "c" {
+        v.copy_selection()
+    } else if key == "x" && !shift {
+        v.cut_selection()
+    } else if key == "d" && !shift {
+        v.duplicate_selection()
+    } else {
+        return false
+    }
+    true
+}
+
+/// The cards that were copied last, or else the pictures.
+fn BoardView.paste_anything(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
+    if v.it.drag.is_none() && v.it.active_artboard_id.is_none() && mac.clipboard_napkin() is .Some(raw) {
+        if decode_clipboard_cards(raw) is .Some(copied) { return v.paste_cards(copied) }
+    }
+    v.paste(mut ui)
+}
+
+fn BoardView.paste_cards(mut v: BoardView, copied: ClipboardCards) needs { AppServices } {
+    let at = v.paste_point()
+    let before = v.board.clone()
+    let outcome = match move paste_clipboard_cards(mut v.board, v.folder, v.home, copied, .Center(at)) {
+        .Ok(done) => done
+        .Err(why) => return v.show_toast("Not pasted: $why")
+    }
+    v.take_in(before, outcome)
+}
+
+/// The selected cards, and the others that sit in a selected area.
+fn BoardView.picked_ids(v: BoardView) -> Vec<str> {
+    let picked = moving_cards(v.it, v.board)
+    picked.map({ one => one.id.clone() })
+}
+
+/// `3 cards`, or what the only one is.
+fn BoardView.words_for(v: BoardView, ids: [str]) -> str {
+    if ids.len() != 1 { return "${ids.len()} cards" }
+    let .Some(card) = v.board.card(ids[0]) else { return "card" }
+    match card.kind {
+        .Artboard => "slide"
+        .Image => "image"
+        .Note => "note"
+        .Text => "text"
+        .Area => "area"
+        _ => "card"
+    }
+}
+
+/// Why `encode_clipboard_cards` took none of so many cards.
+priv fn why_not_copied(count: u64) -> str {
+    if count > MAX_CLIPBOARD_CARDS { "$count cards, and $MAX_CLIPBOARD_CARDS at once is the most" } else { "there is too much in these cards" }
+}
+
+fn BoardView.copy_selection(mut v: BoardView) needs { AppServices } {
+    let ids = v.picked_ids()
+    if ids.is_empty() { return }
+    let .Some(copied) = encode_clipboard_cards(v.board, ids, v.folder) else { return v.show_toast("Not copied: ${why_not_copied(ids.len())}") }
+    let what = v.words_for(ids)
+    v.show_toast(if mac.set_clipboard_napkin(copied.0, copied.1) { "Copied $what" } else { "Copy failed: the clipboard is unavailable" })
+}
+
+fn BoardView.cut_selection(mut v: BoardView) needs { AppServices } {
+    let ids = v.picked_ids()
+    if ids.is_empty() { return }
+    let what = v.words_for(ids)
+    let before = v.board.clone()
+    let .Some(copied) = cut_cards(mut v.board, ids, v.folder) else { return v.show_toast("Not cut: ${why_not_copied(ids.len())}") }
+    if !mac.set_clipboard_napkin(copied.0, copied.1) {
+        v.board = before
+        return v.show_toast("Cut failed: the clipboard is unavailable")
+    }
+    v.it.selected_cards = []
+    v.it.hovered_card = .None
+    v.it.hovered_handle = .None
+    v.keep_change(before)
+    v.show_toast("Cut $what")
+}
+
+fn BoardView.duplicate_selection(mut v: BoardView) needs { AppServices } {
+    let ids = v.picked_ids()
+    if ids.is_empty() { return }
+    let before = v.board.clone()
+    let outcome = match move duplicate_cards(mut v.board, v.folder, v.home, ids) {
+        .Ok(done) => done
+        .Err(why) => return v.show_toast("Not duplicated: $why")
+    }
+    v.take_in(before, outcome)
+}
+
+/// Keeps the board as it is now, which was `before` until one thing changed it: a step of undo, saved.
+fn BoardView.keep_change(mut v: BoardView, before: model.Board) needs { AppServices } {
+    v.history.push(model.BoardStep.between(before, v.board))
+    v.it.last_nudge = .None
+    v.record_undo(.Board)
+    v.save_board()
+    v.publish_selection()
+    mac.request_redraw()
+}
+
+/// Keeps the new cards and selects them.
+fn BoardView.take_in(mut v: BoardView, before: model.Board, outcome: PasteOutcome) needs { AppServices } {
+    v.mark_files(outcome.created_files)
+    v.it.selected_cards = outcome.new_ids.clone()
+    v.keep_change(before)
+    v.tell_warnings(outcome.warnings)
+}
+
+/// Files that were just written for cards of this board. Taken for somebody else's, the pages among them would
+/// each get a second card.
+fn BoardView.mark_files(v: BoardView, files: [str]) needs { std.sys.Clock, std.sys.Fs } {
+    for path in files { if (try std.sys.Fs.read(path)) is .Ok(bytes) { v.manager.guard.mark_self_write(path, bytes) } }
+}
+
+fn BoardView.tell_warnings(mut v: BoardView, warnings: [str]) needs { mac.Sys, mac.Waker } {
+    if warnings.is_empty() { return }
+    v.show_toast(if warnings.len() == 1 { warnings[0].clone() } else { "${warnings[0]}, and ${warnings.len() - 1} more" })
+}
+
+// ---- Option+drag
+
+/// Has the drag that begins take copies of the cards along, and leave the cards where they are. False when none
+/// could be made, which ends the drag.
+fn BoardView.drag_off_copies(mut v: BoardView) -> bool needs { AppServices } {
+    let ids = v.picked_ids()
+    let .Some(copied) = copied_cards(v.board, ids, v.folder) else {
+        v.it.drop_drag()
+        v.show_toast("Not duplicated: ${why_not_copied(ids.len())}")
+        return false
+    }
+    let before = v.board.clone()
+    let outcome = match move paste_clipboard_cards(mut v.board, v.folder, v.home, copied, .ExactDelta(0.0, 0.0)) {
+        .Ok(done) => done
+        .Err(why) => {
+            v.it.drop_drag()
+            v.show_toast("Not duplicated: $why")
+            return false
+        }
+    }
+    v.mark_files(outcome.created_files)
+    v.copy_files = outcome.created_files.clone()
+    v.it.drag_copies(outcome.new_ids, v.board, before)
+    v.dirty = true
+    v.publish_selection()
+    v.tell_warnings(outcome.warnings)
+    true
+}
+
+/// Esc took the copies off the board again. Nothing else has their files yet.
+fn BoardView.drop_copies(mut v: BoardView) needs { std.sys.Fs } {
+    for path in v.copy_files { std.sys.Fs.remove(path) ?? () }
+    v.copy_files.clear()
+    v.dirty = true
+}
+
+// ---- as a picture
+
+/// The card that Cmd+Shift+C copies as a picture: the only one selected, if it is a slide or an image.
+fn BoardView.card_for_png(v: BoardView) -> Option<str> {
+    if v.it.active_artboard_id.is_some() || v.it.selected_cards.len() != 1 { return .None }
+    let .Some(card) = v.board.card(v.it.selected_cards[0]) else { return .None }
+    if card.kind is .Artboard || (card.kind is .Image && card.image.is_some()) { .Some(card.id.clone()) } else { .None }
+}
+
+fn BoardView.copy_as_png(mut v: BoardView) needs { AppServices } {
+    let .Some(id) = v.card_for_png() else { return }
+    let .Some(at) = v.board.card_index(id) else { return }
+    let is_slide = v.board.cards[at].kind is .Artboard
+    let size = v.board.cards[at].viewport_or_default()
+    let raw = v.board.cards[at].image.clone() ?? ""
+    let what = if is_slide { "slide" } else { "image" }
+    let made = if is_slide { v.slide_png(id, size) } else { v.image_png(raw) }
+    match made {
+        .Ok(png) => v.show_toast(if mac.set_clipboard_png(png) { "Copied $what as PNG" } else { "Copy failed: the clipboard is unavailable" })
+        .Err(why) => v.show_toast("Not copied: $why")
+    }
+}
+
+/// A slide at twice its size, or as it is where that would be too large.
+fn BoardView.slide_png(mut v: BoardView, id: str, size: [u32; 2]) -> Result<Vec<u8>, str> needs { AppServices } {
+    v.sync_manager()
+    if !v.manager.ensure_doc(id) { return .Err(v.manager.load_error(id) ?? "the file of this slide cannot be read") }
+    let .Ok(picture) = (try v.manager.pictures.get(id)) else { return .Err("this slide cannot be drawn") }
+    if (try render.render_picture_png(picture, size, 2.0, .None)) is .Ok(shot) { return .Ok(shot.png.clone()) }
+    if (try render.render_picture_png(picture, size, 1.0, .None)) is .Ok(shot) { return .Ok(shot.png.clone()) }
+    .Err("this slide is too large")
+}
+
+/// The picture of an image card: a PNG file as it is, and any other as one.
+fn BoardView.image_png(mut v: BoardView, raw: str) -> Result<Vec<u8>, str> needs { AppServices } {
+    let .Some(path) = resolve_source_path(raw, v.folder, v.home) else { return .Err("this image is not in a file") }
+    let name = file_name(path) ?? path.clone()
+    let bytes = std.sys.Fs.read_regular_bounded(path, MOST_PHOTO_FILE) catch { _ => return .Err("$name cannot be read") }
+    if pix.is_png(bytes) { return .Ok(bytes.into_vec()) }
+    let image = sk.NO_IMAGE
+    if render.is_svg(path, bytes) {
+        if (try v.manager.cache.raster_svg(path, bytes, COPIED_SVG_EDGE)) is .Ok(drawn) { image = drawn.0 }
+    } else if mac.decode_image(bytes) is .Some(d) {
+        image = sk.Image.from_rgba(d.w.to_i32(), d.h.to_i32(), d.premultiplied, d.rgba)
+    } else if pix.decode(bytes, pix.How { upright: true }) is .Some(p) {
+        image = sk.Image.from_rgba(p.w.to_i32(), p.h.to_i32(), false, p.rgba)
+    }
+    if image.is_none() { return .Err("$name is damaged or too large") }
+    let png: Option<Vec<u8>> = (try render.encode_png(image)).ok()
+    image.free()
+    let .Some(done) = png else { return .Err("$name is too large") }
+    .Ok(done)
+}

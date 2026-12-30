@@ -1,7 +1,7 @@
 /// `napkin open`: the native app, on a board or on the home screen.
 namespace napkin
 
-const NO_APP: str = "napkin open requires the native GUI (only the macOS build has it). On a VM/headless host, run `napkin serve --host 0.0.0.0 --token <TOKEN>` and open it in any browser."
+const HEADLESS: str = "On a VM/headless host, run `napkin serve --host 0.0.0.0 --token <TOKEN>` and open it in any browser."
 
 /// What the window shows.
 @derive(Eq, Show)
@@ -53,7 +53,7 @@ fn opening(args: OpenArgs) -> Opening needs { std.sys.Env, std.sys.Fs, std.sys.F
 
 /// Runs the app until its window closes.
 fn show(what: Opening) needs { app.AppHost, Sys } fails { Failure } {
-    if !(std.os.target() is .MacOs) { fail failure(NO_APP) }
+    if mac.why_no_window() is .Some(why) { fail failure("napkin open could not open a window: $why. $HEADLESS") }
     // The board works the same without being on the list.
     if what.board is .Some(board) && model.BoardList.for_user() is .Some(list) { list.note_opened(board.workspace_dir, board.data_dir, board.project) ?? () }
     if what.board is .Some(board) {
@@ -69,18 +69,17 @@ fn show(what: Opening) needs { app.AppHost, Sys } fails { Failure } {
                 host: what.host.clone(),
                 port: what.port,
                 theme: what.theme ?? .Dark,
-            }, { running => log_ready(running, log) })?
-            .None => app.run_home(app.HomeConfig { host: what.host.clone(), port: what.port, theme: what.theme }, { running => log_ready(running, log) })?
+            }, { board => log_ready(board, log) })?
+            .None => app.run_home(app.HomeConfig { host: what.host.clone(), port: what.port, theme: what.theme }, { board => log_ready(board, log) })?
         }
     } catch { why => fail failure("$why") }
 }
 
-/// Says that agents can work on the board that just opened.
-fn log_ready(running: server.CanvasServer, log: Log) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let project = running.state.config.default_project.clone()
-    log_served(running, project, log)
-    let cards = if (try running.state.store.get(project)) is .Ok(board) { board.cards.len() } else { 0 }
-    log.info("canvas_app::app", "canvas ready: agents can connect", [("url", running.url()), ("project", project), ("workspace", running.state.workspace.clone() ?? ""), ("cards", "$cards")])
+/// Says that agents can work on a board that just opened.
+fn log_ready(board: app.BoardServed, log: Log) needs { std.sys.Clock, std.sys.Stdio } {
+    log_mirrored(board.artboards, board.project, log)
+    log_listening(board.url, log)
+    log.info("canvas_app::app", "canvas ready: agents can connect", [("url", board.url.clone()), ("project", board.project.clone()), ("workspace", board.workspace.clone()), ("cards", "${board.cards}")])
 }
 
 fn run_open(args: OpenArgs) needs { app.AppHost, std.sys.FsSys, Sys } fails { Failure } { show(opening(args)?)? }

@@ -203,6 +203,24 @@ priv fn flat_arc(mut out: Vec<Dot>, x: f32, y: f32, rx0: f32, ry0: f32, deg: f32
     out.push(Dot { x: tx, y: ty, pen: true })
 }
 
+/// The straight pieces of an outline, each contour closed: `[x, y, x, y]`. Of an endless one only the beginning.
+pub fn pieces_of(verbs: Vec<Verb>, most: u64) -> Vec<[f32; 4]> {
+    let few: Vec<Verb> = []
+    for i in 0..std.num.min(verbs.len(), most / STEPS.to_u64()) { few.push(verbs[i]) }
+    let dots = flatten(few)
+    dots.push(Dot { x: 0.0, y: 0.0, pen: false })
+    let out: Vec<[f32; 4]> = []
+    let from = dots[0]
+    let last = from
+    for d in dots {
+        let to = if d.pen { d } else { from }
+        if last.x != to.x || last.y != to.y { out.push([last.x, last.y, to.x, to.y]) }
+        if !d.pen { from = d }
+        last = d
+    }
+    out
+}
+
 /// Whether a point is inside an outline.
 pub fn inside_verbs(verbs: Vec<Verb>, even_odd: bool, x: f32, y: f32) -> bool {
     let wind: i32 = 0

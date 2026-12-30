@@ -85,3 +85,13 @@ priv fn image_paint(image: gfx.Image, dst: SkRect, tile: i32, sampling: i32) -> 
     let to_dst: gfx.Matrix = gfx.Matrix.css([dst.width() / w, 0.0, 0.0, dst.height() / h, dst.l, dst.t])
     gfx.Paint { shader: gfx.Shader.image(image, tile, tile, sampling, to_dst), ..gfx.Paint.fill(gfx.BLACK) }
 }
+
+/// A paint that covers `dst` with the middle of an image, or of the `part` of it in its px, and keeps its
+/// proportions. Pixels just beside `part` shine in at the edges, so parts of one sheet need a margin between them.
+priv fn cover_paint(image: gfx.Image, part: Option<gfx.Rect>, dst: SkRect, sampling: i32) -> gfx.Paint {
+    let from: gfx.Rect = part ?? gfx.Rect.xywh(0.0, 0.0, std.num.max(image.w, 1).to_f32(), std.num.max(image.h, 1).to_f32())
+    let k: f32 = std.f32.max(dst.width() / from.width(), dst.height() / from.height())
+    let left: f32 = dst.cx() - (from.l + from.r) / 2.0 * k
+    let top: f32 = dst.cy() - (from.t + from.b) / 2.0 * k
+    gfx.Paint { shader: gfx.Shader.image(image, gfx.TILE_CLAMP, gfx.TILE_CLAMP, sampling, gfx.Matrix.css([k, 0.0, 0.0, k, left, top])), ..gfx.Paint.fill(gfx.BLACK) }
+}

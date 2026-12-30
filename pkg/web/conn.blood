@@ -214,8 +214,3 @@ fn Conn.linger(mut c: Conn, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.
         discarded += c.inbox.len()
     }
 }
-
-/// One pending connection of a listening socket, without waiting.
-fn Conn.accept(c: Conn) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
-    std.sys.Net.accept_nonblocking(c.fd)?
-}

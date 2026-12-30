@@ -1,0 +1,142 @@
+/// The picker: the boards of this machine as a short list over the open board, with a search field
+/// on top and the ways to make or open one at the bottom.
+///
+/// It shows a `HomeView` and answers with the targets of the home screen, so that the app drives both
+/// the same way.
+namespace render
+
+/// The picker's background (swallows clicks that miss its lines and buttons).
+pub const PICKER: str = "picker"
+/// From the picker to the home screen.
+pub const PICKER_ALL: str = "picker:all-boards"
+
+priv const PICKER_W: f32 = 560.0
+priv const PICKER_FIELD_H: f32 = 52.0
+priv const PICKER_FOOT_H: f32 = 58.0
+priv const PICKER_ROW_H: f32 = 60.0
+priv const PICKER_ROWS: f32 = 7.0
+priv const PICKER_PAD: f32 = 8.0
+
+priv fn picker_panel(viewport: (f32, f32), count: u64) -> SkRect {
+    let (vw, vh) = viewport
+    let w: f32 = std.f32.clamp(vw - 32.0, 240.0, PICKER_W)
+    let top: f32 = std.f32.max(std.f32.min(vh * 0.11, 96.0), 8.0).round()
+    let around: f32 = PICKER_FIELD_H + PICKER_FOOT_H
+    // One line's room says that nothing was found.
+    let rows: f32 = std.f32.clamp(count.to_f32(), 1.0, PICKER_ROWS)
+    SkRect.xywh(((vw - w) / 2.0).floor(), top, w, std.f32.clamp(around + rows * PICKER_ROW_H, around, std.f32.max(vh - top - 16.0, around)))
+}
+
+/// Where the lines are, `count` boards long.
+pub fn HomeLayout.picker(viewport: (f32, f32), count: u64) -> HomeLayout {
+    let panel: SkRect = picker_panel(viewport, count)
+    let area: SkRect = SkRect { l: panel.l, t: panel.t + PICKER_FIELD_H, r: panel.r, b: panel.b - PICKER_FOOT_H }
+    HomeLayout {
+        columns: 1,
+        area: SkRect { t: area.t - 4.0, ..area }.model(),
+        card: ((panel.width() - PICKER_PAD * 2.0).to_f64(), PICKER_ROW_H.to_f64()),
+        max_scroll: std.f32.max(count.to_f32() * PICKER_ROW_H - area.height(), 0.0).to_f64(),
+        left: (panel.l + PICKER_PAD).to_f64(),
+        gap: 0.0,
+    }
+}
+
+/// Paints the picker over the board and returns its hit targets, topmost last. Everything behind it
+/// is `HOME_SCRIM`.
+pub fn draw_picker(mut c: gfx.Canvas, view_of_home: HomeView, mut ui: Ui) -> Vec<HudHitTarget> needs { sk.Lib } {
+    let h: Home = Home { v: view_of_home, theme: view_of_home.theme }
+    let out: Vec<HudHitTarget> = []
+    if h.v.dialog is .Some(dialog) {
+        draw_home_dialog(h, mut c, mut ui, dialog, mut out)
+    } else {
+        let all: SkRect = SkRect.xywh(0.0, 0.0, h.v.viewport.0, h.v.viewport.1)
+        put_rect(mut c, all, gfx.Paint.fill(black(if h.theme.is_dark() { 0.35 } else { 0.12 })))
+        out.push(hit(HOME_SCRIM, all))
+        draw_picker_panel(h, mut c, mut ui, mut out)
+    }
+    if h.v.toast is .Some(text) { draw_home_toast(h, mut c, mut ui, text.to_owned().replace("\n", " "), mut out) }
+    out
+}
+
+priv fn draw_picker_panel(h: Home, mut c: gfx.Canvas, mut ui: Ui, mut out: Vec<HudHitTarget>) needs { sk.Lib } {
+    let theme: Theme = h.theme
+    let panel: SkRect = picker_panel(h.v.viewport, h.v.cards.len())
+    solid_panel(h, mut c, panel, 14.0)
+    out.push(hit(PICKER, panel))
+
+    let cy: f32 = panel.t + PICKER_FIELD_H / 2.0
+    let glass: gfx.Paint = round_stroke(theme.text_muted, 1.5)
+    c.draw_circle(panel.l + 24.0, cy - 1.0, 4.5, glass)
+    c.draw_line(panel.l + 27.4, cy + 2.4, panel.l + 30.5, cy + 5.5, glass)
+    let field: SkRect = SkRect { l: panel.l + 42.0, t: panel.t, r: panel.r - 20.0, b: panel.t + PICKER_FIELD_H }
+    home_field(h, mut c, mut ui, field, h.v.filter, "Search boards", true)
+    out.push(hit(HOME_FILTER, field))
+
+    let layout: HomeLayout = HomeLayout.picker(h.v.viewport, h.v.cards.len())
+    let area: SkRect = SkRect { l: panel.l, t: panel.t + PICKER_FIELD_H, r: panel.r, b: panel.b - PICKER_FOOT_H }
+    c.save()
+    clip_to(mut c, area)
+    for i in 0..h.v.cards.len() {
+        let r: SkRect = SkRect.of(layout.card_rect(i, h.v.scroll.to_f64()))
+        if r.b < area.t || r.t > area.b { continue }
+        draw_picker_row(h, mut c, mut ui, i, h.v.cards[i], r, area, mut out)
+    }
+    c.restore()
+    if h.v.cards.len() == 0 {
+        let line: str = if h.v.filter.text.is_empty() { "No other boards yet" } else { "No board is called “${trimmed_view(h.v.filter.text)}”" }
+        let font: sk.Font = ui_font(ui, 12.5, .Regular)
+        let shown: str = ellipsize(mut ui, font, line, area.width() - 40.0)
+        home_centered(h, mut c, mut ui, shown, area.cx(), area.cy(), font, theme.text_muted)
+    }
+
+    let foot: f32 = panel.b - PICKER_FOOT_H / 2.0 - 1.0
+    let x: f32 = panel.l + 16.0
+    let labels: [str; 2] = ["New board…", "Open folder…"]
+    let ids: [str; 2] = [HOME_NEW, HOME_OPEN_FOLDER]
+    for i in 0..2u64 {
+        let w: f32 = button_width(mut ui, labels[i])
+        home_button(h, mut c, mut ui, SkRect.xywh(x, foot - 15.0, w, 30.0), labels[i], ids[i], .Plain, mut out)
+        x += w + 8.0
+    }
+    let font: sk.Font = ui_font(ui, 12.5, .Medium)
+    let w: f32 = text_width(mut ui, font, "All boards") + 20.0
+    let every: SkRect = SkRect.xywh(panel.r - 14.0 - w, foot - 15.0, w, 30.0)
+    let hot: bool = is_at(h.v.hovered, PICKER_ALL)
+    if hot { put_rrect(mut c, every, 8.0, gfx.Paint.fill(theme.text.fade(0.06))) }
+    put_centered(mut c, mut ui, font, "All boards", every.cx(), every.cy(), if hot { theme.text } else { theme.text_muted })
+    out.push(hit(PICKER_ALL, every))
+}
+
+/// A board: its picture, its name over its folder, and how long ago it was opened.
+priv fn draw_picker_row(h: Home, mut c: gfx.Canvas, mut ui: Ui, index: u64, card: HomeCard, r: SkRect, area: SkRect, mut out: Vec<HudHitTarget>) needs { sk.Lib } {
+    let theme: Theme = h.theme
+    let id: str = "$HOME_CARD_PREFIX$index"
+    let row: SkRect = r.inset(0.0, 1.0)
+    if h.v.selected == .Some(index) {
+        put_rrect(mut c, row, 9.0, gfx.Paint.fill(theme.selection_fill))
+    } else if is_at(h.v.hovered, id) {
+        put_rrect(mut c, row, 9.0, gfx.Paint.fill(theme.text.fade(0.05)))
+    }
+    let picture: SkRect = SkRect.xywh(r.l + 8.0, r.cy() - 21.0, 67.0, 42.0)
+    c.save()
+    clip_round(mut c, picture, 5.0)
+    put_rect(mut c, picture, gfx.Paint.fill(theme.canvas_bg))
+    if card.preview is .Some(image) {
+        let i: gfx.Image = ui.images.image(image)
+        c.draw_image(i, gfx.Rect.xywh(0.0, 0.0, i.w.to_f32(), i.h.to_f32()), picture.gfx(), gfx.MIPMAP, gfx.Paint.alpha(1.0))
+    }
+    c.restore()
+    put_rrect(mut c, picture, 5.0, gfx.Paint.stroke(theme.border, 1.0))
+
+    let small: sk.Font = ui_font(ui, 11.5, .Regular)
+    let bold: sk.Font = ui_font(ui, 13.0, .Medium)
+    let x: f32 = picture.r + 14.0
+    let detail_w: f32 = text_width(mut ui, small, card.detail)
+    home_text(h, mut c, mut ui, card.detail, r.r - 12.0 - detail_w, r.cy(), small, theme.text_muted)
+    let room: f32 = r.r - 12.0 - detail_w - 16.0 - x
+    let name: str = ellipsize(mut ui, bold, card.name, room)
+    home_text(h, mut c, mut ui, name, x, r.cy() - 9.0, bold, theme.text)
+    let folder: str = ellipsize_start(mut ui, small, card.folder, room)
+    home_text(h, mut c, mut ui, folder, x, r.cy() + 10.0, small, theme.text_muted)
+    push_inside(id, r, area, mut out)
+}

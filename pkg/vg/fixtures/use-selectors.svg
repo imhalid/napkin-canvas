@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<style>
+svg path { fill: green }
+#sheet > rect, #sheet g rect { fill: red; stroke: black }
+symbol circle { fill: teal }
+rect:first-child { stroke: orange; stroke-width: 6 }
+.outside circle { fill: red }
+svg stop { stop-color: navy }
+#sheet text { display: none }
+</style>
+<defs id="sheet">
+<path id="p" d="M5 5h40v40h-40z" fill="gold"/>
+<rect id="r" x="5" y="5" width="40" height="40" fill="gold"/>
+<g id="g"><rect x="5" y="5" width="18" height="40" fill="gold"/><rect x="27" y="5" width="18" height="40" fill="gold"/></g>
+<symbol id="s"><linearGradient id="l"><stop stop-color="red"/></linearGradient><circle cx="25" cy="25" r="20" fill="gold"/><path d="M15 15h20v20h-20z" fill="url(#l)"/></symbol>
+<symbol id="n"><use href="#p"/><use href="#s" transform="translate(25 25) scale(.5)"/></symbol>
+<text id="t" x="5" y="35" font-family="Times" font-size="28">Text</text>
+</defs>
+<!-- What is copied knows nothing of what is around the original or the copy; a gradient is the original. -->
+<use href="#p"/><use href="#r" x="50"/><use href="#g" x="100"/>
+<g class="outside"><use href="#s" x="150"/></g>
+<use href="#n" y="50"/><use href="#t" x="50" y="50"/>
+<g transform="translate(100 50)"><path d="M5 5h40v40h-40z" fill="gold"/></g>
+</svg>

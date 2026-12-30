@@ -1,0 +1,474 @@
+/// The boards of one window behind one port, and which of them a caller means.
+///
+/// A window keeps its port for as long as it is open. Its boards come and go behind it: each is an
+/// [[server.AppState]] of its own with its own watcher, agents and waits, and works the same whether
+/// it is in front or not. The workers that render pages are shared, so memory does not grow with the
+/// number of boards.
+///
+/// A request names its board with `X-Canvas-Board` (or `?board=`) and every answer says which board
+/// it came from. `napkin mcp` keeps the board of its first answer, so an agent stays where it began.
+/// A request that names none gets the board in front.
+namespace server
+
+/// Header naming the board of a request, and of its answer.
+pub const BOARD_HEADER: str = "x-canvas-board"
+/// Closed boards whose names are remembered, to say which one it was.
+priv const CLOSED_REMEMBERED: u64 = 64
+
+/// What to do about a board that is not there.
+priv const FIND_ANOTHER: str = "Call boards_list to see which boards are open and board_use to go on on one of them, or ask the person to open this one again: then the same call works."
+
+priv struct BoardTable {
+    open: Vec<AppState>
+    /// The id of the board in front.
+    front: str = ""
+    /// Id and name.
+    closed: Vec<(str, str)> = []
+}
+
+/// Ends in [[server.Boards.free]].
+pub struct Boards {
+    priv http: web.Server
+    priv config: ServerConfig
+    /// Who signed in to `/mcp`, whichever board they work on.
+    priv logins: LoginState
+    priv worker: DocWorkers
+    priv stop: web.Stop
+    priv table: std.sync.Shared<std.sync.Mutex<BoardTable>>
+    /// Opened boards whose folder is still to be watched.
+    priv arrivals: std.sync.Channel<AppState>
+    priv asked: std.sync.Channel<ClientJob>
+    /// Never sent to: it keeps the queue open while there is no client.
+    priv open_end: std.sync.Sink<ClientJob>
+}
+
+/// Takes `host:port` of `config`, with no board open yet.
+pub fn Boards.bind(config: ServerConfig) -> Boards needs { std.sys.Net } fails { ServerError } {
+    let settled = config.settled()?
+    let stop = web.Stop.new()
+    let worker = DocWorkers.stopped_by(MAX_DOC_WORKERS, stop.share())
+    defer worker.release()
+    defer stop.release()
+    Boards.bind_with(settled, worker, stop)?
+}
+
+/// One flag stops the connections, the waits, the rendering and the background work.
+fn Boards.bind_with(config: ServerConfig, worker: DocWorkers, stop: web.Stop) -> Boards needs { std.sys.Net } fails { ServerError } {
+    match move (try web.Server.bind_stopped_by(config.web(), stop.share())) {
+        .Ok(http) => {
+            let asked = std.sync.Channel.unbounded<ClientJob>()
+            let open_end = asked.sink()
+            Boards {
+                http: move http, config: config.clone(), logins: LoginState.new(), worker: worker.share(), stop: stop.share(),
+                table: std.sync.Shared.new_mutex(BoardTable { open: Vec.new_linear<AppState>() }), arrivals: std.sync.Channel.unbounded<AppState>(),
+                asked: move asked, open_end: move open_end,
+            }
+        }
+        .Err(why) => fail ServerError.internal("$why")
+    }
+}
+
+/// The port actually bound.
+pub fn Boards.port(b: Boards) -> u16 { b.http.port() }
+
+/// `http://host:port`.
+pub fn Boards.url(b: Boards) -> str { b.http.url() }
+
+pub fn Boards.stopper(b: Boards) -> Stopper { Stopper { stop: b.stop.share() } }
+
+/// Releases the server, served or not, with the boards still open.
+pub fn Boards.free(move b: Boards) needs { std.sys.Net } {
+    let Boards { http, config: _, logins, worker, stop, table, arrivals, asked, open_end } = move b
+    std.sync.Sink.release(move open_end)
+    std.sync.Channel.close_drain(move asked) { move job => drop_client_job(move job) }
+    std.sync.Channel.close_drain(move arrivals) { move board => board.release() }
+    http.close()
+    std.sync.Shared.release_mutex_with(move table) { move t => drop_boards(move t) }
+    logins.release()
+    worker.release()
+    stop.release()
+}
+
+priv fn drop_boards(move t: BoardTable) {
+    let BoardTable { open, front: _, closed: _ } = move t
+    Vec.drain_with(move open, { move board => board.release() })
+}
+
+// ----- opening and closing ----------------------------------------------------------------
+
+/// Opens the board of `config`, whose host, port and token are not looked at: they are the
+/// server's. It is not in front until [[server.Boards.show]]. The caller releases the handle.
+pub fn Boards.open(b: Boards, config: ServerConfig) -> AppState needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let mine = config.clone()
+    mine.host = b.config.host.clone()
+    mine.port = b.config.port
+    mine.token = b.config.token.clone()
+    mine.public_url = b.config.public_url.clone()
+    mine.allow_insecure_no_auth = b.config.allow_insecure_no_auth
+    let state = open_mirrored(mine, b.worker, b.stop, { _ => () })?
+    if !b.admit(state) {
+        let name = state.name()
+        state.release()
+        fail ServerError.bad_request("$name is open already")
+    }
+    state
+}
+
+/// Opens a board and puts the artboards of its folder on it. `mirrored` gets their number, if there
+/// is a folder.
+priv fn open_mirrored(config: ServerConfig, worker: DocWorkers, stop: web.Stop, mirrored: |u64| -> ()) -> AppState
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let state = AppState.open(config, worker, stop)?
+    if state.workspace.is_none() { return move state }
+    let found = state.discovered_artboards()
+    let synced: Result<Vec<model.Card>, model.ModelError> = provide { model.StoreListener = StoreEvents(state.collab) } {
+        try sync_workspace(state.store, state.config.default_project, found)
+    }
+    if synced is .Err(why) {
+        state.release()
+        fail ServerError.from_model(why)
+    }
+    mirrored(found.len())
+    state
+}
+
+/// Puts `state` among the open boards; false when it is there already.
+fn Boards.admit(b: Boards, state: AppState) -> bool {
+    let new = std.sync.Shared.with_mutex(b.table) { mut t =>
+        if position(t, state.id).is_some() {
+            false
+        } else {
+            state.rest(true)
+            t.open.push_linear(state.share())
+            t.closed.retain { gone => gone.0 != state.id }
+            true
+        }
+    }
+    if new && state.watching.len_linear() > 0 && move b.arrivals.send(state.share()) is .Err(unsent) { drop_arrival(move unsent) }
+    new
+}
+
+priv fn drop_arrival(move unsent: std.sync.SendError<AppState>) {
+    match move unsent {
+        .Full { item } => item.release()
+        .Closed { item } => item.release()
+    }
+}
+
+/// Puts the board `id` in front: it answers those who name none. The others look over their folders
+/// less often, so that ten boards cost about what one does.
+pub fn Boards.show(b: Boards, id: str) {
+    let new = std.sync.Shared.with_mutex(b.table) { mut t =>
+        let new = position(t, id).is_some() && t.front != id
+        if new { t.front = id.clone() }
+        new
+    }
+    if !new { return }
+    Vec.drain_with(move b.all(), { move state => { state.rest(state.id != id); state.release() } })
+}
+
+/// Has agents see the boards in the order of `ids`, which is that of the tabs.
+pub fn Boards.arrange(b: Boards, ids: [str]) {
+    std.sync.Shared.with_mutex(b.table) { mut t =>
+        let at: u64 = 0
+        for id in ids {
+            let .Some(from) = position(t, id) else { continue }
+            t.open.swap(at, from)
+            at += 1
+        }
+    }
+}
+
+/// Reads the artboards of the board `id` ahead, so that an agent's first look at one does not wait
+/// for that.
+pub fn Boards.warm(b: Boards, id: str) needs { std.sys.Fs } {
+    let .Ok(state) = move (try b.pick(.Some(id.clone()))) else { return }
+    state.warm_up()
+    state.release()
+}
+
+/// Closes the board `id`. Its waits end, and whoever names it is told that it is closed. What it has
+/// still to do for calls that are running is done.
+pub fn Boards.close(b: Boards, id: str) {
+    let gone = std.sync.Shared.with_mutex(b.table) { mut t => take_board(mut t, id) }
+    let .Some(state) = move gone else { return }
+    state.end()
+    if state.workspace is .Some(folder) { state.worker.leave(folder) }
+    state.release()
+}
+
+priv fn take_board(mut t: BoardTable, id: str) -> Option<AppState> {
+    let at = position(t, id)?
+    if t.front == id { t.front = "" }
+    t.closed.push((id.clone(), t.open[at].name()))
+    if t.closed.len() > CLOSED_REMEMBERED { let _ = t.closed.try_remove(0) }
+    t.open.try_remove(at)
+}
+
+priv fn position(t: BoardTable, id: str) -> Option<u64> { t.open.find_index({ s => s.id == id }) }
+
+/// Handles on every open board; the caller releases them.
+priv fn Boards.all(b: Boards) -> Vec<AppState> {
+    std.sync.Shared.with_mutex(b.table) { mut t =>
+        let out = Vec.new_linear<AppState>()
+        for i in 0..t.open.len() { out.push_linear(t.open[i].share()) }
+        out
+    }
+}
+
+// ----- whose board ------------------------------------------------------------------------
+
+/// The board `said` names by its id, its folder, its name or its address; the one in front when nothing is said.
+/// The caller releases it.
+fn Boards.pick(b: Boards, said: Option<str>) -> AppState fails { ServerError } {
+    let asked = filled(said) ?? ""
+    // The address copied from a tab names its board.
+    if asked.contains("://") && web.split_query(asked, "board").1 is .Some(id) { asked = id }
+    let found = std.sync.Shared.with_mutex(b.table) { mut t => board_in(t, asked) }
+    if move found is .Some(state) { return move state }
+    fail b.missing(asked)
+}
+
+priv fn board_in(t: BoardTable, asked: str) -> Option<AppState> {
+    let at = place_of(t, asked)?
+    .Some(t.open[at].share())
+}
+
+priv fn place_of(t: BoardTable, asked: str) -> Option<u64> {
+    if asked == "" { return position(t, t.front) }
+    if position(t, asked) is .Some(at) { return .Some(at) }
+    let folder = asked.clone()
+    while folder.len() > 1 && folder.ends_with("/") { folder = folder[..folder.len() - 1].clone() }
+    let named: Vec<u64> = []
+    for i in 0..t.open.len() {
+        if t.open[i].workspace == .Some(folder.clone()) { return .Some(i) }
+        if same_ignoring_case(t.open[i].name(), asked) { named.push(i) }
+    }
+    // Two boards of one name: only the folder says which.
+    if named.len() == 1 { .Some(named[0]) } else { .None }
+}
+
+priv fn Boards.missing(b: Boards, asked: str) -> ServerError {
+    if asked == "" { return ServerError.gone("No board is open in Napkin Canvas. Ask the person to open one, then call again.") }
+    let (was, same) = std.sync.Shared.with_mutex(b.table) { mut t =>
+        let name: Option<str> = .None
+        for gone in t.closed { if gone.0 == asked { name = .Some(gone.1.clone()) } }
+        let same: u64 = 0
+        for i in 0..t.open.len() { if same_ignoring_case(t.open[i].name(), asked) { same += 1 } }
+        (name, same)
+    }
+    if was is .Some(name) { return closed_board(name) }
+    if same > 1 { return ServerError.bad_request("$same open boards are called ${debug_str(asked)}: name the one you mean by its id or folder, from boards_list") }
+    ServerError.gone("The board ${debug_str(asked)} is not open in Napkin Canvas. $FIND_ANOTHER")
+}
+
+/// What is said to whoever works on a board that is closed.
+fn closed_board(name: str) -> ServerError { ServerError.gone("The board ${debug_str(name)} was closed in Napkin Canvas. Your work is on disk. $FIND_ANOTHER") }
+
+// ----- operations -------------------------------------------------------------------------
+
+/// What running operations takes on top of a board: its listener is provided here.
+bundle RouteServices = {
+    mac.ImageIo,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+
+/// An operation's answer, and the board it is from.
+struct Answered {
+    /// `.None` when no board could be found.
+    board: Option<str>
+    outcome: Result<str, ServerError>
+}
+
+/// Runs `op` on the board `caller` means. Asking which boards there are, and going to another, work
+/// from a closed board too.
+fn Boards.run(b: Boards, op: str, caller: Caller, body: [u8], live: () -> bool) -> Answered needs { RouteServices } {
+    if op == "boards.list" { return b.list(caller) }
+    if op == "board.use" { return b.use_board(caller, body) }
+    match move (try b.pick(caller.board)) {
+        .Ok(state) => {
+            let outcome: Result<str, ServerError> = provide { model.StoreListener = StoreEvents(state.collab) } { try state.run(op, caller, body, live) }
+            let id = state.id.clone()
+            state.release()
+            Answered { board: .Some(id), outcome }
+        }
+        .Err(why) => Answered { board: .None, outcome: .Err(why) }
+    }
+}
+
+/// `boards.list`: the open boards, the one in front and the one the caller is on.
+priv fn Boards.list(b: Boards, caller: Caller) -> Answered needs { std.sys.Clock } {
+    let yours = ""
+    if move (try b.pick(caller.board)) is .Ok(state) {
+        yours = state.id.clone()
+        state.release()
+    }
+    let front = std.sync.Shared.with_mutex(b.table) { mut t => t.front.clone() }
+    let rows: Vec<str> = []
+    let all = b.all()
+    for i in 0..all.len_linear() {
+        let row = described(all[i], front)
+        row.flag("yours", all[i].id == yours)
+        rows.push(row.finish())
+    }
+    Vec.drain_with(move all, { move state => state.release() })
+    let out = Obj.new()
+    out.raw("boards", json_array(rows))
+    Answered { board: filled(.Some(yours)), outcome: .Ok(out.finish()) }
+}
+
+/// A board as agents see it.
+priv fn described(state: AppState, front: str) -> Obj needs { std.sys.Clock } {
+    let o = Obj.new()
+    o.text("id", state.id)
+    o.text("name", state.name())
+    o.text("folder", state.workspace ?? state.config.data_dir)
+    o.text("project", state.config.default_project)
+    o.flag("inFront", state.id == front)
+    let hub = state.hub(state.config.default_project)
+    let names: Vec<str> = []
+    for agent in hub.agents_and_claims().0 { names.push(agent.name.clone()) }
+    hub.release()
+    o.raw("agents", texts_json(names))
+    o
+}
+
+/// `board.use`: the board the caller goes to. The answer comes from that board, which is what a
+/// bridge keeps. The agent is no longer shown on the board it leaves.
+priv fn Boards.use_board(b: Boards, caller: Caller, body: [u8]) -> Answered needs { std.sys.Clock } {
+    let from = ""
+    if caller.board.is_some() && move (try b.pick(caller.board)) is .Ok(state) {
+        from = state.id.clone()
+        state.release()
+    }
+    let moved: Result<(str, str), ServerError> = try {
+        let value = read_body(body)?
+        if !(value is .Object { .. }) { fail ServerError.bad_request("The request body must be a JSON object") }
+        let agent = agent_named(if caller.agent.is_some() { caller.agent.clone() } else { member_text(value, "agent") })?
+        let said = read_input("BoardUseInput", move value)?.text("board") ?? ""
+        if said.trim().is_empty() { fail ServerError.bad_request("board must not be empty: pass an id, a name or a folder from boards_list") }
+        let to = b.pick(.Some(said.trim().clone()))?
+        defer to.release()
+        if agent is .Some(name) {
+            if from != "" && from != to.id && move (try b.pick(.Some(from.clone()))) is .Ok(left) {
+                left.hub_do { hub => hub.leave(name) }
+                left.release()
+            }
+            to.hub_do { hub => hub.touch(name, .None, false) }
+        }
+        let front = std.sync.Shared.with_mutex(b.table) { mut t => t.front.clone() }
+        let out = Obj.new()
+        out.raw("board", described(to, front).finish())
+        (to.id.clone(), out.finish())
+    }
+    match move moved {
+        .Ok(done) => Answered { board: .Some(done.0.clone()), outcome: .Ok(done.1.clone()) }
+        .Err(why) => Answered { board: filled(.Some(from)), outcome: .Err(why) }
+    }
+}
+
+/// Runs `body` with the hub of the board's own project.
+priv fn AppState.hub_do(s: AppState, body: |ProjectHub| -> ()) {
+    let hub = s.hub(s.config.default_project)
+    body(hub)
+    hub.release()
+}
+
+// ----- serving ----------------------------------------------------------------------------
+
+/// Serves until stopped, on the calling task and a few forked ones. Serves once.
+pub fn Boards.serve(b: Boards) needs { ServeServices } {
+    scope {
+        let front = fork { b.serve_requests() }
+        b.worker.run(doc_worker_count())
+        std.tasks.Task.join_ok(move front)
+    }
+}
+
+/// Everything but the rendering, until stopped.
+priv fn Boards.serve_requests(b: Boards)
+needs { mac.ImageIo, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, watcher.FsEvents } {
+    provide { web.Handler = Routes(b) } {
+        scope {
+            let background = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            background.push_linear(fork { b.host() })
+            background.push_linear(fork { b.maintenance() })
+            for _ in 0..CLIENT_TASKS { background.push_linear(fork { answer_clients(b, b.asked) }) }
+            b.http.serve()
+            b.arrivals.close()
+            let all = b.all()
+            Vec.drain_with(move all, { move state => { state.end(); state.release() } })
+            b.asked.close()
+            b.worker.shutdown()
+            Vec.drain_with(move background, { move t => std.tasks.Task.join_ok(move t) })
+        }
+    }
+}
+
+/// Watches the folder of every board that opens, each on a task of its own, until the server stops.
+priv fn Boards.host(b: Boards) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, watcher.FsEvents } {
+    let queue: std.sync.Channel<AppState> = std.sync.Channel.new(0)
+    let busy: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while move (try b.arrivals.recv()) is .Ok(state) {
+            // The task of a board that was closed takes the next one.
+            if busy.fetch_add(1, std.sync.Ordering.SeqCst) >= hands.len() { hands.push_linear(fork { tend_boards(queue, busy) }) }
+            if move queue.send(move state) is .Err(unsent) { drop_arrival(move unsent) }
+        }
+        queue.close()
+        Vec.drain_with(move hands, { move t => std.tasks.Task.join_ok(move t) })
+    }
+    std.sync.Channel.close_drain(move queue) { move state => state.release() }
+}
+
+priv fn tend_boards(queue: std.sync.Channel<AppState>, busy: std.sync.Atomic<u64>)
+needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, watcher.FsEvents } {
+    while move (try queue.recv()) is .Ok(state) {
+        tend(state)
+        state.release()
+        let _ = busy.fetch_sub(1, std.sync.Ordering.SeqCst)
+    }
+}
+
+/// Watches the board's folder until the board is closed.
+priv fn tend(state: AppState) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, watcher.FsEvents } {
+    // Listening before the watcher runs, so its first change is not missed.
+    let changes: std.sync.Channel<watcher.WatchEvent> = state.watching[0].subscribe()
+    provide { model.StoreListener = StoreEvents(state.collab) } {
+        scope {
+            let bridging = fork { bridge(state, changes) }
+            let _ = watcher.watch_until_stopped(state.watching[0])
+            std.tasks.Task.join_ok(move bridging)
+        }
+    }
+    std.sync.Channel.release(move changes)
+}
+
+/// Turns what the watcher sees into board changes and events, until it stops.
+priv fn bridge(state: AppState, changes: std.sync.Channel<watcher.WatchEvent>)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, model.StoreListener } {
+    while (try changes.recv()).ok() is .Some(event) { if !state.is_shutting_down() { state.handle_watch_event(event) } }
+}
+
+/// Sweeps expired claims and idle agents, and tells whoever waits when the server stops.
+priv fn Boards.maintenance(b: Boards) needs { std.sys.Clock } {
+    let stopped = false
+    while !stopped {
+        stopped = b.stop.wait(MAINTENANCE_NS)
+        let all = b.all()
+        for i in 0..all.len_linear() { if stopped { all[i].collab.wake_all() } else { all[i].collab.maintain(IDLE_AGENT_MS) } }
+        Vec.drain_with(move all, { move state => state.release() })
+    }
+}
+
+/// Lets the artboards on disk be loaded before anyone asks for them.
+fn AppState.warm_up(s: AppState) needs { std.sys.Fs } {
+    let pages: Vec<Page> = []
+    for artboard in s.discovered_artboards() { pages.push(Page { path: artboard.path.clone(), viewport: artboard.viewport }) }
+    s.worker.warm(pages)
+}

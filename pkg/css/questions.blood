@@ -291,7 +291,8 @@ priv fn if_question(mut d: Db, f: W) -> Tri {
         if t.kind != .Ident {
             return condition(mut d, false)
         }
-        if d.at + 1 == d.end || t.word is .Not | .Only {
+        // `media(screen)`: a type is no question here.
+        if t.word is .Not | .Only {
             return tri(media_query(mut d))
         }
         return media_feature(mut d) catch { Bad {} => Tri.Unknown }

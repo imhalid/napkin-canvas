@@ -227,6 +227,38 @@ test "titles and viewports are extracted" {
     }
 }
 
+test "linked stylesheets give the viewport as long as they fit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("watch-css-room", { dir: str =>
+            let root: str = temp_root(dir)?
+            let page: str = join_path(root, "slides/a.html")
+            let small: str = "html { width: 800px; height: 600px }"
+            let large: str = "/* the longer one */ html { width: 1280px; height: 720px }"
+            write(join_path(root, "css/small.css"), small)?
+            write(join_path(root, "css/large.css"), large)?
+            let to_small: str = "<link rel=\"stylesheet\" href=\"../css/small.css\">"
+            let to_large: str = "<link rel=\"stylesheet\" href=\"../css/large.css\">"
+            let both: u64 = small.len() + large.len()
+
+            assert viewport_from_html(page, "${to_small}${to_large}") == .Some([1280, 720])
+            assert viewport_within(page, "${to_small}${to_large}", both) == .Some([1280, 720])
+            // The room is for all of them together, and one that is skipped takes none.
+            assert viewport_within(page, "${to_small}${to_large}", both - 1) == .Some([800, 600])
+            assert viewport_within(page, "${to_large}${to_small}", small.len()) == .Some([800, 600])
+            assert viewport_within(page, to_large, large.len() - 1) == .None
+            // A sheet linked twice is counted once.
+            assert viewport_within(page, "${to_small}${to_large}${to_small}", both) == .Some([800, 600])
+
+            // One byte that is not UTF-8 becomes three.
+            let odd: Vec<u8> = std.bytes.of_str(small)
+            odd.push(255)
+            std.sys.Fs.write(join_path(root, "css/small.css"), odd)?
+            assert viewport_within(page, to_small, small.len() + 3) == .Some([800, 600])
+            assert viewport_within(page, to_small, small.len() + 1) == .None
+        })?
+    }
+}
+
 test "linked assets cover HTML and CSS references" {
     let html: str = "<!doctype html>\n<html><head>\n  <link rel=\"stylesheet\" href=\"../tokens.css?v=3\">\n  <link rel=\"icon\" href=\"https://cdn.example.com/favicon.ico\">\n  <link rel=\"preload\" href=\"//cdn.example.com/font.woff2\">\n  <style>\n    @import url(\"./theme.css\");\n    @import 'print.css' print;\n    .hero { background: url(img/hero%20shot.png) no-repeat; }\n    .x { background: url(data:image/png;base64,AAAA); }\n  </style>\n  <!-- <img src=\"commented-out.png\"> -->\n  <script>const s = \"<img src='in-script.png'>\";</script>\n</head><body style=\"background-image: url('bg.svg#frag')\">\n  <img src=\"./img/logo.svg\" srcset=\"img/logo@2x.png 2x, img/logo@3x.png 3x\">\n  <img src=unquoted.png alt=x>\n  <svg><use href=\"#local-symbol\"/><use xlink:href=\"sprite.svg#icon\"/></svg>\n  <a href=\"02.html\">next</a>\n  <img src=\"/abs/shared.png\"><img src=\"file:///opt/brand/mark.png\">\n  <img src=\"mailto:x@y.z\"><img src=\"./img/logo.svg\">\n</body></html>"
     assert extract_linked_assets("/deck/slides/01.html", html) == [
@@ -595,6 +627,38 @@ test "the watcher stops at once" {
                 assert std.tasks.Task.join_ok(move loop_task) == .None
                 // It looks over the folder every two seconds, and would see it then at the latest.
                 assert std.sys.Clock.now() - before < 1000000000
+            }
+        })?
+    }
+}
+
+test "a watcher at rest is told of changes, looks around rarely, and at once when it is woken" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc, FsEvents, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("watch-rest", { dir: str =>
+            let root: str = temp_root(dir)?
+            write(join_path(root, "a.html"), slide("A", "one"))?
+            let w: WorkspaceWatcher = WorkspaceWatcher.start(root)?
+            defer w.close()
+            let events: std.sync.Channel<WatchEvent> = w.subscribe()
+            defer std.sync.Channel.release(move events)
+            assert w.pace() == SWEEP_INTERVAL.ns.to_u64()
+            w.rest(true)
+            assert w.pace() == REST_INTERVAL.ns.to_u64()
+            scope {
+                let loop_task = fork { watch_until_stopped(w) }
+                std.time.sleep(std.time.millis(500))
+                let wrote = try write(join_path(root, "a.html"), slide("A", "two"))
+                assert wrote is .Ok(_)
+                assert events.recv_timeout(1500000000) is .Ok(.ArtboardChanged { .. })
+                // Told of a change that nothing was heard of: only a look around finds it.
+                std.sync.Shared.with_mutex(w.state, { mut s => s.stamps.clear() })
+                std.time.sleep(std.time.millis(2600))
+                assert std.sync.Shared.with_mutex(w.state, { mut s => s.stamps.len() }) == 0
+                w.rest(false)
+                std.time.sleep(std.time.millis(600))
+                assert std.sync.Shared.with_mutex(w.state, { mut s => s.stamps.len() }) > 0
+                w.stop()
+                assert std.tasks.Task.join_ok(move loop_task) == .None
             }
         })?
     }

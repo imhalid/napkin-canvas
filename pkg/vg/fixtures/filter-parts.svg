@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<defs><symbol id="soft" style="filter: blur(2px)"><rect x="8" y="8" width="24" height="24" fill="teal"/></symbol>
+<filter id="f"><feOffset dx="3" dy="3"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+<use href="#soft" x="10" y="10"/>
+<text x="10" y="100" font-family="Times" font-size="28">in <tspan filter="url(#f)" fill="teal">colour</tspan> again</text>
+</svg>

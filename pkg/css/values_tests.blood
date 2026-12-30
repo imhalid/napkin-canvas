@@ -1,0 +1,89 @@
+namespace css
+
+// Values that are rare enough to have gone wrong unseen; each was compared with Chrome 159.
+
+priv fn of_box(style: str, property: str) -> str { got("<div id=t style=\"$style\">x</div>", "#t", property) }
+
+test "what a calculation gives is brought into the range of its property, what is written is not" {
+    for (style, weight) in [("calc(600 + 700)", "1000"), ("calc(-100)", "1"), ("calc(300 + 400)", "700"), ("calc(1em / 1px)", "16"), ("1300", "400"), ("-100", "400")] {
+        assert "$style ${of_box("font-size:16px;font-weight:$style", "font-weight")}" == "$style $weight"
+    }
+    assert of_box("font-style:oblique calc(-100deg)", "font-style") == of_box("font-style:oblique -90deg", "font-style")
+    for (made, written) in [("brightness(calc(-1))", "brightness(0)"), ("opacity(calc(-50%))", "opacity(0)"), ("invert(calc(3)) sepia(calc(-1))", "invert(1) sepia(0)")] {
+        assert of_box("filter:$made", "filter") == of_box("filter:$written", "filter")
+    }
+    assert of_box("filter:brightness(-1)", "filter") == "none"
+}
+
+test "display: flow is a block" {
+    assert got("<span style='display:flow'>x</span>", "span", "display") == "block"
+    assert got("<span style='display:inline flow'>x</span>", "span", "display") == "inline"
+}
+
+test "the words for a stroke's width go by the size of the text" {
+    assert of_box("font-size:96px;-webkit-text-stroke-width:thin", "-webkit-text-stroke-width") == "2px"
+    assert of_box("font-size:16px;-webkit-text-stroke:medium red", "-webkit-text-stroke-width") == "1px"
+    assert of_box("font-size:48px;-webkit-text-stroke:thick red", "-webkit-text-stroke-width") == "5px"
+    assert of_box("border:thick solid", "border-top-width") == "5px"
+}
+
+test "lh and rlh are whole 64ths of a px" {
+    assert got("<style>:root{font-size:18px;line-height:1.4}</style><div id=t style='width:64rlh'>", "#t", "width") == "1612px"
+    assert of_box("font-size:15px;line-height:1.33;width:64lh", "width") == "1276px"
+}
+
+test "outline: auto keeps its name" {
+    assert of_box("outline:auto", "outline-style") == "auto" && of_box("outline:thick solid", "outline-style") == "solid"
+    assert of_box("border:auto", "border-top-style") == "none"
+}
+
+test "a counter hides one of its name around it only from what is inside" {
+    let t = dom.parse("<style>body{counter-reset:a b}h2{counter-reset:b;counter-increment:a}i{counter-increment:b}i::before{content:counter(a) '.' counter(b) ' ' counters(b,'-')}</style><h2>x</h2><i></i><i></i><h2>x<i></i></h2><i></i><div style='counter-reset:c'><i></i></div><section><h2>y</h2><i></i></section>")
+    let s = styled(t)
+    let marks = ""
+    for e in all_of(t, "i") { marks.push("${text_of(s, s.entry(e).before, "content")} ") }
+    assert marks == "\"1.1 1\" \"1.2 2\" \"2.1 2-1\" \"2.3 3\" \"2.4 4\" \"3.5 5\" "
+    // With none around them they are for all that comes after.
+    let u = dom.parse("<style>i{counter-increment:n}i::before{content:counters(n,'-')}</style><i></i><i style='counter-reset:n'></i><i></i><p style='contain:style'><i></i><i></i></p><i></i>")
+    let q = styled(u)
+    let more = ""
+    for e in all_of(u, "i") { more.push("${text_of(q, q.entry(e).before, "content")} ") }
+    assert more == "\"1\" \"1\" \"2\" \"2-1\" \"2-2\" \"3\" "
+}
+
+test "an ellipse has a length or a word for each radius" {
+    assert of_box("clip-path:ellipse(60% closest-side)", "clip-path") == "ellipse(60% closest-side at 50% 50%)"
+    assert of_box("clip-path:ellipse(closest-side farthest-side at 1px 2px)", "clip-path") == "ellipse(closest-side farthest-side at 1px 2px)"
+    assert of_box("clip-path:ellipse(closest-side closest-corner)", "clip-path") == "none" && of_box("clip-path:ellipse(30px)", "clip-path") == "none"
+}
+
+/// Family, addresses and how many ranges each `@font-face` that counts has.
+priv fn faces(css: str) -> str {
+    let out: Vec<str> = []
+    for f in styled(dom.parse("<style>$css</style>")).fonts {
+        let from: Vec<str> = []
+        for x in f.sources { if x is .Url { url, .. } { from.push(url.replace("file:///t/", "")) } }
+        out.push("${f.family} ${std.text.join(from, "+")} ${f.ranges.len()}")
+    }
+    std.text.join(out, ", ")
+}
+test "what a font face says wrongly is passed over, and layers count" {
+    assert faces("@font-face{font-family:A,B;src:url(a)}@font-face{font-family:C;src:url(c) !important}") == ""
+    assert faces("@font-face{font-family:A;src:url(a) tech(incremental),url(b) tech(variations),url(c) junk,url(d)}") == "A b+d 0"
+    assert faces("@font-face{font-family:A;src:url(a);unicode-range:U+61 - 7A}@font-face{font-family:B;src:url(b);unicode-range: U+61-7A , u+4?}") == "A a 0, B b 2"
+    // The last one wins, so what is in no layer comes last.
+    assert faces("@layer y,x;@font-face{font-family:A;src:url(a)}@layer x{@font-face{font-family:A;src:url(x)}}@layer y{@font-face{font-family:A;src:url(y)}}") == "A y 0, A x 0, A a 0"
+}
+
+test "the first value of a registered property is of its type and the same everywhere" {
+    for (first, width) in [("7px", "7px"), ("7vw", "89.6px"), ("7em", "5px"), ("calc(1px + 1rlh)", "5px"), ("red", "5px"), ("var(--x)", "5px")] {
+        assert "$first ${got("<style>@property --w{syntax:'<length>';inherits:false;initial-value:$first}</style><div id=t style='width:var(--w,5px)'>", "#t", "width")}" == "$first $width"
+    }
+    assert of_box("width:if(media(screen):7px;else:8px)", "width") == "8px" && of_box("width:if(media(width > 1px):7px;else:8px)", "width") == "7px"
+}
+
+test "selectors that no browser has make a rule void" {
+    for (selector, width) in [("a:-webkit-any-link", "9px"), (":matches(a)", "1px"), ("a, :-moz-any(a)", "1px"), (":-webkit-any(a)", "9px"), (":has(> :has(> a))", "1px"), (":is(a, :has(:has(a)))", "9px")] {
+        assert "$selector ${got("<style>a{display:block;width:1px}$selector{width:9px!important}</style><p><b><a href=x>x</a></b></p>", "a", "width")}" == "$selector $width"
+    }
+}

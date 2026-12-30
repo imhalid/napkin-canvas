@@ -276,6 +276,23 @@ fn form_decode(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// The address `url` without its query, and what the query gives for `name`. The menu of a tab copies
+/// `http://127.0.0.1:4318/?board=ID`: the server, and the board on it.
+pub fn split_query(url: str, name: str) -> (str, Option<str>) {
+    let mark: u64 = 0
+    while mark < url.len() && url.byte(mark) != '?' { mark += 1 }
+    let base = url[0..mark].clone()
+    if mark == url.len() { return (base, .None) }
+    let end = mark + 1
+    while end < url.len() && url.byte(end) != '#' { end += 1 }
+    let query = url[mark + 1..end].clone()
+    for pair in query.split("&") {
+        let (key, value) = split_pair(pair)
+        if form_decode(key) == name { return (base, .Some(form_decode(value))) }
+    }
+    (base, .None)
+}
+
 fn split_pair(pair: str) -> (str, str) {
     let at: u64 = 0
     while at < pair.len() && pair.byte(at) != '=' { at += 1 }

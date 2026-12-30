@@ -3350,6 +3350,8 @@ const APP_JS: str = r###"(() => {
     agentName: "",
     theme: "dark",
     project: "default",
+    // The board this page stays on, whichever is in front in the app. Null with an older server.
+    board: null,
     projects: [],
     deletedBoards: [], // { id, name, deletedAtMs }, the last one first
     cards: [],
@@ -3640,14 +3642,15 @@ const APP_JS: str = r###"(() => {
   function resolveImageUrl(card, project) {
     const raw = card.image || card.mediaFile || card.url || card.src || "";
     if (!raw) return "";
-    if (raw.startsWith("data:") || raw.startsWith("blob:") || raw.startsWith("/media/")) {
+    if (raw.startsWith("/media/")) return onBoard(raw);
+    if (raw.startsWith("data:") || raw.startsWith("blob:")) {
       return raw;
     }
     if (/^https?:\/\//i.test(raw)) {
       return raw;
     }
     // A file of the board: it can be anywhere in its folder, and have any name.
-    return `/render/${encodeURIComponent(project)}/${encodeURIComponent(card.id)}?file=${encodeURIComponent(basename(raw))}`;
+    return onBoard(`/render/${encodeURIComponent(project)}/${encodeURIComponent(card.id)}?file=${encodeURIComponent(basename(raw))}`);
   }
 
   function getCard(id) {
@@ -3722,7 +3725,7 @@ const APP_JS: str = r###"(() => {
 
   function artboardRenderUrl(card, bucket, project = state.project) {
     const rev = card.revision || "0";
-    return `/render/${encodeURIComponent(project)}/${encodeURIComponent(card.id)}?rev=${encodeURIComponent(rev)}&scale=${bucket}`;
+    return onBoard(`/render/${encodeURIComponent(project)}/${encodeURIComponent(card.id)}?rev=${encodeURIComponent(rev)}&scale=${bucket}`);
   }
 
   function formatElShort(el) {
@@ -3913,6 +3916,12 @@ const APP_JS: str = r###"(() => {
     return data || {};
   }
 
+  // Pictures and event streams cannot carry a header, so the address names the board.
+  function onBoard(url) {
+    if (!state.board) return url;
+    return `${url}${url.includes("?") ? "&" : "?"}board=${encodeURIComponent(state.board)}`;
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, {
       method: "GET",
@@ -3928,7 +3937,7 @@ const APP_JS: str = r###"(() => {
     const writes = !READ_OPS.has(op);
     const text = JSON.stringify(body || {});
     try {
-      const res = await fetch(`/api/${op}${qs}`, {
+      const res = await fetch(onBoard(`/api/${op}${qs}`), {
         method: "POST",
         credentials: "same-origin",
         headers: buildHeaders({ "Content-Type": "application/json" }),
@@ -3990,7 +3999,7 @@ const APP_JS: str = r###"(() => {
   }
 
   function unsavedKey(project) {
-    return STORAGE_UNSAVED + project;
+    return STORAGE_UNSAVED + (state.board ? `${state.board}/` : "") + project;
   }
 
   function persistUnsaved(extra = []) {
@@ -4191,7 +4200,7 @@ const APP_JS: str = r###"(() => {
   // does its own bookkeeping).
   async function fetchSave(entry, project) {
     const qs = `?project=${encodeURIComponent(project)}`;
-    const res = await fetch(`/api/${entry.add ? "card.add" : "card.update"}${qs}`, {
+    const res = await fetch(onBoard(`/api/${entry.add ? "card.add" : "card.update"}${qs}`), {
       method: "POST",
       credentials: "same-origin",
       headers: buildHeaders({ "Content-Type": "application/json" }),
@@ -4321,7 +4330,9 @@ const APP_JS: str = r###"(() => {
 
   async function checkAuthAndBoot() {
     try {
-      const me = await apiGet("/api/auth/me");
+      state.board = new URLSearchParams(window.location.search).get("board");
+      const me = await apiGet(onBoard("/api/auth/me"));
+      if (me.board) state.board = me.board;
       state.auth = {
         authRequired: Boolean(me.authRequired),
         authenticated: me.authenticated !== false,
@@ -4428,6 +4439,16 @@ const APP_JS: str = r###"(() => {
   }
 
   async function bootWorkspace() {
+    if (!state.board) {
+      // Just signed in: only now does the server say which board this is.
+      try {
+        const me = await apiGet("/api/auth/me");
+        state.board = me.board || null;
+        state.auth.defaultProject = me.defaultProject || state.auth.defaultProject;
+      } catch (_) {
+        // an older server has one board
+      }
+    }
     await loadProjects();
     const params = new URLSearchParams(window.location.search);
     const requested = (params.get("project") || "").trim();
@@ -4463,6 +4484,7 @@ const APP_JS: str = r###"(() => {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set("project", projectName);
+      if (state.board) url.searchParams.set("board", state.board);
       window.history.replaceState(null, "", url.toString());
     } catch (_) {
       // ignore
@@ -4540,7 +4562,7 @@ const APP_JS: str = r###"(() => {
   function connectSse() {
     disconnectSse();
     setConnStatus("reconnecting");
-    const url = `/api/events?project=${encodeURIComponent(state.project)}`;
+    const url = onBoard(`/api/events?project=${encodeURIComponent(state.project)}`);
     const es = new EventSource(url, { withCredentials: true });
     state.sse = es;
 
@@ -8689,6 +8711,7 @@ const APP_JS: str = r###"(() => {
     url.search = "";
     url.hash = "";
     url.searchParams.set("project", name);
+    if (state.board) url.searchParams.set("board", state.board);
     return url.toString();
   }
 
@@ -8714,7 +8737,9 @@ const APP_JS: str = r###"(() => {
   }
 
   function mcpAddress() {
-    return `${(state.auth.publicUrl || window.location.origin).replace(/\/+$/, "")}/mcp`;
+    // The app has several boards behind one port; a server with an address of its own has one.
+    if (!state.auth.publicUrl) return onBoard(`${window.location.origin}/mcp`);
+    return `${state.auth.publicUrl.replace(/\/+$/, "")}/mcp`;
   }
 
   function connectMessage() {
@@ -8808,7 +8833,7 @@ The board I have open is the project "${state.project}": name it on every call. 
     showToast("Exporting the PDF…", { duration: 120000 });
     try {
       const res = await fetch(
-        `/export/${encodeURIComponent(state.project)}/${encodeURIComponent(filename)}?${params}`,
+        onBoard(`/export/${encodeURIComponent(state.project)}/${encodeURIComponent(filename)}?${params}`),
         { credentials: "same-origin" }
       );
       if (!res.ok) await parseResponse(res);

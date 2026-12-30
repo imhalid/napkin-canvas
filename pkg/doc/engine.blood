@@ -97,6 +97,10 @@ priv fn png_pixels(b: [u8]) -> u64 {
     if w > 65535 || h > 65535 { 0 } else { w * h }
 }
 
+/// Lets go of images until the rest take no more than `most` bytes: for an engine that lays out page after page and
+/// keeps none.
+pub fn Engine.keep_images(mut e: Engine, most: u64) needs { sk.Lib } { while e.image_bytes > most && e.images.len() > 0 { e.evict_oldest() } }
+
 fn Engine.evict_oldest(mut e: Engine) needs { sk.Lib } {
     let oldest = ""
     let used = e.tick

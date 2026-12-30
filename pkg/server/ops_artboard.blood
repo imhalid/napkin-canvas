@@ -306,7 +306,7 @@ priv fn artboard_patch(ctx: Ctx, input: Input, live: () -> bool) -> str needs { 
     }
     let source = artboard(ctx, input.text("cardId") ?? "")?
     let warning = claim_warning(ctx, source.card)
-    let done = ctx.state.worker.patch(source.page, move patch, input.text("revision"), live)?
+    let done = ctx.state.worker.patch(ctx.state.guard, source.page, move patch, input.text("revision"), live)?
     if done.changed {
         ctx.state.artboard_written(done.file, done.revision)
         if done.file != source.page.path { ctx.state.artboard_written(source.page.path, done.revision) }

@@ -1,0 +1,319 @@
+namespace mac
+
+/// 128 by 64, the left half red and the right half blue, and to be turned a quarter to the right, as phones hold them.
+priv const TURNED_HEIC: str = "AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAaFtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAADRpbG9jAAAAAERAAAIAAQAAAAABxQABAAAAAAAAADMAAgAAAAAB+AABAAAAAAAAACQAAAA4aWluZgAAAAAAAgAAABVpbmZlAgAAAAABAABodmMxAAAAABVpbmZlAgAAAQACAABFeGlmAAAAAA5waXRtAAAAAAABAAAA4GlwcnAAAADAaXBjbwAAAHhodmNDAQNwAAAAkAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMAAAMAHroCQGEAAQArQgEBA3AAAAMAkAAAAwAAAwAeoBAgQWW6kkprm4CGgwIAAAMAMgAAAwACEGIAAQAHRAHBcrAiQAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAACAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAJaXJvdAMAAAAYaXBtYQAAAAAAAAABAAEFgQIDBIUAAAAaaXJlZgAAAAAAAAAOY2RzYwACAAEAAQAAAF9tZGF0AAAALygBrwngITl1X//765///KAXIfvEwHQcw8uZb//nzmzv8F6z//emgmC6f/8BQE/wAAAABkV4aWYAAE1NACoAAAAIAAEBEgADAAAAAQAGAAAAAAAA"
+/// 128 by 64, the same colours.
+priv const PLAIN_AVIF: str = "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAAOgAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAAFGlzcGUAAAAAAAAAgAAAAEAAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAAQm1kYXQSAAoJGBl//tEBDQaEMisTw8PDEMJJJJMoAAAAwhApoirzb4uDvhHOJMb7Kxwyt5XRTGWeInBwugxg"
+
+priv const RED: [u8; 4] = [220, 40, 30, 255]
+priv const BLUE: [u8; 4] = [30, 60, 200, 255]
+
+priv fn unpacked_text(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec_with(std.bytes.of_str(s), .Standard, .Strict)? }
+
+@overflow(wrap)
+priv fn chunk(name: str, body: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push_u32_be(body.len().to_u32())
+    o.push_str(name)
+    o.push_bytes(body)
+    o.push_u32_be(std.hash.crc32(o[4..]))
+    o
+}
+/// Eight bits of red, green, blue and alpha, as they are: less than 64 KB.
+@overflow(wrap)
+priv fn png_file(w: u32, h: u32, px: [u8]) -> Vec<u8> {
+    let head: Vec<u8> = []
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    head.push_bytes(b"\x08\x06\x00\x00\x00")
+    let rows: Vec<u8> = []
+    let row = w.to_u64() * 4
+    for y in 0..px.len() / row {
+        rows.push(0)
+        rows.push_bytes(px[y * row..(y + 1) * row])
+    }
+    let packed = b"\x78\x01\x01".to_vec()
+    packed.push_u16_le(rows.len().to_u16())
+    packed.push_u16_le((65535 - rows.len()).to_u16())
+    packed.push_bytes(rows)
+    packed.push_u32_be(std.compress.deflate.adler32(rows))
+    let o = b"\x89PNG\r\n\x1a\n".to_vec()
+    o.push_bytes(chunk("IHDR", head))
+    o.push_bytes(chunk("IDAT", packed))
+    o.push_bytes(chunk("IEND", b""))
+    o
+}
+priv fn filled(n: u64, color: [u8; 4]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for _ in 0..n { o.push_bytes(color) }
+    o
+}
+/// The left half red and the right half blue.
+priv fn bmp_file(w: u32, h: u32) -> Vec<u8> {
+    let row = (w * 3 + 3) / 4 * 4
+    let o = b"BM".to_vec()
+    for v in [54 + row * h, 0, 54, 40, w, h, 1 | 24 << 16, 0, row * h, 2835, 2835, 0, 0] { o.push_u32_le(v) }
+    for _ in 0..h {
+        for x in 0..w {
+            let c = if x < w / 2 { RED } else { BLUE }
+            o.push_bytes([c[2], c[1], c[0]])
+        }
+        for _ in w * 3..row { o.push(0) }
+    }
+    o
+}
+/// The same, to be turned as EXIF counts.
+priv fn tiff_file(w: u32, h: u32, way: u32) -> Vec<u8> {
+    let o = b"II*\x00\x08\x00\x00\x00".to_vec()
+    let entries: [(u32, u32, u32); 10] = [
+        (256, 1, w), (257, 1, h), (258, 3, 134), (259, 1, 1), (262, 1, 2), (273, 1, 140), (274, 1, way), (277, 1, 3), (278, 1, h), (279, 1, w * h * 3),
+    ]
+    o.push_u16_le(10)
+    for (tag, count, value) in entries {
+        o.push_u16_le(tag.to_u16())
+        // LONG for where the pixels are and how many bytes they have, else SHORT
+        o.push_u16_le(if tag == 273 || tag == 279 { 4 } else { 3 })
+        o.push_u32_le(count)
+        o.push_u32_le(value)
+    }
+    o.push_u32_le(0)
+    for _ in 0..3u32 { o.push_u16_le(8) }
+    for _ in 0..h { for x in 0..w { o.push_bytes((if x < w / 2 { RED } else { BLUE })[0..3]) } }
+    o
+}
+priv fn icon_file(pictures: [(u32, Vec<u8>)]) -> Vec<u8> {
+    let o = b"\x00\x00\x01\x00".to_vec()
+    o.push_u16_le(pictures.len().to_u16())
+    let at = 6 + 16 * pictures.len()
+    for (side, file) in pictures {
+        o.push_bytes([side.to_u8(), side.to_u8(), 0, 0, 1, 0, 32, 0])
+        o.push_u32_le(file.len().to_u32())
+        o.push_u32_le(at.to_u32())
+        at += file.len()
+    }
+    for (_, file) in pictures { o.push_bytes(file) }
+    o
+}
+/// `jpeg` with a segment that says how to turn it.
+priv fn turned_jpeg(jpeg: [u8], way: u8) -> Vec<u8> {
+    let o = jpeg[0..2].to_vec()
+    o.push_bytes(b"\xff\xe1\x00\x22Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00")
+    o.push_bytes([way, 0, 0, 0, 0, 0, 0])
+    o.push_bytes(jpeg[2..])
+    o
+}
+
+priv fn at(d: DecodedImage, x: u32, y: u32) -> [u8; 4] {
+    let o = 4 * (y.to_u64() * d.w.to_u64() + x.to_u64())
+    [d.rgba[o], d.rgba[o + 1], d.rgba[o + 2], d.rgba[o + 3]]
+}
+priv fn near(a: [u8; 4], b: [u8; 4], by: i32) -> bool {
+    for i in 0..4u64 {
+        let off = a[i].to_i32() - b[i].to_i32()
+        if off > by || off < -by { return false }
+    }
+    true
+}
+priv fn is_whole(d: DecodedImage, w: u32, h: u32) -> bool { d.w == w && d.h == h && d.rgba.len() == w.to_u64() * h.to_u64() * 4 && d.premultiplied }
+
+test "files that can be shown are known by their ending" {
+    for ext in ["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"] { assert is_supported_extension(ext) }
+    for ext in ["heic", "heif", "avif", "tif", "tiff"] { assert is_supported_extension(ext) == (std.os.target() is .MacOs) }
+    for ext in ["", "PNG", ".png", "pdf", "html", "dng", "psd"] { assert !is_supported_extension(ext) }
+}
+
+test "without ImageIO good files are left to others" {
+    if std.os.target() is .MacOs { return }
+    provide { ImageIo } {
+        for file in [png_file(1, 1, RED), bmp_file(4, 2), tiff_file(4, 2, 1), unpacked_text(TURNED_HEIC)?, unpacked_text(PLAIN_AVIF)?, []] {
+            assert image_dimensions(file) is .None && decode_thumbnail(file, 16) is .None && decode_image(file) is .None
+        }
+    }
+}
+
+test "only pictures of the kinds named get to ImageIO" {
+    let heic = unpacked_text(TURNED_HEIC)?
+    for file in [png_file(1, 1, RED), bmp_file(4, 2), tiff_file(4, 2, 1), icon_file([(1, png_file(1, 1, RED))]), turned_jpeg(b"\xff\xd8\xff\xd9", 1), heic.clone(), unpacked_text(PLAIN_AVIF)?] {
+        assert is_picture(file)
+        for n in 0..16u64 { assert !is_picture(file[0..n]) }
+    }
+    assert is_picture(b"RIFF\x20\x00\x00\x00WEBPVP8 ") && is_picture(b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00")
+    assert !is_picture(b"%PDF-1.7 and more") && !is_picture(b"8BPS\x00\x01 and more of it") && !is_picture(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+    assert !is_picture(b"RIFF\x20\x00\x00\x00WAVEfmt ") && !is_picture(b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00")
+}
+
+test "colours that were premultiplied go back" {
+    let d = DecodedImage { w: 3, h: 1, rgba: [100, 50, 25, 128, 0, 0, 0, 0, 10, 20, 30, 255], premultiplied: true, opaque: false }.into_straight()
+    assert !d.premultiplied && !d.opaque && d.rgba == [199u8, 100, 50, 128, 0, 0, 0, 0, 10, 20, 30, 255]
+    // A colour cannot be more than its alpha, but nothing breaks if it is
+    let odd = DecodedImage { w: 1, h: 1, rgba: [255, 9, 0, 1], premultiplied: true, opaque: false }.into_straight()
+    assert odd.rgba == [255u8, 255, 0, 1]
+    let whole = DecodedImage { w: 1, h: 1, rgba: RED.to_vec(), premultiplied: true, opaque: true }.into_straight()
+    assert !whole.premultiplied && whole.opaque && whole.rgba == RED.to_vec()
+}
+
+test "ImageIO gives the colours and the alpha that are in a PNG" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ImageIo } {
+        let file = png_file(4, 2, [
+            200, 100, 50, 128, 255, 255, 255, 0, 10, 20, 30, 255, 0, 0, 0, 255,
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ])
+        assert image_dimensions(file) == .Some((4, 2))
+        // It is not made larger either
+        for d in [decode_image(file), decode_thumbnail(file, 100), decode_thumbnail(file, 4)] {
+            let .Some(d) = d else { assert false; return }
+            assert is_whole(d, 4, 2) && !d.opaque
+            assert near(at(d, 0, 0), [100, 50, 25, 128], 1) && at(d, 1, 0) == [0u8, 0, 0, 0]
+            assert near(at(d, 2, 0), [10, 20, 30, 255], 1) && near(at(d, 3, 0), [0, 0, 0, 255], 1)
+            assert near(at(d, 0, 1), [255, 0, 0, 255], 1) && near(at(d, 1, 1), [0, 255, 0, 255], 1)
+            assert near(at(d, 2, 1), [0, 0, 255, 255], 1) && near(at(d, 3, 1), [255, 255, 255, 255], 1)
+            assert near(at(d.clone().into_straight(), 0, 0), [200, 100, 50, 128], 2)
+        }
+        assert decode_image(png_file(3, 3, filled(9, RED))) is .Some(d) && d.opaque && near(at(d, 1, 1), RED, 1)
+    }
+}
+
+test "ImageIO makes small pictures of large ones in the same shape" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ImageIo } {
+        let file = bmp_file(400, 200)
+        assert image_dimensions(file) == .Some((400, 200))
+        for (edge, w, h) in [(100u32, 100u32, 50u32), (64, 64, 32), (400, 400, 200), (5000, 400, 200)] {
+            let .Some(d) = decode_thumbnail(file, edge) else { assert false; return }
+            assert is_whole(d, w, h) && d.opaque
+            assert near(at(d, w / 4, h / 2), RED, 2) && near(at(d, w * 3 / 4, h / 2), BLUE, 2)
+            assert near(at(d, 0, 0), RED, 2) && near(at(d, w - 1, h - 1), BLUE, 2)
+        }
+        // 33.5 can go either way
+        let .Some(d) = decode_thumbnail(bmp_file(200, 100), 67) else { assert false; return }
+        assert d.w == 67 && (d.h == 33 || d.h == 34) && d.rgba.len() == d.w.to_u64() * d.h.to_u64() * 4
+    }
+}
+
+test "ImageIO turns pictures upright" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ImageIo, std.sys.Host } {
+        let jpeg = std.sys.Fs.read("pkg/pix/fixtures/plain.jpg")?
+        for way in 1..9u32 {
+            let (w, h): (u32, u32) = if way > 4 { (38, 50) } else { (50, 38) }
+            assert image_dimensions(turned_jpeg(jpeg, way.to_u8())) == .Some((w, h))
+            assert decode_image(turned_jpeg(jpeg, way.to_u8())) is .Some(d) && is_whole(d, w, h) && d.opaque
+        }
+        // Dark at the top left as it is stored, bright at the bottom right
+        let dark: [u8; 4] = [16, 16, 112, 255]
+        assert decode_image(jpeg) is .Some(d) && near(at(d, 3, 3), dark, 12) && at(d, 46, 34)[0] > 200 && at(d, 46, 34)[1] > 190
+        assert decode_image(turned_jpeg(jpeg, 6)) is .Some(d) && near(at(d, 34, 3), dark, 12) && at(d, 3, 46)[0] > 200 && at(d, 3, 46)[1] > 190
+        assert decode_image(turned_jpeg(jpeg, 3)) is .Some(d) && near(at(d, 46, 34), dark, 12) && at(d, 3, 3)[0] > 200 && at(d, 3, 3)[1] > 190
+
+        let tiff = tiff_file(40, 20, 6)
+        assert image_dimensions(tiff) == .Some((20, 40))
+        assert decode_image(tiff) is .Some(d) && is_whole(d, 20, 40) && near(at(d, 10, 5), RED, 2) && near(at(d, 10, 35), BLUE, 2)
+        assert decode_thumbnail(tiff, 20) is .Some(d) && is_whole(d, 10, 20) && near(at(d, 5, 2), RED, 2) && near(at(d, 5, 17), BLUE, 2)
+    }
+}
+
+test "ImageIO reads what else there is" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ImageIo, std.sys.Host } {
+        let heic = unpacked_text(TURNED_HEIC)?
+        assert image_dimensions(heic) == .Some((64, 128))
+        assert decode_image(heic) is .Some(d) && is_whole(d, 64, 128) && near(at(d, 32, 16), RED, 8) && near(at(d, 32, 112), BLUE, 8)
+        assert decode_thumbnail(heic, 32) is .Some(d) && is_whole(d, 16, 32) && near(at(d, 8, 4), RED, 8) && near(at(d, 8, 28), BLUE, 8)
+        let avif = unpacked_text(PLAIN_AVIF)?
+        assert image_dimensions(avif) == .Some((128, 64))
+        assert decode_image(avif) is .Some(d) && is_whole(d, 128, 64) && near(at(d, 32, 32), RED, 8) && near(at(d, 96, 32), BLUE, 8)
+
+        // Its colours are those of Display P3
+        let webp = std.sys.Fs.read("pkg/pix/fixtures/p3.webp")?
+        assert image_dimensions(webp) == .Some((50, 38))
+        assert decode_image(webp) is .Some(d) && is_whole(d, 50, 38) && near(at(d, 3, 3), [14, 20, 94, 255], 8)
+
+        // The largest of an icon, wherever it is
+        let (small, large) = (png_file(16, 16, filled(256, RED)), png_file(32, 32, filled(1024, BLUE)))
+        for icon in [icon_file([(16, small.clone()), (32, large.clone())]), icon_file([(32, large.clone()), (16, small.clone())])] {
+            assert image_dimensions(icon) == .Some((32, 32))
+            assert decode_image(icon) is .Some(d) && is_whole(d, 32, 32) && near(at(d, 16, 16), BLUE, 2)
+        }
+    }
+}
+
+test "ImageIO is not asked for more than there is room for" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ImageIo } {
+        for (w, h) in [(0u32, 0u32), (0, 5), (60000, 60000), (8001, 8000), (65536, 1), (1, 65536), (2147483647, 2147483647), (4294967295, 1)] {
+            let file = png_file(1, 1, RED)
+            let head = file[0..16].to_vec()
+            head.push_u32_be(w)
+            head.push_u32_be(h)
+            head.push_bytes(b"\x08\x06\x00\x00\x00")
+            head.push_u32_be(std.hash.crc32(head[12..]))
+            head.push_bytes(file[33..])
+            assert image_dimensions(head) is .None && decode_thumbnail(head, 64) is .None && decode_image(head) is .None
+        }
+    }
+}
+
+test "broken files give nothing or a whole picture" {
+    provide { ImageIo, std.sys.Host } {
+        for junk in [Vec.zeroed_u8(4096), Vec.filled(4096, 255u8), b"\x89PNG\r\n\x1a\nand then nothing of the kind".to_vec(), b"\xff\xd8\xff and then nothing of the kind".to_vec(), b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>".to_vec()] {
+            assert image_dimensions(junk) is .None && decode_thumbnail(junk, 64) is .None && decode_image(junk) is .None
+        }
+        let files = [std.sys.Fs.read("pkg/pix/fixtures/plain.jpg")?, png_file(8, 8, filled(64, RED)), tiff_file(8, 4, 6), unpacked_text(TURNED_HEIC)?, unpacked_text(PLAIN_AVIF)?]
+        for file in files {
+            for n in 0..20u64 { assert image_dimensions(file[0..n]) is .None && decode_image(file[0..n]) is .None }
+            let n: u64 = 20
+            while n < file.len() {
+                let cut = file[0..n].to_vec()
+                if decode_thumbnail(cut, 32) is .Some(d) { assert image_dimensions(cut) is .Some(_) && d.rgba.len() == d.w.to_u64() * d.h.to_u64() * 4 && d.w <= 32 && d.h <= 32 }
+                let bent = file.clone()
+                bent[n] = bent[n] ^ 255
+                if decode_thumbnail(bent, 32) is .Some(d) { assert d.rgba.len() == d.w.to_u64() * d.h.to_u64() * 4 && d.w <= 32 && d.h <= 32 }
+                n += 7
+            }
+        }
+    }
+}
+
+test "many threads ask ImageIO at once" {
+    provide { ImageIo, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let jobs: Vec<u32> = []
+        for i in 0..200u32 { jobs.push(16 + i % 40) }
+        let file = bmp_file(120, 60)
+        let seen: Vec<bool> = std.tasks.par_map(jobs, |edge| {
+            if decode_thumbnail(file, edge) is .Some(d) { d.w == edge && near(at(d, 1, 1), RED, 2) && near(at(d, d.w - 2, 2), BLUE, 2) } else { false }
+        })
+        for good in seen { assert good == (std.os.target() is .MacOs) }
+    }
+}
+
+priv fn no_canvas(file: [u8]) -> bool needs { ImageIo } {
+    let .Some(c) = move unpack_canvas(file, 100) else { return true }
+    c.free()
+    false
+}
+
+test "an unpacked picture is in a texture as it is in memory" {
+    provide { ImageIo, Metal } {
+        let file = png_file(3, 2, [220, 40, 30, 255, 0, 0, 0, 0, 30, 60, 200, 255, 10, 20, 30, 255, 200, 100, 50, 128, 1, 2, 3, 255])
+        if !(std.os.target() is .MacOs) {
+            assert no_canvas(file)
+            return
+        }
+        assert no_canvas(b"no picture at all")
+        let .Some(px) = decode_thumbnail(file, 100) else { assert false; return }
+        let .Some(c) = move unpack_canvas(file, 100) else { assert false; return }
+        defer c.free()
+        assert (c.w, c.h) == (3, 2)
+        let device = metal.new_device()
+        if device == 0 { return }
+        defer metal.free(device)
+        let (fits, other) = (metal.new_texture(device, PX_COLOR, 3, 2, 0, 0), metal.new_texture(device, PX_COLOR, 2, 3, 0, 0))
+        defer metal.free(fits)
+        defer metal.free(other)
+        assert metal.write_canvas(other, c) == 0 && metal.write_canvas(0, c) == 0 && metal.write_canvas(fits, c) == 1
+        let out = Vec.zeroed_u8(24)
+        assert metal.read_texture(fits, 0, 0, 3, 2, mut out) == 1
+        for i in 0..6u64 { assert out[4 * i..4 * i + 4].eq([px.rgba[4 * i + 2], px.rgba[4 * i + 1], px.rgba[4 * i], px.rgba[4 * i + 3]]) }
+    }
+}

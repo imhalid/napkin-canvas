@@ -14,6 +14,9 @@ pub const MAX_DEPTH: u64 = 3
 /// How deep `@import` / `url()` chains inside stylesheets are followed.
 priv const MAX_CSS_DEPTH: u64 = 4
 
+/// Bytes of linked stylesheets read for one analysis, all of them together.
+priv const MAX_LINKED_CSS_BYTES: u64 = 16 * 1024 * 1024
+
 /// Largest accepted viewport edge; anything bigger is treated as a bogus hint.
 priv const MAX_VIEWPORT_EDGE: u32 = 32768
 
@@ -129,15 +132,27 @@ priv fn resolve_unique(base: str, raw_refs: Vec<str>) -> Vec<str> {
     out
 }
 
+/// The text of a page's `<title>`, if it has one that says something.
+pub fn page_title(html: str) -> Option<str> { title_from_tags(scan_tags(html)) }
+
 /// Detects an artboard file's declared viewport `[width, height]` in CSS px from
 /// `<meta name="canvas-viewport">`, `<meta name="viewport">`, or `html`/`body`/`:root` CSS rules
 /// (including linked stylesheets), falling back to `.None` if unreadable or unspecified.
 pub fn detect_viewport(path: str) -> Option<[u32; 2]> needs { std.sys.Fs } {
     let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
-    let html: str = std.text.from_utf8_lossy(bytes)
+    viewport_from_html(path, std.text.from_utf8_lossy(bytes))
+}
+
+/// Detects the viewport from HTML already read, resolving stylesheets relative to the file.
+pub fn viewport_from_html(path: str, html: str) -> Option<[u32; 2]> needs { std.sys.Fs } {
+    viewport_within(path, html, MAX_LINKED_CSS_BYTES)
+}
+
+/// The same with room for `most` bytes of linked stylesheets.
+priv fn viewport_within(path: str, html: str, most: u64) -> Option<[u32; 2]> needs { std.sys.Fs } {
     let tags: Vec<Tag> = scan_tags(html)
     if viewport_from_meta(tags) is .Some(size) { return .Some(size) }
-    let cache: CssCache = CssCache.new()
+    let cache: CssCache = CssCache.new(most)
     viewport_from_css(parent_path(path), tags, mut cache)
 }
 
@@ -178,7 +193,7 @@ fn analyze_artboard(root: str, path: str, bytes: [u8], revision: str) -> Artboar
     let html: str = std.text.from_utf8_lossy(bytes)
     let tags: Vec<Tag> = scan_tags(html)
     let base: str = parent_path(path)
-    let cache: CssCache = CssCache.new()
+    let cache: CssCache = CssCache.new(MAX_LINKED_CSS_BYTES)
 
     let title: str = match title_from_tags(tags) {
         .Some(found) => found.clone(),
@@ -785,24 +800,31 @@ priv fn parse_px_number(s: str) -> Option<u32> {
     .Some((value + 0.5).to_u32())
 }
 
-/// Stylesheet contents, read at most once per analysis.
+/// Stylesheet contents, read at most once per analysis. One that does not fit counts as missing.
 priv struct CssCache {
     priv files: Map<str, str>,
     priv missing: Set<str>,
+    /// Bytes there is still room for.
+    priv left: u64,
 }
 
-priv fn CssCache.new() -> CssCache {
-    CssCache { files: Map.new(), missing: Set.new() }
+priv fn CssCache.new(most: u64) -> CssCache {
+    CssCache { files: Map.new(), missing: Set.new(), left: most }
 }
 
 priv fn CssCache.get(mut cache: CssCache, path: str) -> Option<str> needs { std.sys.Fs } {
     if cache.files.lookup(path.clone()) is .Some(css) { return .Some(css.clone()) }
     if cache.missing.contains(path.clone()) { return .None }
-    if (try std.sys.Fs.read(path)) is .Ok(bytes) {
-        let css: str = std.text.from_utf8_lossy(bytes)
-        cache.files.insert(path.clone(), css.clone())
-        return .Some(css)
-    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, cache.left) catch { _ => return cache.skip(path) }
+    let css: str = std.bytes.Bytes.into_str_lossy(move bytes)
+    // Bytes that are not UTF-8 grow when they are decoded.
+    if css.len() > cache.left { return cache.skip(path) }
+    cache.left -= css.len()
+    cache.files.insert(path.clone(), css.clone())
+    .Some(css)
+}
+
+priv fn CssCache.skip(mut cache: CssCache, path: str) -> Option<str> {
     let _ = cache.missing.insert(path.clone())
     .None
 }

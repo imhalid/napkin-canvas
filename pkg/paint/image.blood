@@ -173,6 +173,26 @@ priv fn draw_picture(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, f: Frame, 
     }
 }
 
+/// Draws the picture of `shape-outside` of style `style` for a content box `w` by `h`, whose corner is the origin.
+/// Whatever is not an image itself has it in its own size, as in Chrome.
+pub fn draw_shape_picture(mut c: gfx.Canvas, t: dom.Tree, s: css.Styles, l: layout.Layout, mut fonts: txt.Fonts, assets: vg.Assets, o: Options, style: u32, replaced: bool, w: f32, h: f32) needs { sk.Lib } {
+    let none = Plan { all: true }
+    let frames: Map<u32, Framed> = Map.new()
+    let cx = Cx { t, s, l, assets, plan: none, o, frames }
+    let st = s.all[style.to_u64()].clone()
+    let f = Frame { x: 0.0, y: 0.0, w, h, border: NO_SIDES, padding: NO_SIDES, radii: NO_RADII }
+    if st.shape_image is .Url(_) && !replaced {
+        let .Some(nat) = natural_of(cx, st.shape_image, st.upright, 1.0, st.zoom) else { return }
+        let (iw, ih) = image_size(s, .Size(css.Pair { x: .Auto, y: .Auto }), nat, w, h)
+        f.w = iw
+        f.h = ih
+        st.fit = .Fill
+        st.view_box = .None
+    }
+    f.exact = .Some(layout.Rect { x: 0.0, y: 0.0, w: f.w, h: f.h })
+    draw_picture(cx, mut c, mut fonts, f, st, st.shape_image)
+}
+
 /// `rel` against the URL of the document that says it.
 priv fn absolute(base: str, rel: str) -> str {
     if base.is_empty() || rel.starts_with("data:") || rel.contains("://") || rel.starts_with("#") { return rel.clone() }

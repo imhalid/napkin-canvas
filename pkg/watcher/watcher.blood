@@ -9,7 +9,8 @@
 /// Notifications are not the only way in. The OS may drop them (FSEvents does under load), so
 /// while it is quiet the loop also looks over the workspace every [[watcher.SWEEP_INTERVAL]] for
 /// files whose size or modification time is not what it last read, and handles them as if they
-/// had been reported. A file an agent has just saved therefore always reaches the board.
+/// had been reported. A file an agent has just saved therefore always reaches the board. One that
+/// rests ([[watcher.WorkspaceWatcher.rest]]) looks every [[watcher.REST_INTERVAL]].
 namespace watcher
 
 /// Quiet period after the last filesystem notification before a batch is processed.
@@ -21,6 +22,9 @@ pub const MAX_BATCH_DELAY: std.time.Duration = std.time.Duration { ns: 250000000
 /// How often the workspace is checked for changes no notification arrived for. A check lists
 /// the artboards and stats them and the files they use; nothing is read unless it changed.
 pub const SWEEP_INTERVAL: std.time.Duration = std.time.Duration { ns: 2000000000 }
+
+/// The same while nobody looks at the board. Notifications are followed as ever.
+pub const REST_INTERVAL: std.time.Duration = std.time.Duration { ns: 60000000000 }
 
 /// A check may take at most one part in this many of the time between checks, so a slow disk
 /// or a very large workspace is looked over less often.
@@ -409,6 +413,7 @@ priv struct Hub {
     priv sinks: Vec<std.sync.Sink<WatchEvent>>,
     priv rescan: bool,
     priv stopped: bool,
+    priv resting: bool,
     /// Ends the wait of the loop while it runs.
     priv waker: Option<std.sys.Waker>,
 }
@@ -467,7 +472,7 @@ pub fn WorkspaceWatcher.start(root: str) -> WorkspaceWatcher needs { std.sys.Fs 
     WorkspaceWatcher {
         root: canonical,
         state: std.sync.Shared.new_mutex(state),
-        hub: std.sync.Shared.new_mutex(Hub { sinks: Vec.new_linear<std.sync.Sink<WatchEvent>>(), rescan: false, stopped: false, waker: .None }),
+        hub: std.sync.Shared.new_mutex(Hub { sinks: Vec.new_linear<std.sync.Sink<WatchEvent>>(), rescan: false, stopped: false, resting: false, waker: .None }),
         guard: SelfWriteGuard.new(),
     }
 }
@@ -491,7 +496,7 @@ pub fn WorkspaceWatcher.close(move w: WorkspaceWatcher) {
 }
 
 priv fn release_hub(move h: Hub) {
-    let Hub { sinks, rescan: _, stopped: _, waker } = move h
+    let Hub { sinks, rescan: _, stopped: _, resting: _, waker } = move h
     if move waker is .Some(w) { std.sys.Waker.release(move w) }
     std.Vec.drain_with(move sinks, { move sink => std.sync.Sink.release(move sink) })
 }
@@ -537,6 +542,18 @@ pub fn WorkspaceWatcher.dependents_of(w: WorkspaceWatcher, asset: str) -> Vec<st
 pub fn WorkspaceWatcher.rescan(w: WorkspaceWatcher) {
     std.sync.Shared.with_mutex(w.hub, { mut h => h.rescan = true })
     w.call()
+}
+
+/// Whether nobody looks at the board. When somebody does again, the workspace is looked over at once
+/// unless it just was.
+pub fn WorkspaceWatcher.rest(w: WorkspaceWatcher, resting: bool) {
+    if std.sync.Shared.with_mutex(w.hub, { mut h => std.mem.replace<bool>(mut h.resting, resting) }) != resting { w.call() }
+}
+
+/// How often to look for changes that no notification came for.
+fn WorkspaceWatcher.pace(w: WorkspaceWatcher) -> u64 {
+    let pause = if std.sync.Shared.with_mutex(w.hub, { mut h => h.resting }) { REST_INTERVAL } else { SWEEP_INTERVAL }
+    pause.ns.to_u64()
 }
 
 /// What [[watcher.WorkspaceWatcher.call]] wakes from now on.
@@ -630,10 +647,11 @@ priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch, mut bell: Bell) nee
     // Whatever changed between the scan and attaching is caught here.
     let _ = w.listen(mut bell)
     let _ = w.sweep()
-    let sweep_every: u64 = SWEEP_INTERVAL.ns.to_u64()
+    let took: u64 = 0
     let quiet_since: u64 = std.sys.Clock.now()
     while !w.stopped() {
         let rescan: bool = w.take_rescan()
+        let sweep_every: u64 = std.num.max(w.pace(), took.saturating_mul(SWEEP_DUTY))
         let paths: Set<str> = Set.new()
         let to_sweep: u64 = sweep_every.saturating_sub(std.sys.Clock.now() - quiet_since)
         let rang: bool = !rescan && bell.wait((to_sweep + 999999) / 1000000)
@@ -643,8 +661,7 @@ priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch, mut bell: Bell) nee
             w.process(paths, rescan)
             quiet_since = std.sys.Clock.now()
         } else if std.sys.Clock.now() - quiet_since >= sweep_every {
-            let took: u64 = w.sweep()
-            sweep_every = std.num.max(SWEEP_INTERVAL.ns.to_u64(), took.saturating_mul(SWEEP_DUTY))
+            took = w.sweep()
             quiet_since = std.sys.Clock.now()
         }
         // What was saved in a new directory before the bell knew it.

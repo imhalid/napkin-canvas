@@ -161,6 +161,7 @@ priv fn filter_node(x: Cx, id: str) -> u32 {
 
 /// The graph of a `<filter>` applied after `input`; `.None` when it leaves nothing of the element.
 priv fn filter_graph(x: Cx, id: u32, box: Option<layout.Rect>, ox: f32, oy: f32, input: gfx.Filter, tainted: bool, e: Env, mut f: txt.Fonts) -> Option<gfx.Filter> needs { sk.Lib } {
+    let x = original(x)
     // Percentages are shares of the viewport around what is filtered.
     let env = Env { depth: e.depth + 1, ..e }
     let area = box ?? layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -172,7 +173,8 @@ priv fn filter_graph(x: Cx, id: u32, box: Option<layout.Rect>, ox: f32, oy: f32,
         r.y += oy
     }
     if !(r.w > 0.0) || !(r.h > 0.0) { return .None }
-    let source = Step { f: gfx.Filter.crop(edges(r), input), linear: false, r, tainted }
+    // As in Chrome, the region does not cut what is filtered: a blur takes in what is outside.
+    let source = Step { f: input.clone(), linear: false, r, tainted }
     let only_alpha: [f32; 20] = [
         0.0, 0.0, 0.0, 0.0, 0.0,
         0.0, 0.0, 0.0, 0.0, 0.0,

@@ -38,10 +38,24 @@ priv fn pictures_in(d: SvgDoc, mut h: sk.Handles) -> Assets needs { sk.Lib } {
     out
 }
 
+/// The fonts written into a drawing, likewise.
+priv fn faces_in(d: SvgDoc, mut f: txt.Fonts) -> Vec<txt.WebFace> needs { sk.Lib } {
+    let out: Vec<txt.WebFace> = []
+    for rule in d.styles.fonts {
+        for s in rule.sources {
+            if s is .Url { url, .. } && data_url(url) is .Some(data) { out.push(txt.WebFace { face: f.open_face(data.bytes), rule: rule.clone() }) }
+        }
+    }
+    out
+}
+
 priv fn render_fixture(d: SvgDoc) -> Vec<u8> needs { std.sys.Fs, sk.Lib } {
+    let fonts = own_fonts()
+    render_with(d, mut fonts)
+}
+priv fn render_with(d: SvgDoc, mut fonts: txt.Fonts) -> Vec<u8> needs { sk.Lib } {
     let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 200.0, 200.0))
     c.clear(gfx.WHITE)
-    let fonts = own_fonts()
     let handles = sk.Handles.new()
     let own = pictures_in(d, mut handles)
     draw_doc(mut c, d, 0.0, 0.0, SIDE.to_f32(), SIDE.to_f32(), mut fonts, own, Target {})
@@ -175,7 +189,9 @@ test "fixtures look as they do in Chrome" {
                 bad.push("$name does not open")
                 continue
             }
-            let ours = render_fixture(doc)
+            let fonts = own_fonts()
+            doc.web = faces_in(doc, mut fonts)
+            let ours = render_with(doc, mut fonts)
             let ref_png = sk.Image.from_file(std.sys.Fs.read("$dir/$name.png")?, 1)
             let want = ref_png.pixels(0, 0, SIDE, SIDE)
             ref_png.free()

@@ -14,6 +14,8 @@ pub struct BoardStep {
     priv removed: Vec<(u64, Card)> = [],
     priv tied: Vec<Edge> = [],
     priv cut: Vec<(u64, Edge)> = [],
+    /// The ids of all cards in the order they were drawn in, when those that stayed changed places.
+    priv stacked: Vec<str> = [],
 }
 
 /// What it took to get from `before` to `after`.
@@ -22,9 +24,13 @@ pub fn BoardStep.between(before: Board, after: Board) -> BoardStep {
     let was: Map<str, u64> = Map.new()
     for i in 0..before.cards.len() { was.insert(before.cards[i].id.clone(), i) }
     let is: Set<str> = Set.new()
+    let restacked: bool = false
+    let below: u64 = 0
     for card in after.cards {
         let _ = is.insert(card.id.clone())
         if was.lookup(card.id) is .Some(i) {
+            if i < below { restacked = true }
+            below = i
             if before.cards[i] != card { step.changed.push((before.cards[i].clone(), card.clone())) }
         } else {
             step.added.push(card.clone())
@@ -32,6 +38,7 @@ pub fn BoardStep.between(before: Board, after: Board) -> BoardStep {
     }
     for i in 0..before.cards.len() {
         if !is.contains(before.cards[i].id) { step.removed.push((i, before.cards[i].clone())) }
+        if restacked { step.stacked.push(before.cards[i].id.clone()) }
     }
     if before.edges == after.edges { return step }
     let (had, has) = (edge_ids(before.edges), edge_ids(after.edges))
@@ -51,7 +58,7 @@ priv fn edge_ids(edges: [Edge]) -> Set<str> {
 }
 
 pub fn BoardStep.is_empty(s: BoardStep) -> bool {
-    s.changed.is_empty() && s.added.is_empty() && s.removed.is_empty() && s.tied.is_empty() && s.cut.is_empty()
+    s.changed.is_empty() && s.added.is_empty() && s.removed.is_empty() && s.tied.is_empty() && s.cut.is_empty() && s.stacked.is_empty()
 }
 
 /// Takes the step back on `b`, which may have changed since.
@@ -71,7 +78,7 @@ pub fn BoardStep.take_back(s: BoardStep, mut b: Board) {
         if !kept.contains(edge.from) && !kept.contains(edge.to) { let _ = loose.insert(edge.id.clone()) }
     }
     if !loose.is_empty() { b.edges.retain({ edge => !loose.contains(edge.id) }) }
-    if s.removed.is_empty() && s.cut.is_empty() { return }
+    if s.removed.is_empty() && s.cut.is_empty() { return stack_as(mut b.cards, s.stacked) }
     let present: Set<str> = Set.new()
     for card in b.cards { let _ = present.insert(card.id.clone()) }
     let cards: Vec<(u64, Card)> = []
@@ -81,6 +88,7 @@ pub fn BoardStep.take_back(s: BoardStep, mut b: Board) {
         if card.kind is .Artboard && card.html_path is .Some(path) { include_artboard(mut b, path) }
     }
     b.cards = with_back(b.cards, cards)
+    stack_as(mut b.cards, s.stacked)
 
     let drawn: Set<str> = edge_ids(b.edges)
     let joined: Set<(str, str)> = Set.new()
@@ -106,6 +114,24 @@ priv fn with_back<T: std.Clone>(list: Vec<T>, back: Vec<(u64, T)>) -> Vec<T> {
     }
     for i in next..back.len() { out.push(back[i].1.clone()) }
     out
+}
+
+/// Puts the cards named in `ids` in that order, in the places they have among the others.
+priv fn stack_as(mut cards: Vec<Card>, ids: [str]) {
+    if ids.is_empty() { return }
+    let rank: Map<str, u64> = Map.new()
+    for i in 0..ids.len() { rank.insert(ids[i].clone(), i) }
+    let places: Vec<u64> = []
+    let order: Vec<(u64, u64)> = []
+    for i in 0..cards.len() {
+        if rank.lookup(cards[i].id) is .Some(r) {
+            places.push(i)
+            order.push((r, i))
+        }
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let was: Vec<Card> = cards.clone()
+    for k in 0..places.len() { cards[places[k]] = was[order[k].1].clone() }
 }
 
 /// Whether both say and show the same. Where a card is, how large, and what is noted on it about
@@ -179,7 +205,7 @@ pub fn extend_step(mut steps: History<BoardStep>, before: Board, after: Board) {
 }
 
 priv fn joined(last: BoardStep, more: BoardStep) -> Option<BoardStep> {
-    if !(more.added.is_empty() && more.removed.is_empty() && more.tied.is_empty() && more.cut.is_empty()) { return .None }
+    if !(more.added.is_empty() && more.removed.is_empty() && more.tied.is_empty() && more.cut.is_empty() && more.stacked.is_empty()) { return .None }
     let both: BoardStep = last.clone()
     for (before, after) in more.changed {
         let .Some(i) = both.changed.find_index({ c => c.1 == before }) else { return .None }

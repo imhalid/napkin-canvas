@@ -1,0 +1,351 @@
+namespace app
+
+priv struct ClipFailed { why: str }
+
+priv fn clip_card(id: str, kind: model.CardKind, x: f64) -> model.Card { model.Card { id: id.clone(), kind, x, y: 0.0, w: 480.0, h: 270.0, title: .Some("Title of $id") } }
+
+priv fn clip_slide(id: str, path: str, x: f64) -> model.Card {
+    let slide = clip_card(id, .Artboard, x)
+    slide.html_path = .Some(path.clone())
+    slide.viewport = .Some([1920, 1080])
+    slide.code = .Some("1A")
+    slide
+}
+
+priv fn clip_pin(artboard_id: str, file: str) -> model.ElementPin {
+    model.ElementPin {
+        artboard_id: artboard_id.clone(), file: file.clone(), selector: "h1", tag: "h1", line: 3,
+        byte_span: model.ByteSpan { start: 4, end: 9 }, rect: model.Rect.new(1.0, 2.0, 3.0, 4.0),
+    }
+}
+
+priv fn clip_done(result: Result<PasteOutcome, str>) -> PasteOutcome fails { ClipFailed } {
+    match result {
+        .Ok(outcome) => outcome.clone()
+        .Err(why) => fail ClipFailed { why: why.clone() }
+    }
+}
+
+priv fn clip_error(result: Result<PasteOutcome, str>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(why) => why.clone()
+    }
+}
+
+priv fn clip_copied(board: model.Board, ids: [str], folder: str) -> ClipboardCards fails { ClipFailed } {
+    let .Some(both) = encode_clipboard_cards(board, ids, folder) else { fail ClipFailed { why: "nothing was copied" } }
+    let .Some(cards) = decode_clipboard_cards(both.0) else { fail ClipFailed { why: "what was copied cannot be read" } }
+    cards.clone()
+}
+
+priv fn clip_added(board: model.Board, id: str) -> model.Card fails { ClipFailed } {
+    let .Some(at) = board.card_index(id) else { fail ClipFailed { why: "no card $id" } }
+    board.cards[at].clone()
+}
+
+test "a duplicated artboard has a page, an id and a code of its own" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        // Line ends of both kinds and letters beyond ASCII stay as they are.
+        std.sys.write_text("$dir/slide.html", "<!doctype html>\r\n<title>Slide</title>\n<h1>Grüße</h1>")?
+        let page = std.sys.Fs.read("$dir/slide.html")?
+        let board = model.Board { cards: [clip_slide("a", "$dir/slide.html", 0.0)] }
+
+        let first = clip_done(duplicate_cards(mut board, dir, "", ["a"]))?
+        assert first.created_files == ["$dir/slide-copy.html"] && first.warnings.is_empty()
+        assert std.sys.Fs.read("$dir/slide-copy.html")? == page
+        assert board.cards.len() == 2 && first.new_ids.len() == 1 && first.new_ids[0] != "a"
+        let copied = clip_added(board, first.new_ids[0])?
+        assert copied.html_path == .Some("$dir/slide-copy.html") && copied.code == .Some("2A")
+        assert copied.title == .Some("Title of a") && copied.viewport == .Some([1920, 1080])
+        assert copied.revision == .Some(watcher.sha256_hex(page))
+        assert copied.x == 512.0 && copied.y == 0.0 && copied.w == 480.0 && copied.h == 270.0
+
+        // The place beside it is taken now.
+        let second = clip_done(duplicate_cards(mut board, dir, "", ["a"]))?
+        assert second.created_files == ["$dir/slide-copy-2.html"]
+        assert std.sys.Fs.read("$dir/slide-copy-2.html")? == page
+        let below = clip_added(board, second.new_ids[0])?
+        assert below.code == .Some("3A") && below.x == 32.0 && below.y == 32.0
+
+        // A copy of a copy counts on.
+        let third = clip_done(duplicate_cards(mut board, dir, "", first.new_ids))?
+        assert third.created_files == ["$dir/slide-copy-3.html"]
+        assert std.sys.Fs.read("$dir/slide.html")? == page && std.sys.Fs.list(dir)?.len() == 4
+    }
+}
+
+test "a page in a subfolder is copied beside itself, whichever way its card names it" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.Fs.make_dir_all("$dir/part")?
+        std.sys.write_text("$dir/part/02.HTM", "<link rel=stylesheet href=../gone.css>")?
+        let board = model.Board { cards: [clip_slide("a", "part/02.HTM", 0.0)] }
+        let done = clip_done(duplicate_cards(mut board, dir, "", ["a"]))?
+        assert done.created_files == ["$dir/part/02-copy.HTM"] && done.warnings.is_empty()
+        // Whole, as the server has them: it would show the file on a second card otherwise.
+        assert board.cards[1].html_path == .Some("$dir/part/02-copy.HTM")
+    }
+}
+
+test "names of copies" {
+    assert without_copy("slide") == "slide" && without_copy("slide-copy") == "slide" && without_copy("slide-copy-12") == "slide"
+    assert without_copy("02") == "02" && without_copy("slide-2") == "slide-2" && without_copy("photocopy") == "photocopy"
+    assert without_copy("-copy") == "-copy" && without_copy("slide-copy-") == "slide-copy-" && without_copy("é-copy-2") == "é"
+}
+
+test "the arrows between duplicated cards are duplicated and those to others are not" {
+    provide { std.sys.Host } {
+        let ink = clip_card("ink", .Ink, 900.0)
+        ink.points = .Some([3.0, 4.0, 40.0, 50.0])
+        let board = model.Board {
+            cards: [clip_card("a", .Note, 0.0), clip_card("b", .Idea, 600.0), clip_card("c", .Note, 5000.0), ink],
+            edges: [model.Edge { id: "ab", from: "a", to: "b" }, model.Edge { id: "bc", from: "b", to: "c" }],
+        }
+        let done = clip_done(duplicate_cards(mut board, "/nowhere", "", ["ink", "b", "a"]))?
+        assert done.new_ids.len() == 3 && done.created_files.is_empty() && board.cards.len() == 7
+        assert board.edges.len() == 3 && board.edges[2].id != "ab"
+        assert board.edges[2].from == done.new_ids[0] && board.edges[2].to == done.new_ids[1]
+        // In the order they are drawn, not the one they were selected in.
+        assert board.cards[4].title == .Some("Title of a") && board.cards[5].title == .Some("Title of b")
+        assert board.cards[4].code.is_none()
+        // Too wide a group to go beside itself, and points are relative to their card.
+        assert board.cards[6].x == 932.0 && board.cards[6].y == 32.0
+        assert board.cards[6].points == .Some([3.0, 4.0, 40.0, 50.0])
+    }
+}
+
+test "a pin goes to the copy of its artboard, and is dropped without one" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.write_text("$dir/slide.html", "<h1>Hi</h1>")?
+        // The note is drawn first.
+        let note = clip_card("n", .Note, 600.0)
+        note.pin = .Some(clip_pin("a", "$dir/slide.html"))
+        note.group = .Some("sheet")
+        let slide = clip_slide("a", "$dir/slide.html", 0.0)
+        slide.group = .Some("sheet")
+        let board = model.Board { cards: [note, slide] }
+
+        let done = clip_done(duplicate_cards(mut board, dir, "", ["a", "n"]))?
+        let copied = clip_added(board, done.new_ids[0])?
+        assert copied.pin == .Some(clip_pin(done.new_ids[1], "$dir/slide-copy.html"))
+        assert board.cards[0].pin == .Some(clip_pin("a", "$dir/slide.html"))
+        // The copies are a sheet too, and not the same one.
+        let host = clip_added(board, done.new_ids[1])?
+        assert copied.group.is_some() && copied.group == host.group && copied.group != .Some("sheet")
+
+        let alone = clip_done(duplicate_cards(mut board, dir, "", ["n"]))?
+        assert clip_added(board, alone.new_ids[0])?.pin.is_none()
+    }
+}
+
+test "a tag that was answered is answered on the copy, and one still open goes to any agent" {
+    provide { std.sys.Host } {
+        let answered = clip_card("a", .Note, 0.0)
+        answered.text = .Some("@agent make it blue")
+        answered.answered = ["agent"]
+        answered.picked = .Some("codex")
+        let open = clip_card("b", .Note, 0.0)
+        open.text = .Some("@agent make it red")
+        open.picked = .Some("codex")
+        let board = model.Board { cards: [answered, open] }
+        let _ = clip_done(duplicate_cards(mut board, "/nowhere", "", ["a", "b"]))?
+        assert board.cards[2].answered == ["agent"] && board.cards[2].picked == .Some("codex")
+        assert board.cards[3].answered.is_empty() && board.cards[3].picked.is_none()
+    }
+}
+
+test "cards pasted on another board bring their page and picture along" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = canonical(temp.path())
+        let (from, to) = ("$root/from", "$root/to")
+        for folder in [from.clone(), to.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("$from/slide.html", "<link rel=\"stylesheet\" href=\"tokens.css\"><h1>Hi</h1>")?
+        std.sys.write_text("$from/tokens.css", "h1 { color: red }")?
+        std.sys.write_text("$from/photo.png", "a picture")?
+        let photo = clip_card("p", .Image, 512.0)
+        photo.image = .Some("photo.png")
+        let web = clip_card("w", .Image, 1024.0)
+        web.image = .Some("https://example.com/a.png")
+        web.h = 100.0
+        let source = model.Board { cards: [clip_slide("a", "slide.html", 0.0), photo, web] }
+        let copied = clip_copied(source, ["a", "p", "w"], from)?
+
+        let board = model.Board {}
+        let done = clip_done(paste_clipboard_cards(mut board, to, "", copied, .Center(model.Point.new(1000.0, 500.0))))?
+        assert done.created_files == ["$to/slide.html", "$to/images/photo.png"]
+        assert std.sys.Fs.read("$to/slide.html")? == std.sys.Fs.read("$from/slide.html")?
+        assert std.sys.Fs.read("$to/images/photo.png")? == std.sys.Fs.read("$from/photo.png")?
+        assert std.sys.Fs.list(from)?.len() == 3
+        assert board.cards.len() == 3 && board.cards[0].html_path == .Some("$to/slide.html")
+        assert board.cards[1].image == .Some("$to/images/photo.png") && board.cards[2].image == .Some("https://example.com/a.png")
+        assert board.cards[0].code == .Some("1A") && board.cards[1].code == .Some("1B") && board.cards[2].code == .Some("1C")
+        // 1504 x 270 around the point.
+        assert board.cards[0].x == 248.0 && board.cards[0].y == 365.0 && board.cards[1].x == 760.0
+        assert done.warnings.len() == 1 && done.warnings[0].contains("tokens.css")
+
+        // Again in the same place, and with the stylesheet there.
+        std.sys.write_text("$to/tokens.css", "")?
+        let again = clip_done(paste_clipboard_cards(mut board, to, "", copied, .Center(model.Point.new(1000.0, 500.0))))?
+        assert again.created_files == ["$to/slide-copy.html", "$to/images/photo-2.png"] && again.warnings.is_empty()
+        assert board.cards[3].x == 272.0 && board.cards[3].y == 389.0 && board.cards[3].code == .Some("2A")
+
+        // Not moved off anything where the pointer says exactly where.
+        let _ = clip_done(paste_clipboard_cards(mut board, to, "", copied, .ExactDelta(248.0, 365.0)))?
+        assert board.cards[6].x == 248.0 && board.cards[6].y == 365.0
+    }
+}
+
+test "a picture on the same board is shared" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.Fs.make_dir_all("$dir/images")?
+        std.sys.write_text("$dir/images/photo.png", "a picture")?
+        let photo = clip_card("p", .Image, 0.0)
+        photo.image = .Some("images/photo.png")
+        let board = model.Board { cards: [photo] }
+        // However the folder is written.
+        let copied = clip_copied(board, ["p"], "$dir/images/..")?
+        let done = clip_done(paste_clipboard_cards(mut board, dir, "", copied, .Offset(0.0, 0.0)))?
+        assert done.created_files.is_empty() && done.warnings.is_empty()
+        assert board.cards[1].image == .Some("images/photo.png") && board.cards[1].code == .Some("1A")
+        assert board.cards[1].x == 24.0 && board.cards[1].y == 24.0
+        assert std.sys.Fs.list("$dir/images")?.len() == 1
+    }
+}
+
+test "what cannot be copied is left out and said" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = canonical(temp.path())
+        let (from, to) = ("$root/from", "$root/to")
+        for folder in ["$from/folder.html", to.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("$root/secret.txt", "secret")?
+        std.sys.Fs.symlink("$root/secret.txt", "$from/link.html")?
+        let photo = clip_card("p", .Image, 0.0)
+        photo.image = .Some("$root/secret.txt")
+        let bad: Vec<model.Card> = [
+            clip_slide("gone", "gone.html", 0.0), clip_slide("folder", "folder.html", 0.0), clip_slide("link", "link.html", 0.0),
+            clip_slide("secret", "$root/secret.txt", 0.0), clip_card("none", .Artboard, 0.0), photo,
+        ]
+        for card in bad {
+            let board = model.Board {}
+            let payload = ClipboardCards { source_folder: from.clone(), cards: [card.clone()] }
+            assert clip_error(paste_clipboard_cards(mut board, to, "", payload, .Offset(0.0, 0.0))) != ""
+            assert board == model.Board {}
+        }
+        assert std.sys.Fs.list(to)?.is_empty()
+
+        // The rest is pasted, without the arrow and the pin to what is missing.
+        let note = clip_card("n", .Note, 0.0)
+        note.pin = .Some(clip_pin("gone", "gone.html"))
+        let payload = ClipboardCards {
+            source_folder: from.clone(), cards: [bad[0].clone(), note], edges: [model.Edge { id: "e", from: "gone", to: "n" }],
+        }
+        let board = model.Board {}
+        let done = clip_done(paste_clipboard_cards(mut board, to, "", payload, .Offset(0.0, 0.0)))?
+        assert done.warnings == ["gone.html is not there any more"]
+        assert board.cards.len() == 1 && board.cards[0].kind == .Note && board.cards[0].pin.is_none() && board.edges.is_empty()
+    }
+}
+
+test "only what was copied is read from the clipboard" {
+    provide { std.sys.Host } {
+        let board = model.Board { cards: [clip_card("a", .Note, 0.0), clip_card("b", .Note, 600.0)] }
+        let copied = clip_copied(board, ["b", "not there"], "/deck")?
+        assert copied.version == 1 && copied.source_folder == "/deck" && copied.cards == [board.cards[1].clone()]
+        assert encode_clipboard_cards(board, ["not there"], "/deck").is_none() && encode_clipboard_cards(board, [], "/deck").is_none()
+
+        let json = std.json.encode(copied)
+        assert decode_clipboard_cards(json).is_some()
+        for raw in ["", " ", "{", "null", "[]", "{}", "hello", r#"{"version":1,"cards":[]}"#, r#"{"version":1,"cards":[{"id":"a"}]}"#, json[..json.len() - 1].clone()] {
+            assert decode_clipboard_cards(raw).is_none()
+        }
+        let newer = copied.clone()
+        newer.version = 2
+        assert decode_clipboard_cards(std.json.encode(newer)).is_none()
+        let far = copied.clone()
+        far.cards[0].x = 1.0e300
+        assert decode_clipboard_cards(std.json.encode(far)).is_none()
+
+        // Still JSON, and too much of it.
+        let blank = " "
+        while blank.len() <= MAX_CLIPBOARD_BYTES {
+            let more = blank.clone()
+            blank.push(more)
+        }
+        assert decode_clipboard_cards("$json$blank").is_none()
+
+        let crowd = model.Board {}
+        let ids: Vec<str> = []
+        for n in 0..MAX_CLIPBOARD_CARDS + 1 {
+            crowd.cards.push(clip_card("$n", .Note, 0.0))
+            ids.push("$n")
+        }
+        assert decode_clipboard_cards(std.json.encode(ClipboardCards { cards: crowd.cards.clone() })).is_none()
+        assert encode_clipboard_cards(crowd, ids, "").is_none() && cut_cards(mut crowd, ids, "").is_none()
+        assert crowd.cards.len() == ids.len()
+        assert clip_error(duplicate_cards(mut crowd, "", "", ids)).contains("200")
+        ids.truncate(MAX_CLIPBOARD_CARDS)
+        assert encode_clipboard_cards(crowd, ids, "").is_some()
+    }
+}
+
+/// What other apps are given for these cards of `board`.
+priv fn clip_plain(board: model.Board, ids: [str]) -> str {
+    if encode_clipboard_cards(board, ids, "") is .Some(both) { both.1.clone() } else { "nothing" }
+}
+
+test "other apps get the words of the cards" {
+    let note = clip_card("n", .Note, 0.0)
+    note.text = .Some("Buy milk\nand bread")
+    let words = clip_card("t", .Text, 0.0)
+    words.title = .None
+    words.text = .Some("Agenda")
+    let slide = clip_slide("a", "/deck/01.html", 0.0)
+    let bare = clip_slide("b", "/deck/02.html", 0.0)
+    bare.title = .None
+    let shape = clip_card("s", .Shape, 0.0)
+    shape.title = .None
+    let board = model.Board { cards: [note, words, slide, bare, shape] }
+    assert clip_plain(board, ["n"]) == "Buy milk\nand bread" && clip_plain(board, ["t"]) == "Agenda"
+    assert clip_plain(board, ["a"]) == "Title of a" && clip_plain(board, ["b"]) == "/deck/02.html" && clip_plain(board, ["s"]) == ""
+    assert clip_plain(board, ["s", "b", "a", "t", "n"]) == "Title of n\nAgenda\nTitle of a\n/deck/02.html"
+}
+
+test "cards that are cut leave with their arrows and can be pasted again" {
+    provide { std.sys.Host } {
+        let slide = clip_slide("a", "/deck/01.html", 0.0)
+        let board = model.Board {
+            cards: [slide, clip_card("n", .Note, 600.0), clip_card("m", .Note, 1200.0)],
+            edges: [model.Edge { id: "an", from: "a", to: "n" }, model.Edge { id: "nm", from: "n", to: "m" }],
+        }
+        let before = board.clone()
+        // Codes are not ids: nothing is copied, so nothing goes.
+        assert cut_cards(mut board, ["1A"], "/deck").is_none() && board == before
+        let .Some(both) = cut_cards(mut board, ["n", "a", "1A"], "/deck") else { assert false; return }
+        assert board.cards.len() == 1 && board.cards[0].id == "m" && board.edges.is_empty()
+        // Or the folder's page would come back by itself.
+        assert board.excluded_artboards == ["/deck/01.html"]
+        let .Some(copied) = decode_clipboard_cards(both.0) else { assert false; return }
+        assert copied.cards.len() == 2 && copied.cards[0].id == "a" && copied.edges.len() == 1 && copied.edges[0].id == "an"
+
+        // One undo brings all of it back.
+        let step = model.BoardStep.between(before, board)
+        step.take_back(mut board)
+        assert board == before
+    }
+}

@@ -1,0 +1,23 @@
+<!DOCTYPE svg [
+<!ENTITY ink "steelblue">
+<!ENTITY shape "<rect x='10' y='10' width='40' height='40' fill='&ink;'/>">
+<!ENTITY two "&shape;<g transform='translate(0 5)'><path d='M20 20h20v20z' fill='white'/></g>">
+]>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+<style>rect { stroke: #333 }</style>
+&shape;
+<g transform="translate(60 0)">&two;</g>
+<g fill="&ink;"><circle cx="160" cy="30" r="20"/></g>
+<!-- Names have a case. -->
+<rect x="10" y="60" width="40" height="40" fill="gold" FiLl="red" Opacity="0"/>
+<!-- What the reader has to understand, also outside a switch. -->
+<rect x="60" y="60" width="40" height="40" fill="red" systemLanguage="tlh"/>
+<rect x="110" y="60" width="40" height="40" fill="red" requiredExtensions="http://example.com/none"/>
+<rect x="60" y="60" width="40" height="40" fill="teal" fill-opacity=".5" systemLanguage="en, fr"/>
+<g systemLanguage="tlh"><linearGradient id="gone"><stop stop-color="red"/></linearGradient></g>
+<rect x="110" y="60" width="40" height="40" fill="url(#gone) olive"/>
+<!-- A space before the bracket. -->
+<rect x="-20" y="-20" width="40" height="40" fill="orchid" transform="  translate (40, 150)  rotate  (30) scale(.8 , 1.2) "/>
+<rect x="80" y="130" width="40" height="40" fill="orchid" filter="blur(4)"/>
+<rect x="140" y="130" width="40" height="40" fill="orchid" style="filter: blur(4)" filter="hue-rotate(90)"/>
+</svg>

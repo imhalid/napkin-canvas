@@ -27,23 +27,17 @@ test "an undone source edit moves to the redo side" {
     assert undo.len() == 3 && undo[2] == .File("/deck/02.html") && redo.is_empty()
 }
 
-test "a taken port is noticed before a board is opened" {
-    provide { std.sys.Net.Live } {
-        let free = match move (try web.Server.bind(web.Config.new(0))) {
-            .Ok(taken) => {
-                let port = taken.port()
-                let while_taken = port_is_free("127.0.0.1", port)
-                taken.close()
-                (while_taken, port_is_free("127.0.0.1", port))
-            }
-            .Err(_) => (true, false)
-        }
-        assert free == (false, true) && port_is_free("127.0.0.1", 0)
-    }
-}
-
 test "file sizes read as a person writes them" {
     assert byte_size(900) == "900 B" && byte_size(2048) == "2.0 KB" && byte_size(20_480) == "20 KB" && byte_size(3_145_728) == "3.00 MB"
+}
+
+/// A view of the server's board, with nobody to paint for it.
+priv fn quiet_view(running: server.CanvasServer) -> BoardView
+    needs { mac.Metal, sk.Lib, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { AppError }
+{
+    let pool = std.sync.Shared.new(Workers.new())
+    defer std.sync.Shared.release_with(move pool, { move p => p.release() })
+    BoardView.new(running.state, running.url(), .Dark, Links.new(pool), 1)?
 }
 
 /// Has the window hear that the board is now `board`, as after an agent's change.
@@ -54,7 +48,7 @@ priv fn hear(mut v: BoardView, mut ui: render.Ui, seq: u64, board: model.Board) 
 }
 
 test "what agents do to a note while it is open for typing is kept" {
-    provide { std.sys.Host, gpu.Metal, mac.Sys, mac.Waker, sk.Lib } {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
         let temp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move temp)
         let dir = canonical(temp.path())
@@ -63,8 +57,7 @@ test "what agents do to a note while it is open for typing is kept" {
         let start = noted(model.Board {}, "first")?
         let id = start.cards[0].id.clone()
         provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("typing", start)? }
-        let config = AppConfig { workspace_dir: dir, data_dir: "$dir/.canvas-data", project: "typing", host: "127.0.0.1", port: 0, theme: .Dark }
-        let v = BoardView.new(running, config, Links.new())?
+        let v = quiet_view(running)?
         defer BoardView.free(move v)
         let ui = render.Ui.new()
         defer render.Ui.free(move ui)
@@ -95,7 +88,7 @@ test "what agents do to a note while it is open for typing is kept" {
 }
 
 test "undo goes through board and file steps in order, past those that agents have overtaken" {
-    provide { std.sys.Host, gpu.Metal, mac.Sys, mac.Waker, sk.Lib } {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
         let temp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move temp)
         let dir = copy_deck(temp.path())?
@@ -104,8 +97,7 @@ test "undo goes through board and file steps in order, past those that agents ha
         let start = noted(deck_board(dir), "first")?
         let note = start.cards[start.cards.len() - 1].id.clone()
         provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("undo", start)? }
-        let config = AppConfig { workspace_dir: dir.clone(), data_dir: "$dir/.canvas-data", project: "undo", host: "127.0.0.1", port: 0, theme: .Dark }
-        let v = BoardView.new(running, config, Links.new())?
+        let v = quiet_view(running)?
         defer BoardView.free(move v)
         let ui = render.Ui.new()
         defer render.Ui.free(move ui)
@@ -149,7 +141,7 @@ test "undo goes through board and file steps in order, past those that agents ha
 }
 
 test "undo and redo take the latest step first, whether it was on the board or in a file" {
-    provide { std.sys.Host, gpu.Metal, mac.Sys, mac.Waker, sk.Lib } {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
         let temp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move temp)
         let dir = copy_deck(temp.path())?
@@ -161,8 +153,7 @@ test "undo and redo take the latest step first, whether it was on the board or i
         // A second card that shows the first slide.
         start.cards.push(artboard_card("twin", path, 0.0, 2000.0, .Some(9)))
         provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("order", start)? }
-        let config = AppConfig { workspace_dir: dir.clone(), data_dir: "$dir/.canvas-data", project: "order", host: "127.0.0.1", port: 0, theme: .Dark }
-        let v = BoardView.new(running, config, Links.new())?
+        let v = quiet_view(running)?
         defer BoardView.free(move v)
         let ui = render.Ui.new()
         defer render.Ui.free(move ui)
@@ -207,5 +198,85 @@ test "undo and redo take the latest step first, whether it was on the board or i
         assert v.board == seen[last - 2].0 && text_of(path)? == seen[last - 2].1
         v.on_shortcut(mut ui, "z", true, false, false)
         assert v.board == seen[last - 3].0 && text_of(path)? == seen[last - 3].1
+    }
+}
+
+/// A PNG file of one colour.
+priv fn plain_png(w: u32, h: u32) -> Vec<u8> {
+    let rgba: Vec<u8> = []
+    for _ in 0..w * h { for part in [40u8, 90, 200, 255] { rgba.push(part) } }
+    pix.png_of(pix.Pixels { w, h, rgba, opaque: true }) ?? []
+}
+
+test "a pasted picture becomes a file and a card, and undo leaves the file" {
+    provide { std.sys.Host, gpu.Metal, mac.ImageIo, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.Fs.make_dir_all("$dir/board")?
+        let running = server_in("$dir/board", "paste", true)?
+        defer running.close()
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("paste", model.Board {})? }
+        let v = quiet_view(running)?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        let images = "$dir/board/images"
+        let shot = plain_png(960, 480)
+
+        // At the pointer, as large as any image card, selected and in the agents' board.
+        v.it.camera = model.Camera { x: 0.0, y: 0.0, z: 1.0 }
+        v.cursor = model.Point.new(500.0, 400.0)
+        v.cursor_shown = .Some(.Default)
+        v.paste_picture(mut ui, shot, "2026-01-31-235959")
+        let first = v.board.cards[0].clone()
+        assert first.kind == .Image && first.image == .Some("$images/pasted-2026-01-31-235959.png") && first.code == .Some("1A")
+        assert first.rect() == model.Rect.new(260.0, 280.0, 480.0, 240.0) && v.it.selected_cards == [first.id.clone()]
+        assert std.sys.Fs.read(first.image ?? "")? == shot
+        assert v.sync.saves == 1
+
+        // The same second again: beside the first file, and not hidden over the first card.
+        v.paste_picture(mut ui, shot, "2026-01-31-235959")
+        assert v.board.cards[1].image == .Some("$images/pasted-2026-01-31-235959-2.png") && v.board.cards[1].x == 284.0
+
+        // Copied files keep their names, are one step together, and one that is no picture is named.
+        std.sys.Fs.write("$dir/Photo.PNG", plain_png(20, 40))?
+        std.sys.Fs.write("$images/Photo.PNG", std.bytes.of_str("taken"))?
+        std.sys.Fs.write("$dir/broken.png", std.bytes.of_str("no picture"))?
+        std.sys.Fs.write("$dir/notes.txt", std.bytes.of_str("text"))?
+        v.paste_files(mut ui, ["$dir/Photo.PNG", "$dir/notes.txt", "$dir/broken.png", "${first.image ?? ""}"])
+        assert v.board.cards.len() == 4 && v.it.selected_cards.len() == 2
+        assert v.board.cards[2].image == .Some("$images/Photo-2.PNG") && v.board.cards[2].title == .Some("Photo-2")
+        assert v.board.cards[3].image == first.image && text_of("$images/Photo.PNG")? == "taken"
+        assert !is_file("$images/broken.png") && v.toast.take() is .Some(t) && t.text == "2 of 4 not pasted: notes.txt is not a ${picture_kinds()} picture"
+        for kind in ["HEIC", "AVIF", "TIFF"] { assert picture_kinds().contains(kind) == mac.is_supported_extension(std.text.ascii_lower_str(kind)) }
+
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards.len() == 2 && is_file("$images/Photo-2.PNG")
+        v.on_shortcut(mut ui, "z", true, false, false)
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board.cards.is_empty() && is_file(first.image ?? "")
+
+        // Cmd+V: text goes into the note being typed, and nowhere else.
+        if std.os.target() is .MacOs {
+            mac.use_pasteboard("napkin.app.tests")
+            assert mac.set_clipboard("from elsewhere")
+            v.board = noted(model.Board {}, "")?
+            v.begin_card_text(mut ui, v.board.cards[0].id.clone())
+            v.modifiers = mac.ModifiersState { shift: false, control: false, alt: false, meta: true }
+            let key = mac.KeyEvent { state: .Pressed, physical_key: .Code(.KeyV), logical_key: .Character("v"), text: .None, repeat: false }
+            v.on_key(mut ui, key)
+            v.commit_text(mut ui)
+            assert v.board.cards[0].text == .Some("from elsewhere")
+            v.on_key(mut ui, key)
+            assert v.board.cards.len() == 1 && v.toast.is_none()
+            v.board = model.Board {}
+        }
+
+        // A folder that takes no files.
+        std.sys.Fs.remove_tree(images)?
+        std.sys.Fs.write(images, std.bytes.of_str("a file"))?
+        v.paste_picture(mut ui, shot, "2026-01-31-235959")
+        assert v.board.cards.is_empty() && v.toast.take() is .Some(t) && t.text == "Not pasted: the folder images cannot be made"
     }
 }
